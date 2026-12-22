@@ -1,0 +1,66 @@
+# Checked-in firmware import allowlist for libggml-htp-v75.so.
+# Format: <symbol>  # [<tier>] <reason>
+# Tiers:
+#   step1    - Proven exported & functional on Galaxy S24 Ultra (SM8650 v75 unsigned PD) in roar-hmx-gate Step 1
+#   oxe      - Listed in oxstack/oxe npu/oxn/dsp/open_abi/imports.txt (MIT, proven on v73 CDSP)
+#   unproven - Not in Step 1 or oxe imports.txt (weak optional where possible; needs phone verification)
+
+# --- Memory / libc (oxe) ---
+abort                                                  # [oxe] Fatal error path in ggml htp/main.c
+calloc                                                 # [oxe] Handle allocation in htp_iface_open
+free                                                   # [oxe] Context / scratchpad teardown in main.c
+memalign                                               # [oxe] 4K/128B aligned unified block & DDR scratchpad allocation
+memcpy                                                 # [oxe] Variable-length memory copies (constant sizes inlined via builtin)
+memset                                                 # [oxe] Variable-length memory fills (constant sizes inlined via builtin)
+__hexagon_memcpy_likely_aligned_min32bytes_mult8bytes  # [oxe] Compiler-emitted aligned memcpy fast path (in libgcc.so)
+
+# --- FastRPC / HAP memory & perf ---
+HAP_mmap                                               # [oxe] Fallback 32-bit-size DMA-buf mapping in main.c
+HAP_munmap                                             # [oxe] Fallback 32-bit-size DMA-buf unmapping in main.c
+HAP_mmap2                                              # [unproven,weak] 64-bit-size DMA-buf mapping on v75+ (falls back to HAP_mmap)
+HAP_munmap2                                            # [unproven,weak] 64-bit-size DMA-buf unmapping on v75+ (falls back to HAP_munmap)
+HAP_perf_qtimer_count_to_us                            # [oxe] Convert 19.2 MHz hardware qtimer delta to microseconds
+HAP_power_set                                          # [step1] Power / DCVS v3 / HVX / HMX votes (types 2/3/13 proven in Step 1)
+HAP_debug_v2                                           # [unproven,weak] Optional FARF diagnostic output (only referenced when HEXAGON_HTP_DEBUG=ON)
+HAP_setFARFRuntimeLoggingParams                        # [unproven,weak] Optional runtime FARF mask (returns AEE_EUNSUPPORTED if absent)
+HAP_user_etm_enable                                    # [unproven,weak] Optional ETM trace enable (returns AEE_EVERSIONNOTSUPPORT if absent)
+HAP_user_etm_disable                                   # [unproven,weak] Optional ETM trace disable (returns AEE_EVERSIONNOTSUPPORT if absent)
+
+# --- Compute resource manager (Step 1: unsigned PD exports compute_resource_*) ---
+compute_resource_acquire                               # [step1] Acquire VTCM + HMX resource context
+compute_resource_acquire_cached                        # [oxe] Lock cached VTCM/HMX reservation per op batch
+compute_resource_attr_get_vtcm_ptr_v2                  # [step1] Query allocated VTCM base pointer & size
+compute_resource_attr_init                             # [step1] Initialize compute_res_attr_t (v1 fallback)
+compute_resource_attr_init_v2                          # [unproven,weak] Optional v2 attr init (proven absent on S24 Ultra Step 1; falls back to v1)
+compute_resource_attr_set_cache_mode                   # [oxe] Enable cacheable resource reservation in main.c
+compute_resource_attr_set_hmx_param                    # [step1] Request HMX unit alongside VTCM
+compute_resource_attr_set_release_callback             # [unproven,weak] Optional VTCM preemption callback (returns AEE_EUNSUPPORTED if absent)
+compute_resource_attr_set_serialize                    # [oxe] Set resource serialization flag in main.c
+compute_resource_attr_set_vtcm_param_v2                # [step1] Request single-page VTCM allocation
+compute_resource_hmx_lock                              # [step1] Lock HMX hardware context for execution
+compute_resource_hmx_unlock                            # [step1] Unlock HMX hardware context
+compute_resource_query_VTCM                            # [oxe] Query total/available VTCM capacity
+compute_resource_release                               # [step1] Release VTCM + HMX resource context
+compute_resource_release_cached                        # [oxe] Release cached VTCM/HMX reservation between batches
+compute_resource_update_priority                       # [unproven,weak] Optional resource priority update (returns AEE_EUNSUPPORTED if absent)
+
+# --- Asynchronous DSP packet queue (BSD-3 qualcomm/fastrpc dspqueue.h) ---
+dspqueue_close                                         # [unproven] Close imported host-DSP packet queue
+dspqueue_import                                        # [unproven] Import host-exported packet queue on DSP
+dspqueue_peek                                          # [unproven] Wait for next opbatch packet in main thread
+dspqueue_read                                          # [unproven] Non-blocking fallback when dspqueue_read_noblock is absent
+dspqueue_read_noblock                                  # [unproven,weak] Optional fast non-blocking queue read (falls back to dspqueue_read(..., 0))
+dspqueue_write                                         # [unproven] Send opbatch response packet back to host
+
+# --- QuRT OS primitives ---
+qurt_futex_wait                                        # [unproven] Park idle HVX/HMX/DMA worker threads
+qurt_futex_wake                                        # [unproven] Wake HVX/HMX/DMA worker threads
+qurt_hvx_get_units                                     # [oxe] Query number of 128B HVX units
+qurt_hvx_unlock                                        # [oxe] Release HVX context before worker thread sleeps
+qurt_pmu_enable                                        # [unproven,weak] Optional PMU enable (no-op fallback if absent)
+qurt_pmu_get                                           # [unproven,weak] Optional PMU counter read (returns 0 if absent)
+qurt_sysenv_get_max_hw_threads                         # [oxe] Query hardware thread count
+qurt_thread_create                                     # [oxe] Spawn main, HVX worker, HMX queue, and DMA proxy threads
+qurt_thread_get_id                                     # [oxe] Read current thread ID
+qurt_thread_get_priority                               # [oxe] Read current thread priority
+qurt_thread_join                                       # [oxe] Join worker threads on session stop

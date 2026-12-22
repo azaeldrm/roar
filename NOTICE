@@ -1,0 +1,98 @@
+roar: on-device mobile speech-to-text engine (Whisper, Whisper Small, Cohere Nano, and Cohere 2B, through
+transcribe.cpp).
+The full licence texts are in LICENSES.md beside this file.
+
+Built into libroar.so (fetched at build time, not stored in this repository):
+
+  transcribe.cpp   https://github.com/handy-computer/transcribe.cpp, commit fcdf11ce393741db1bf7a84c9d3b6d74c6684866 (0.6.0)
+                   MIT, Copyright (c) 2026 The transcribe.cpp authors. Patched for roar:
+                   core/patches/transcribe-model-families.patch leaves only Whisper and Cohere Transcribe 2 in its model
+                   registry; core/patches/transcribe-opencl.patch makes its OpenCL backend work for Whisper;
+                   core/patches/ggml-no-debugger.patch (from Hex) keeps ggml_abort's backtrace in process;
+                   core/patches/transcribe-cohere-hints.patch adds vocabulary phrase boosting (boost 5, first-token 0) to Cohere Transcribe 2;
+                   core/patches/transcribe-decoder-device.patch lets the encoder and decoder run on different ggml backends (Hexagon + CPU/GPU);
+                   core/patches/transcribe-whisper-hexagon.patch casts Whisper encoder attention K/V to F16 on HTP so ggml-hexagon runs flash attention on-DSP;
+                   core/patches/transcribe-whisper-fallback.patch fixes Whisper temperature-fallback logprob scaling, adds a prompt-free greedy retry, and selects the best non-repeating tier instead of unconditional T=1.0 acceptance.
+  ggml             vendored in transcribe.cpp (ggml-org/ggml 2ca32666e16586ff4e8008b8c92f2e534b8e4f51)
+                   MIT, Copyright (c) 2023-2026 The ggml authors
+  miniz            vendored in transcribe.cpp (richgel999/miniz 3.1.1), MIT, Copyright 2013-2014 RAD Game Tools and
+                   Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+  Silero VAD       vendored in transcribe.cpp, MIT, Copyright (c) 2020-present Silero Team
+  LLVM libc++      the Android NDK's C++ library, linked statically: Apache License 2.0 with LLVM Exceptions
+
+Built into libroar_opencl.so (dictation on the GPU, android-core/src/main/cpp/CMakeLists.txt), fetched at build time at
+a pinned commit:
+
+  OpenCL-Headers   https://github.com/KhronosGroup/OpenCL-Headers, commit 8a97ebc88daa3495d6f57ec10bb515224400186f
+                   (v2025.07.22): Apache License 2.0, Copyright (c) 2008-2020 The Khronos Group Inc.
+  The OpenCL kernels (Qualcomm's Adreno kernels among them) are ggml's own, MIT, as above.
+  OpenCL-ICD-Loader (https://github.com/KhronosGroup/OpenCL-ICD-Loader, commit ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f,
+  Apache License 2.0) is built only to link libroar_opencl.so against and is not shipped: the phone's own
+  libOpenCL.so is used at run time.
+
+Built into libroar_hexagon.so and assets/dsp/libggml-htp-v75.so (zero-SDK Hexagon HTP engine, enabled by default on
+arm64-v8a, opt out with -ProarHexagon=false; no proprietary Qualcomm SDK or runtime):
+
+  llama.cpp        https://github.com/ggml-org/llama.cpp, commit ddf699022c3ad086134cb41aa1d6f0cea66c8996
+  (ggml-hexagon)   MIT, Copyright (c) 2023-2026 The ggml authors. Only ggml/src/ggml-hexagon is taken, patched via
+                   core/patches/ggml-hexagon-host.patch and core/patches/ggml-hexagon-dsp.patch; upstream htp/hmx-utils.h
+                   is replaced with clean-room core/hexagon/htp/hmx-utils.h (MIT).
+  qualcomm/fastrpc https://github.com/qualcomm/fastrpc, commit cee3789f0dad7238908acf3c6fded7d17a71ba6a
+                   BSD-3-Clause, Copyright (c) 2021, Qualcomm Innovation Center, Inc. Public FastRPC headers used at
+                   build time for core/hexagon/host/, core/hexagon/iface/, and core/hexagon/dsp/.
+  oxstack/oxe      https://github.com/oxstack/oxe (open_abi declarations and v73.ld), MIT, Copyright (c) 2026 Oscar Nordström
+                   (n0rpan): public DSP runtime ABI declarations and linker script referenced in
+                   core/hexagon/dsp/include/ and core/hexagon/dsp/v75.ld.
+  hexagon-mlir     https://github.com/qualcomm/hexagon-mlir (HMXPower.h constants), BSD-3-Clause, Copyright (c)
+                   Qualcomm Technologies, Inc. and/or its subsidiaries: public HMX power-vote constants referenced in
+                   core/hexagon/dsp/include/HAP_power.h.
+  Google XNNPACK   https://github.com/google/XNNPACK (HMX microkernel templates), BSD-3-Clause, Copyright (c)
+                   Facebook, Inc. and its affiliates. All rights reserved. Copyright 2019 Google LLC: HMX instruction
+                   patterns referenced in core/hexagon/htp/hmx-utils.h and core/hexagon/dsp/include/HAP_compute_res.h.
+  LLVM Project     https://github.com/llvm/llvm-project.git, commit a3d24e4a4eb6066c4f3cb0cab31c452994c1c635
+                   Upstream LLVM Hexagon toolchain (clang/lld, build tool) and compiler-rt half-precision conversion
+                   helpers ported into core/hexagon/dsp/rt.c: Apache License 2.0 with LLVM Exceptions.
+
+Adapted from Hex (https://github.com/anomalyco/hex, MIT, Copyright (c) 2026 Christopher Langton):
+
+  core/cmake/transcribe.cmake and
+  android-core/src/main/cpp/CMakeLists.txt  from android/app/src/main/cpp/CMakeLists.txt (transcribe.cpp's build)
+  core/src/engine.cpp and
+  android-core/src/main/cpp/engine_jni.cpp  from android/app/src/main/cpp/hexenglish.cpp (the engine and its JNI bridge)
+  core/patches/ggml-no-debugger.patch       as is
+  core/cmake/check-imports.cmake            as is
+  android-core/.../roar/ModelStore.kt       from speech/ModelStore.kt (download, resume, Wi-Fi wait, checksum)
+  android-core/.../roar/ModelPin.kt         the pin and checks taken out of ModelStore.kt
+  android-core/.../roar/Recorder.kt and
+  core/src/audio/chunker.cpp                from speech/MicCapture.kt (recording, speech edges, muted capture)
+
+Built into the package's JavaScript:
+
+  SCOWL word list  http://wordlist.aspell.net (Debian's wamerican), Copyright 2000-2011 by Kevin Atkinson, shortened by
+                   scripts/ordinary-words.py into src/ordinary-words.ts: which words are ordinary English, so
+                   the spelling of names in what Cohere heard is corrected only where a name was said
+
+Downloaded by the person, at their request, not shipped in the package:
+
+  Whisper large-v3-turbo, Q8_0 GGUF   https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf
+                   revision 18ada752005f5fddef499256f9a458d0b37a203a, whisper-large-v3-turbo-Q8_0.gguf,
+                   886381728 bytes, SHA-256 257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220
+                   MIT, Copyright (c) 2022 OpenAI (the weights); converted to GGUF by handy-computer (see its NOTICE
+                   in LICENSES.md).
+
+  Whisper small, Q8_0 GGUF   https://huggingface.co/handy-computer/whisper-small-gguf
+                   revision 4afdc7942ecf1997f359deae48a63506b062eac4, whisper-small-Q8_0.gguf,
+                   269751136 bytes, SHA-256 9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860
+                   MIT, Copyright (c) 2022 OpenAI (the weights); converted to GGUF by handy-computer.
+
+  Cohere Transcribe 2.0-nano, Q8_0 GGUF   https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
+                   revision e964315c3683c5c767418452ccce0819f455ac11, cohere-transcribe-2.0-nano-Q8_0.gguf,
+                   527797280 bytes, SHA-256 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
+                   Apache License 2.0, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano); converted
+                   to GGUF and quantized by handy-computer.
+
+  Cohere Transcribe 2.0 (2B), Q8_0 GGUF   https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf
+                   revision c5ee570b152bafdede71a08da15a10526d889209, cohere-transcribe-2.0-Q8_0.gguf,
+                   2352361856 bytes, SHA-256 5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca
+                   Apache License 2.0, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0); converted
+                   to GGUF and quantized by handy-computer.

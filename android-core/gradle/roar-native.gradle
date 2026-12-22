@@ -1,0 +1,412 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
+
+// Shared Android native build, prebuilt staging, version, and attribution configuration applied by both
+// android-core/build.gradle and android/build.gradle.
+// Resolve every path from this script's own location, never the consumer's rootProject.
+def roarAndroidCoreDir = buildscript.sourceFile.parentFile.parentFile
+def roarRepoRoot = roarAndroidCoreDir.parentFile
+def roarCmakeListsFile = new File(roarAndroidCoreDir, "src/main/cpp/CMakeLists.txt")
+def roarProguardFile = new File(roarAndroidCoreDir, "consumer-rules.pro")
+def roarToolchainScriptFile = new File(roarRepoRoot, "scripts/build-hexagon-toolchain.sh")
+def roarBundledPrebuiltDir = new File(roarAndroidCoreDir, "prebuilt")
+
+// Single version source: read ../package.json next to the applying module, overridable via -ProarVersion.
+// Strip at most one leading 'v' (e.g. git tag v0.1.0 -> 0.1.0) and validate semver.
+def roarVersionProp = (providers.gradleProperty("roarVersion").orNull ?: "").trim()
+def roarRawVersion = roarVersionProp
+if (!roarRawVersion) {
+  def pkgFile = new File(project.projectDir.parentFile, "package.json")
+  if (!pkgFile.isFile()) {
+    pkgFile = new File(roarRepoRoot, "package.json")
+  }
+  if (!pkgFile.isFile()) {
+    throw new GradleException("roar: cannot determine version; missing ${pkgFile.absolutePath} and -ProarVersion was not set.")
+  }
+  def parsedPkg = new JsonSlurper().parse(pkgFile)
+  roarRawVersion = (parsedPkg?.version ?: "").toString().trim()
+}
+def roarVersion = roarRawVersion.startsWith("v") ? roarRawVersion.substring(1) : roarRawVersion
+if (!(roarVersion ==~ /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/)) {
+  throw new GradleException("roar: invalid version '${roarRawVersion}' (expected valid semver, optional single leading 'v').")
+}
+
+group = "dev.azaeldrm.roar"
+version = roarVersion
+ext.roarVersion = roarVersion
+
+// Stages LICENSE, NOTICE, and LICENSES.md under META-INF/roar/ inside Java resources so Android packaging
+// preserves attribution inside both AAR classes.jar and consumer APKs (Android strips top-level META-INF/LICENSE).
+abstract class StageRoarAttributionTask extends DefaultTask {
+  @InputFile abstract RegularFileProperty getLicenseFile()
+  @InputFile abstract RegularFileProperty getNoticeFile()
+  @InputFile abstract RegularFileProperty getLicensesMdFile()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def metaDir = new File(outRoot, "META-INF/roar")
+    metaDir.mkdirs()
+    [licenseFile, noticeFile, licensesMdFile].each { prop ->
+      def src = prop.get().asFile
+      if (!src.isFile()) {
+        throw new GradleException("roar: missing attribution file ${src.absolutePath}")
+      }
+      Files.copy(src.toPath(), new File(metaDir, src.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+}
+
+// Fails fast before CMake configure when Hexagon is enabled for arm64-v8a and the upstream LLVM toolchain is missing.
+// Kept as an execution-time task so Gradle sync, x86_64-only builds, and JVM-only tasks never fail.
+abstract class CheckHexagonToolchainTask extends DefaultTask {
+  @Input abstract Property<String> getToolchainRoot()
+  @Input abstract Property<String> getSetupScript()
+
+  @TaskAction
+  void check() {
+    def rootDir = new File(toolchainRoot.get())
+    def binDir = new File(rootDir, "bin")
+    def missing = ["clang", "ld.lld", "llvm-mc"].findAll { !new File(binDir, it).canExecute() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: Hexagon LLVM toolchain not found at ${rootDir.absolutePath} " +
+        "(missing ${missing.collect { 'bin/' + it }.join(', ')}).\n" +
+        "Build it once with:\n  ${setupScript.get()}\n" +
+        "Or opt out of Hexagon (CPU + OpenCL only) with -ProarHexagon=false."
+      )
+    }
+  }
+}
+
+// Copies the built Hexagon DSP library (libggml-htp-v75.so) into assets/dsp/ along with its build-time SHA-256
+// so the Android runtime extracts and verifies it in private storage without shipping it in jniLibs.
+abstract class StageHexagonDspAssetTask extends DefaultTask {
+  @InputFile abstract RegularFileProperty getDspFile()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static String sha256(File file) {
+    def md = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { input ->
+      byte[] buf = new byte[65536]
+      int n
+      while ((n = input.read(buf)) > 0) {
+        md.update(buf, 0, n)
+      }
+    }
+    md.digest().collect { String.format("%02x", it) }.join()
+  }
+
+  @TaskAction
+  void stage() {
+    def src = dspFile.get().asFile
+    if (!src.isFile()) {
+      throw new GradleException("roar: expected Hexagon DSP library at ${src.absolutePath}")
+    }
+    def hash = sha256(src)
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def dspDir = new File(outRoot, "dsp")
+    dspDir.mkdirs()
+    Files.copy(src.toPath(), new File(dspDir, "libggml-htp-v75.so").toPath(), StandardCopyOption.REPLACE_EXISTING)
+    new File(dspDir, "libggml-htp-v75.so.sha256").text = hash + "\n"
+  }
+}
+
+// Stages prebuilt native .so libraries for the requested supported ABIs with zero NDK/CMake/LLVM required.
+// Fails at task execution (never silently falling back to CMake) when a requested ABI or required library is missing.
+abstract class StagePrebuiltJniLibsTask extends DefaultTask {
+  @Input abstract Property<String> getPrebuiltRoot()
+  @Input abstract ListProperty<String> getActiveAbis()
+  @Input abstract Property<Boolean> getIncludeHexagon()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static List<String> libsForAbi(String abi, boolean includeHexagon) {
+    if (abi == "arm64-v8a") {
+      return includeHexagon ? ["libroar.so", "libroar_opencl.so", "libroar_hexagon.so"] : ["libroar.so", "libroar_opencl.so"]
+    }
+    if (abi == "x86_64") {
+      return ["libroar.so"]
+    }
+    throw new GradleException("roar: unsupported ABI '${abi}'")
+  }
+
+  static List<File> expectedFiles(File rootDir, List<String> abis, boolean includeHexagon) {
+    List<File> files = []
+    abis.each { abi ->
+      libsForAbi(abi, includeHexagon).each { libName ->
+        files.add(new File(rootDir, "lib/${abi}/${libName}"))
+      }
+    }
+    return files
+  }
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(prebuiltRoot.get())
+    def abis = activeAbis.get()
+    def withHex = includeHexagon.get()
+    if (!rootDir.isDirectory()) {
+      throw new GradleException(
+        "roar: prebuilt directory not found at ${rootDir.absolutePath}.\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR, " +
+        "or build from source with -ProarBuildFromSource=true."
+      )
+    }
+    def missing = expectedFiles(rootDir, abis, withHex).findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: prebuilt native library missing from ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR " +
+        "(matching requested ABIs: ${abis.join(', ')}), or build from source with -ProarBuildFromSource=true."
+      )
+    }
+    abis.each { abi ->
+      def abiOut = new File(outRoot, abi)
+      abiOut.mkdirs()
+      libsForAbi(abi, withHex).each { libName ->
+        def src = new File(rootDir, "lib/${abi}/${libName}")
+        Files.copy(src.toPath(), new File(abiOut, libName).toPath(), StandardCopyOption.REPLACE_EXISTING)
+      }
+    }
+  }
+}
+
+// Stages and SHA-256-verifies the prebuilt Hexagon DSP asset (dsp/libggml-htp-v75.so + .sha256) at task execution.
+abstract class StagePrebuiltDspAssetTask extends DefaultTask {
+  @Input abstract Property<String> getPrebuiltRoot()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(prebuiltRoot.get())
+    def dspSrc = new File(rootDir, "dsp/libggml-htp-v75.so")
+    def shaSrc = new File(rootDir, "dsp/libggml-htp-v75.so.sha256")
+    def missing = [dspSrc, shaSrc].findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: prebuilt Hexagon DSP asset missing from ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR, " +
+        "build from source with -ProarBuildFromSource=true, or disable Hexagon with -ProarHexagon=false."
+      )
+    }
+    def rawHash = shaSrc.getText("UTF-8").trim()
+    def expectedHash = rawHash ? rawHash.split(/\s+/)[0].toLowerCase(Locale.ROOT) : ""
+    if (!(expectedHash ==~ /^[0-9a-f]{64}$/)) {
+      throw new GradleException(
+        "roar: malformed SHA-256 in ${shaSrc.absolutePath} (got '${rawHash}')."
+      )
+    }
+    def actualHash = StageHexagonDspAssetTask.sha256(dspSrc)
+    if (actualHash != expectedHash) {
+      throw new GradleException(
+        "roar: Hexagon DSP SHA-256 mismatch for ${dspSrc.absolutePath}: " +
+        "expected ${expectedHash} from ${shaSrc.name}, got ${actualHash}."
+      )
+    }
+    def dspOutDir = new File(outRoot, "dsp")
+    dspOutDir.mkdirs()
+    Files.copy(dspSrc.toPath(), new File(dspOutDir, "libggml-htp-v75.so").toPath(), StandardCopyOption.REPLACE_EXISTING)
+    new File(dspOutDir, "libggml-htp-v75.so.sha256").text = actualHash + "\n"
+  }
+}
+
+def supportedAbis = ["arm64-v8a", "x86_64"]
+def requestedAbis = (providers.gradleProperty("reactNativeArchitectures").orNull ?: "arm64-v8a,x86_64")
+  .split(",")
+  .collect { it.trim() }
+  .findAll { it }
+def activeAbis = requestedAbis.findAll { it in supportedAbis }
+if (activeAbis.isEmpty()) {
+  throw new GradleException(
+    "roar: reactNativeArchitectures (${requestedAbis.join(', ')}) includes no supported ABI. Supported ABIs: ${supportedAbis.join(', ')}."
+  )
+}
+
+def roarHexagonEnabled = !((providers.gradleProperty("roarHexagon").orNull ?: "true").trim().equalsIgnoreCase("false"))
+def roarBuildHexagon = roarHexagonEnabled && ("arm64-v8a" in activeAbis)
+
+def roarBuildFromSource = (providers.gradleProperty("roarBuildFromSource").orNull ?: "").trim().equalsIgnoreCase("true")
+def roarArmArch = (providers.gradleProperty("roarArmArch").orNull ?: "").trim()
+def roarForceSource = roarBuildFromSource || !roarArmArch.isEmpty()
+
+def roarPrebuiltProp = (providers.gradleProperty("roarPrebuiltDir").orNull ?: "").trim()
+def roarPrebuiltEnv = (providers.environmentVariable("ROAR_PREBUILT_DIR").orNull ?: "").trim()
+def roarExplicitPrebuiltSpec = roarPrebuiltProp ? roarPrebuiltProp : roarPrebuiltEnv
+
+File roarPrebuiltDir = null
+if (!roarForceSource) {
+  if (roarExplicitPrebuiltSpec) {
+    def f = new File(roarExplicitPrebuiltSpec)
+    roarPrebuiltDir = f.isAbsolute() ? f : new File(rootProject.projectDir, roarExplicitPrebuiltSpec)
+  } else if (roarBundledPrebuiltDir.isDirectory()) {
+    roarPrebuiltDir = roarBundledPrebuiltDir
+  }
+}
+boolean roarUsePrebuilt = (roarPrebuiltDir != null)
+
+File roarHexagonToolchainRoot = null
+if (!roarUsePrebuilt) {
+  def roarToolchainProp = (providers.gradleProperty("roarHexagonToolchain").orNull ?: "").trim()
+  def roarToolchainEnv = (providers.environmentVariable("ROAR_HEXAGON_TOOLCHAIN").orNull ?: "").trim()
+  if (roarToolchainProp) {
+    def f = new File(roarToolchainProp)
+    roarHexagonToolchainRoot = f.isAbsolute() ? f : new File(rootProject.projectDir, roarToolchainProp)
+  } else if (roarToolchainEnv) {
+    def f = new File(roarToolchainEnv)
+    roarHexagonToolchainRoot = f.isAbsolute() ? f : new File(rootProject.projectDir, roarToolchainEnv)
+  } else {
+    roarHexagonToolchainRoot = new File(roarRepoRoot, ".local/toolchain/llvm-hmx/build")
+  }
+}
+
+def roarOptionalCmakeProp = { String prop, String cmakeVar ->
+  def v = (providers.gradleProperty(prop).orNull ?: "").trim()
+  v ? ["-D${cmakeVar}=${v}"] : []
+}
+
+android {
+  if (!roarUsePrebuilt) {
+    // Honour the host app's NDK pin when set; standalone source builds pin NDK 27.
+    // Prebuilt mode deliberately sets no ndkVersion and references no NDK, CMake, or LLVM toolchain.
+    def configuredNdk = rootProject.findProperty("ndkVersion")?.toString()?.trim()
+    if (configuredNdk) {
+      ndkVersion configuredNdk
+    } else if (project == rootProject) {
+      ndkVersion "27.1.12297006"
+    }
+  }
+  defaultConfig {
+    // Roar uses Build.SOC_MODEL / Build.SOC_MANUFACTURER (API 31) and java.nio.file.Files.move (API 26).
+    minSdk 31
+    // Keep JNI class/method names in any app that shrinks with R8.
+    consumerProguardFiles roarProguardFile
+    if (!roarUsePrebuilt) {
+      // Build only for arm64-v8a (phones) and x86_64 (emulator).
+      ndk {
+        abiFilters(*activeAbis)
+      }
+      externalNativeBuild {
+        cmake {
+          // -ProarArmArch=… builds ggml for other arm64 features (see android-core/src/main/cpp/CMakeLists.txt).
+          // -ProarHexagon=false opts out of libroar_hexagon.so + assets/dsp/libggml-htp-v75.so (default true on arm64-v8a).
+          // -ProarHexagonToolchain=… (or ROAR_HEXAGON_TOOLCHAIN) points to the LLVM root holding bin/clang.
+          def cmakeArgs = [
+            "-DANDROID_STL=c++_static",
+            "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+            "-DROAR_HEXAGON=${roarBuildHexagon ? 'ON' : 'OFF'}",
+          ]
+          if (roarArmArch) cmakeArgs.add("-DROAR_ARM_ARCH=${roarArmArch}")
+          if (roarBuildHexagon) {
+            cmakeArgs.add("-DROAR_HEXAGON_LLVM=${new File(roarHexagonToolchainRoot, 'bin').absolutePath}")
+          }
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarTranscribeUrl", "ROAR_TRANSCRIBE_URL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclHeadersLocal", "ROAR_OPENCL_HEADERS_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclIcdLocal", "ROAR_OPENCL_ICD_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarFastrpcLocal", "ROAR_FASTRPC_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarLlamaCppLocal", "ROAR_LLAMA_CPP_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarGgmlHexagonDir", "ROAR_GGML_HEXAGON_DIR_OVERRIDE"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarFastrpcInc", "ROAR_FASTRPC_INC_OVERRIDE"))
+          arguments(*cmakeArgs)
+        }
+      }
+    }
+  }
+  if (!roarUsePrebuilt) {
+    if (roarBuildHexagon) {
+      // Give each buildType its own DSP staging directory so debug and release CMake builds never share one output file.
+      buildTypes.all { bt ->
+        def btOutDir = layout.buildDirectory.dir("hexagon-dsp/${bt.name}").get().asFile
+        bt.externalNativeBuild.cmake.arguments("-DROAR_HEXAGON_DSP_OUT_DIR=${btOutDir.absolutePath}")
+      }
+    }
+    externalNativeBuild {
+      cmake {
+        path roarCmakeListsFile
+        version "3.22.1"
+      }
+    }
+  }
+}
+
+if (!roarUsePrebuilt && roarBuildHexagon) {
+  def checkToolchainTask = tasks.register("checkHexagonToolchain", CheckHexagonToolchainTask) { task ->
+    task.toolchainRoot.set(roarHexagonToolchainRoot.absolutePath)
+    task.setupScript.set(roarToolchainScriptFile.absolutePath)
+    task.outputs.upToDateWhen { false }
+  }
+  tasks.configureEach { task ->
+    if (task.name.startsWith("configureCMake") && (task.name.contains("arm64-v8a") || !task.name.contains("["))) {
+      task.dependsOn(checkToolchainTask)
+    }
+  }
+}
+
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    def suffix = variant.name.substring(0, 1).toUpperCase(Locale.ROOT) + variant.name.substring(1)
+
+    def attrTask = tasks.register("stageRoarAttribution${suffix}", StageRoarAttributionTask) { task ->
+      task.licenseFile.set(new File(roarRepoRoot, "LICENSE"))
+      task.noticeFile.set(new File(roarRepoRoot, "NOTICE"))
+      task.licensesMdFile.set(new File(roarRepoRoot, "LICENSES.md"))
+    }
+    variant.sources.resources.addGeneratedSourceDirectory(attrTask) { it.outputDir }
+    tasks.matching { it.name == "source${suffix}Jar" }.configureEach {
+      from(attrTask.flatMap { it.outputDir })
+    }
+
+    if (roarUsePrebuilt) {
+      def jniTask = tasks.register("stagePrebuiltJniLibs${suffix}", StagePrebuiltJniLibsTask) { task ->
+        task.prebuiltRoot.set(roarPrebuiltDir.absolutePath)
+        task.activeAbis.set(activeAbis)
+        task.includeHexagon.set(roarBuildHexagon)
+        def expected = StagePrebuiltJniLibsTask.expectedFiles(roarPrebuiltDir, activeAbis, roarBuildHexagon)
+        task.sourceFiles.from(expected.findAll { it.isFile() })
+        task.outputs.upToDateWhen { expected.every { it.isFile() } }
+      }
+      variant.sources.jniLibs.addGeneratedSourceDirectory(jniTask) { it.outputDir }
+
+      if (roarBuildHexagon) {
+        def dspTask = tasks.register("stagePrebuiltDspAsset${suffix}", StagePrebuiltDspAssetTask) { task ->
+          task.prebuiltRoot.set(roarPrebuiltDir.absolutePath)
+          def expected = [
+            new File(roarPrebuiltDir, "dsp/libggml-htp-v75.so"),
+            new File(roarPrebuiltDir, "dsp/libggml-htp-v75.so.sha256"),
+          ]
+          task.sourceFiles.from(expected.findAll { it.isFile() })
+          task.outputs.upToDateWhen { expected.every { it.isFile() } }
+        }
+        variant.sources.assets.addGeneratedSourceDirectory(dspTask) { it.outputDir }
+      }
+    } else if (roarBuildHexagon) {
+      def buildTypeName = variant.buildType ?: "release"
+      def dspTask = tasks.register("stageHexagonDspAsset${suffix}", StageHexagonDspAssetTask) { task ->
+        task.dspFile.set(layout.buildDirectory.file("hexagon-dsp/${buildTypeName}/libggml-htp-v75.so"))
+        task.dependsOn("externalNativeBuild${suffix}")
+      }
+      variant.sources.assets.addGeneratedSourceDirectory(dspTask) { it.outputDir }
+    }
+  }
+}

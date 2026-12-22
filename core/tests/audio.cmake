@@ -1,0 +1,12 @@
+function(roar_add_audio_test name source)
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE roar_audio)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(${name} PRIVATE -Wall -Wextra)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+roar_add_audio_test(test_audio_chunker tests/audio_chunker.cpp)
+roar_add_audio_test(test_audio_merge tests/audio_merge.cpp)
+roar_add_audio_test(test_audio_wav tests/audio_wav.cpp)
+roar_add_audio_test(test_audio_capi tests/audio_capi.cpp)

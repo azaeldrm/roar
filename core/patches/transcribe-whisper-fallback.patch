@@ -1,0 +1,371 @@
+roar: fix Whisper temperature-fallback logprob scaling, prompt-free recovery, and best-tier selection:
+- logprob_of_token_hf: compute log_softmax on raw unscaled logits (not logits * T, which crushed avg_logprob
+  to -7.5 / -4.3 / -1.7 at T = 0.2 / 0.4 / 0.6 and forced every fallback straight to T = 1.0).
+- whisper_run: when temperature fallback is active and prev_tokens is non-empty, retry T = t0 once without
+  prev_tokens (reusing encoder output & cross-KV, refreshing no_speech_prob) before escalating to T > 0.
+- whisper_run / whisper_run_batch: when no tier satisfies compression_ratio_thold && logprob_thold, keep the
+  best non-repeating candidate (highest avg_logprob) instead of unconditionally accepting hot T = 1.0 output.
+
+--- a/src/arch/whisper/model.cpp
++++ b/src/arch/whisper/model.cpp
+@@ -905,20 +905,21 @@
+     return best_id;
+ }
+ 
+-// Compute log_softmax(logits * rescale_T)[token_id] in the numerically
+-// stable form (subtract max before exp). rescale_T = T if T > 0 else 1
+-// — matches HF _retrieve_avg_logprobs scaling convention (the logits
+-// stay the same shape but their relative gaps widen at low T, which is
+-// the HF semantic choice).
++// Compute log_softmax(logits)[token_id] on the raw unscaled logits in the
++// numerically stable form (subtract max before exp).
++// HF's _retrieve_avg_logprobs multiplies warped scores (logits / T) by T to
++// recover raw logits; here `logits` are already unscaled, so no T multiplier
++// is applied (multiplying raw logits by T < 1 flattens the distribution and
++// drives avg_logprob below logprob_thold at T = 0.2..0.6).
+ float logprob_of_token_hf(const std::vector<float> & logits, int token_id, float temperature) {
++    (void) temperature;
+     const int n = static_cast<int>(logits.size());
+     if (token_id < 0 || token_id >= n) {
+         return -INFINITY;
+     }
+-    const float rescale_T = (temperature > 0.0f) ? temperature : 1.0f;
+-    float       max_l     = -INFINITY;
++    float max_l = -INFINITY;
+     for (int i = 0; i < n; ++i) {
+-        const float l = logits[i] * rescale_T;
++        const float l = logits[i];
+         if (std::isfinite(l) && l > max_l) {
+             max_l = l;
+         }
+@@ -928,7 +929,7 @@
+     }
+     double sum_exp = 0.0;
+     for (int i = 0; i < n; ++i) {
+-        const float l = logits[i] * rescale_T;
++        const float l = logits[i];
+         if (std::isfinite(l)) {
+             sum_exp += std::exp(static_cast<double>(l - max_l));
+         }
+@@ -937,7 +938,7 @@
+         return -INFINITY;
+     }
+     const float log_Z = max_l + static_cast<float>(std::log(sum_exp));
+-    return logits[token_id] * rescale_T - log_Z;
++    return logits[token_id] - log_Z;
+ }
+ 
+ #ifdef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
+@@ -1991,35 +1992,47 @@
+         int next_id = 0;
+ 
+         // Temperature fallback setup. Per-chunk tuple [t0, t0+dt, ...] up to
+-        // 1.0; default [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]. A tier is accepted when
+-        // compression_ratio < thold AND avg_logprob > thold; if all fail, keep
+-        // the last tier's output. Thresholds use INF sentinels to mean disabled.
+-        std::vector<float> temperatures;
+-        temperatures.push_back(wp->temperature);
++        // 1.0; default [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]. When prev_tokens is
++        // non-empty and fallback is enabled, insert a prompt-free retry at t0
++        // before escalating to T > 0 so a prompt-induced loop or low-logprob
++        // collapse recovers greedily without re-running the encoder or cross-KV.
++        // A tier is accepted immediately when compression_ratio <= thold AND
++        // avg_logprob >= thold; if all fail, keep the best non-repeating tier
++        // (highest avg_logprob) instead of blindly accepting hot T=1.0 output.
++        struct FallbackTier {
++            float T;
++            bool  drop_prev;
++        };
++        std::vector<FallbackTier> tiers;
++        tiers.push_back({ wp->temperature, false });
+         if (wp->temperature_inc > 0.0f) {
++            if (!prev_tokens.empty()) {
++                tiers.push_back({ wp->temperature, true });
++            }
+             for (float T = wp->temperature + wp->temperature_inc; T <= 1.0f + 1e-4f; T += wp->temperature_inc) {
+-                temperatures.push_back(T);
++                tiers.push_back({ T, !prev_tokens.empty() });
+             }
+         }
+ 
+-        // Accepted-tier output (commits every tier so the last-fallback
+-        // is returned when no tier passes thresholds).
++        // Accepted-tier output (tracks the best candidate when no tier passes
++        // thresholds so a coherent low-T decode is never overwritten by hot
++        // T=1.0 gibberish).
+         std::vector<int32_t> accepted_generated_ids;
+         std::vector<int32_t> accepted_generated_text_ids;
+         float                accepted_T           = 0.0f;
+         float                accepted_compression = 0.0f;
+-        float                accepted_avg_logprob = 0.0f;
++        float                accepted_avg_logprob = -std::numeric_limits<float>::infinity();
+         int                  accepted_n_fallbacks = 0;
++        bool                 have_accepted        = false;
++        bool                 accepted_comp_ok     = false;
+ 
+         // No-speech: probability captured from the SOT-position row of the
+-        // prompt-pass logits (tier 0 only), matching HF WhisperNoSpeechDetection
+-        // which reads logits[:, begin_index - start_of_trans_offset]. The token
+-        // id is positional: no_speech = notimestamps - 1 (multilingual 50362,
+-        // .en 50361). When the no-speech skip fires, the chunk's output is
+-        // discarded and seek advances a full window (no fallback attempted).
++        // prompt-pass logits (tier 0, and refreshed once if fallback strips
++        // prev_tokens, which otherwise depresses no_speech_prob).
+         const int no_speech_token_id         = cm->hparams.no_timestamps_token_id - 1;
+         float     no_speech_prob             = 0.0f;
+         bool      no_speech_prob_captured    = false;
++        bool      no_speech_from_drop_prev   = false;
+         bool      no_speech_fired_this_chunk = false;
+ 
+         // HF _retrieve_compression_ratio convention: the ratio is computed over
+@@ -2110,8 +2123,13 @@
+         }
+ 
+         // ----- Tier loop (temperature fallback) -----
+-        for (size_t ti = 0; ti < temperatures.size(); ++ti) {
+-            const float tier_T = temperatures[ti];
++        const std::vector<int32_t> prompt_ids_no_prev(prompt_ids.begin() + sot_index, prompt_ids.end());
++        for (size_t ti = 0; ti < tiers.size(); ++ti) {
++            const float                  tier_T            = tiers[ti].T;
++            const bool                   drop_prev         = tiers[ti].drop_prev;
++            const std::vector<int32_t> & active_prompt_ids = drop_prev ? prompt_ids_no_prev : prompt_ids;
++            const int                    active_seq_len    = static_cast<int>(active_prompt_ids.size());
++            const int                    active_sot_index  = drop_prev ? 0 : sot_index;
+ 
+             // Per-tier reset. Self-cache resets every tier (each tier
+             // generates its own token sequence); cross-cache stays
+@@ -2141,7 +2159,7 @@
+                 }
+                 const int    kv_pad = kv_pad_self_attn(cm->decoder_plan().primary_kind, cc->decoder_use_flash);
+                 DecoderBuild db     = build_decoder_graph_kv(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache,
+-                                                             /*n_tokens=*/seq_len, /*n_past=*/0, T_enc_local,
++                                                             /*n_tokens=*/active_seq_len, /*n_past=*/0, T_enc_local,
+                                                              /*kv_pad=*/kv_pad,
+                                                              /*skip_log_softmax=*/false, cc->decoder_use_flash);
+                 if (db.out == nullptr || db.graph == nullptr) {
+@@ -2156,25 +2174,27 @@
+                     return TRANSCRIBE_ERR_OOM;
+                 }
+ 
+-                ggml_backend_tensor_set(db.token_ids_in, prompt_ids.data(), 0, prompt_ids.size() * sizeof(int32_t));
+-                std::vector<int32_t> pos_ids(seq_len);
+-                for (int i = 0; i < seq_len; ++i) {
++                ggml_backend_tensor_set(db.token_ids_in, active_prompt_ids.data(), 0,
++                                        active_prompt_ids.size() * sizeof(int32_t));
++                std::vector<int32_t> pos_ids(active_seq_len);
++                for (int i = 0; i < active_seq_len; ++i) {
+                     pos_ids[i] = i;
+                 }
+                 ggml_tensor * pos_in = ggml_graph_get_tensor(db.graph, "dec.pos_ids");
+                 ggml_backend_tensor_set(pos_in, pos_ids.data(), 0, pos_ids.size() * sizeof(int32_t));
+ 
+                 if (db.causal_mask_in != nullptr) {
+-                    // Mask shape: [n_kv, n_tokens] = [n_kv, seq_len].
++                    // Mask shape: [n_kv, n_tokens] = [n_kv, active_seq_len].
+                     // db.causal_mask_in carries the runtime n_kv (may
+-                    // be padded beyond seq_len for FA alignment).
++                    // be padded beyond active_seq_len for FA alignment).
+                     const int          n_kv_mask = static_cast<int>(db.causal_mask_in->ne[0]);
+-                    std::vector<float> mask(static_cast<size_t>(n_kv_mask) * seq_len);
+-                    for (int q = 0; q < seq_len; ++q) {
++                    std::vector<float> mask(static_cast<size_t>(n_kv_mask) * active_seq_len);
++                    for (int q = 0; q < active_seq_len; ++q) {
+                         for (int k = 0; k < n_kv_mask; ++k) {
+-                            // Causal in [0, seq_len), -inf for padded
+-                            // slots in [seq_len, n_kv_mask).
+-                            mask[static_cast<size_t>(q) * n_kv_mask + k] = (k < seq_len && k <= q) ? 0.0f : -1e9f;
++                            // Causal in [0, active_seq_len), -inf for padded
++                            // slots in [active_seq_len, n_kv_mask).
++                            mask[static_cast<size_t>(q) * n_kv_mask + k] =
++                                (k < active_seq_len && k <= q) ? 0.0f : -1e9f;
+                         }
+                     }
+                     ggml_backend_tensor_set(db.causal_mask_in, mask.data(), 0, mask.size() * sizeof(float));
+@@ -2185,8 +2205,8 @@
+                     // for k in [0, T_enc), -inf for trailing padded
+                     // slots — same for every query row.
+                     const int          n_kv_cross = static_cast<int>(db.cross_mask_in->ne[0]);
+-                    std::vector<float> mask(static_cast<size_t>(n_kv_cross) * seq_len);
+-                    for (int q = 0; q < seq_len; ++q) {
++                    std::vector<float> mask(static_cast<size_t>(n_kv_cross) * active_seq_len);
++                    for (int q = 0; q < active_seq_len; ++q) {
+                         for (int k = 0; k < n_kv_cross; ++k) {
+                             mask[static_cast<size_t>(q) * n_kv_cross + k] = (k < T_enc_local) ? 0.0f : -1e9f;
+                         }
+@@ -2201,8 +2221,8 @@
+                     return TRANSCRIBE_ERR_BACKEND;
+                 }
+                 cc->perf.prompt_compute.add(ggml_time_us() - t_prompt_compute_start);
+-                cc->kv_cache.n    = seq_len;
+-                cc->kv_cache.head = seq_len;
++                cc->kv_cache.n    = active_seq_len;
++                cc->kv_cache.head = active_seq_len;
+ 
+                 tier_try_dump("dec.token_emb", db.dumps.token_emb, "decoder.embedding");
+                 tier_try_dump("dec.pos_emb", db.dumps.pos_emb, "decoder.position_embedding");
+@@ -2219,19 +2239,17 @@
+ 
+                 const size_t row_bytes = static_cast<size_t>(vocab_size) * sizeof(float);
+ 
+-                // Capture no_speech_prob from the RAW SOT-position row, matching
+-                // HF WhisperNoSpeechDetection: logits[:, begin_index -
+-                // start_of_trans_offset] collapses to logits[:, sot_index]
+-                // (sot_index = position of <|startoftranscript|> in the prefix =
+-                // len(prev_tokens), 0 with no prev tokens). Tier 0 only. Read
+-                // into a temp buffer so the suppress / timestamp rules applied
+-                // to last_logits below don't contaminate the measurement.
+-                if (ti == 0 && !no_speech_prob_captured && no_speech_token_id >= 0 &&
++                // Capture no_speech_prob from the RAW SOT-position row (tier 0,
++                // and once more on the first prompt-free fallback tier so the
++                // un-prompted acoustic no-speech probability governs fallback).
++                const bool capture_no_speech =
++                    (!no_speech_prob_captured && ti == 0) || (drop_prev && !no_speech_from_drop_prev);
++                if (capture_no_speech && no_speech_token_id >= 0 &&
+                     no_speech_token_id < static_cast<int>(vocab_size)) {
+                     std::vector<float> sot_logits(static_cast<size_t>(vocab_size));
+                     const int64_t      t_prompt_tget_sot = ggml_time_us();
+                     ggml_backend_tensor_get(db.dumps.logits_raw, sot_logits.data(),
+-                                            row_bytes * static_cast<size_t>(sot_index), row_bytes);
++                                            row_bytes * static_cast<size_t>(active_sot_index), row_bytes);
+                     cc->perf.prompt_tensor_get.add(ggml_time_us() - t_prompt_tget_sot);
+                     float max_l = -std::numeric_limits<float>::infinity();
+                     for (auto l : sot_logits) {
+@@ -2255,12 +2273,15 @@
+                     }
+                     no_speech_prob          = (sum > 0.0) ? static_cast<float>(ns / sum) : 0.0f;
+                     no_speech_prob_captured = true;
++                    if (drop_prev) {
++                        no_speech_from_drop_prev = true;
++                    }
+                 }
+ 
+                 // Last-row logits → first generated token.
+                 const int64_t t_prompt_tget_last = ggml_time_us();
+                 ggml_backend_tensor_get(db.dumps.logits_raw, last_logits.data(),
+-                                        row_bytes * static_cast<size_t>(seq_len - 1), row_bytes);
++                                        row_bytes * static_cast<size_t>(active_seq_len - 1), row_bytes);
+                 cc->perf.prompt_tensor_get.add(ggml_time_us() - t_prompt_tget_last);
+ 
+                 const int64_t t_prompt_cpu_start      = ggml_time_us();
+@@ -2303,7 +2324,7 @@
+             //     writes via ggml_set_rows at runtime kv_idx, FA reads a fixed
+             //     max_n_kv window with a runtime mask).
+             //   CPU/debug: per-step build_decoder_graph_kv with dynamic n_kv.
+-            int        n_past         = seq_len;
++            int        n_past         = active_seq_len;
+             const bool primary_is_gpu = cm->decoder_plan().primary_kind != transcribe::BackendKind::Cpu &&
+                                         cm->decoder_plan().primary_kind != transcribe::BackendKind::Accel &&
+                                         cm->decoder_plan().primary_kind != transcribe::BackendKind::Unknown;
+@@ -2312,7 +2333,7 @@
+             // Sized to fit prompt + max generated tail, padded to next pow2,
+             // capped at n_ctx_decoder (448).
+             int max_n_kv = 256;
+-            while (max_n_kv < seq_len + k_max_new_tokens) {
++            while (max_n_kv < active_seq_len + k_max_new_tokens) {
+                 max_n_kv *= 2;
+             }
+             if (max_n_kv > static_cast<int>(n_ctx_decoder)) {
+@@ -2342,10 +2363,10 @@
+                     return TRANSCRIBE_ERR_OOM;
+                 }
+ 
+-                // Self-attn mask: [0, seq_len) populated by prompt pass
+-                // are attendable; [seq_len, max_n_kv) start as -inf.
++                // Self-attn mask: [0, active_seq_len) populated by prompt pass
++                // are attendable; [active_seq_len, max_n_kv) start as -inf.
+                 step_mask.assign(max_n_kv, mask_neg_inf);
+-                for (int p = 0; p < seq_len; ++p) {
++                for (int p = 0; p < active_seq_len; ++p) {
+                     step_mask[p] = mask_zero;
+                 }
+ 
+@@ -2544,23 +2565,33 @@
+             const bool no_speech_should_skip =
+                 no_speech_prob > wp->no_speech_thold && tier_avg_logprob < wp->logprob_thold;
+ 
+-            // Commit the tier's output unconditionally so the last-tried tier
+-            // wins when no tier passes (matches HF generate_with_fallback). A
+-            // no_speech_should_skip is discarded below after recording metrics.
+-            accepted_generated_ids      = generated_ids;
+-            accepted_generated_text_ids = generated_text_ids;
+-            accepted_T                  = tier_T;
+-            accepted_compression        = tier_comp_ratio;
+-            accepted_avg_logprob        = tier_avg_logprob;
+-            accepted_n_fallbacks        = static_cast<int>(ti);
++            auto commit_tier = [&]() {
++                accepted_generated_ids      = generated_ids;
++                accepted_generated_text_ids = generated_text_ids;
++                accepted_T                  = tier_T;
++                accepted_compression        = tier_comp_ratio;
++                accepted_avg_logprob        = tier_avg_logprob;
++                accepted_n_fallbacks        = static_cast<int>(ti);
++                accepted_comp_ok            = comp_ok;
++                have_accepted               = true;
++            };
+ 
+             if (no_speech_should_skip) {
++                commit_tier();
+                 no_speech_fired_this_chunk = true;
+                 break;
+             }
+             if (comp_ok && lp_ok) {
++                commit_tier();
+                 break;
+             }
++            const bool better_candidate =
++                !have_accepted || (comp_ok && !accepted_comp_ok) ||
++                (comp_ok == accepted_comp_ok &&
++                 (comp_ok ? (tier_avg_logprob > accepted_avg_logprob) : (tier_comp_ratio < accepted_compression)));
++            if (better_candidate) {
++                commit_tier();
++            }
+         }
+ 
+         // Hand off the accepted tier to segment emission. A no-speech-fired
+@@ -3264,6 +3295,10 @@
+     std::vector<float>                ns_prob(static_cast<size_t>(n), 0.0f);
+     std::vector<std::vector<int32_t>> acc_gen(static_cast<size_t>(n)), acc_gen_text(static_cast<size_t>(n));
+     std::vector<char>                 acc_hit_eos(static_cast<size_t>(n), 0);
++    std::vector<char>                 acc_have(static_cast<size_t>(n), 0);
++    std::vector<char>                 acc_comp_ok(static_cast<size_t>(n), 0);
++    std::vector<float>                acc_avg_lp(static_cast<size_t>(n), -std::numeric_limits<float>::infinity());
++    std::vector<float>                acc_comp_ratio(static_cast<size_t>(n), std::numeric_limits<float>::infinity());
+     std::vector<char>                 accepted_done(static_cast<size_t>(n), 0);
+     std::vector<std::mt19937>         rng(static_cast<size_t>(n));
+     {
+@@ -3494,18 +3529,30 @@
+             const float comp_ratio = compute_compression_ratio_hf(comp_tail, vocab_size);
+             const float avg_lp =
+                 nlp[b] > 0 ? static_cast<float>(sumlp[b] / nlp[b]) : -std::numeric_limits<float>::infinity();
+-            // Record this tier's output (last tier wins if none accepts).
+-            acc_gen[b]      = gen[b];
+-            acc_gen_text[b] = gen_text[b];
+-            acc_hit_eos[b]  = hit_eos[b];
+-
+             const bool comp_ok = comp_ratio <= wp->compression_ratio_thold;
+             const bool lp_ok   = avg_lp >= wp->logprob_thold;
+             const bool ns_skip = ns_prob[b] > wp->no_speech_thold && avg_lp < wp->logprob_thold;
+             if (ns_skip) {
+                 finalize(b, std::vector<int32_t>{}, std::vector<int32_t>{});
+             } else if (comp_ok && lp_ok) {
++                acc_gen[b]      = gen[b];
++                acc_gen_text[b] = gen_text[b];
++                acc_hit_eos[b]  = hit_eos[b];
+                 finalize(b, acc_gen[b], acc_gen_text[b]);
++            } else {
++                const bool better =
++                    !acc_have[b] || (comp_ok && !acc_comp_ok[b]) ||
++                    (comp_ok == (acc_comp_ok[b] != 0) &&
++                     (comp_ok ? (avg_lp > acc_avg_lp[b]) : (comp_ratio < acc_comp_ratio[b])));
++                if (better) {
++                    acc_gen[b]        = gen[b];
++                    acc_gen_text[b]   = gen_text[b];
++                    acc_hit_eos[b]    = hit_eos[b];
++                    acc_have[b]       = 1;
++                    acc_comp_ok[b]    = comp_ok ? 1 : 0;
++                    acc_avg_lp[b]     = avg_lp;
++                    acc_comp_ratio[b] = comp_ratio;
++                }
+             }
+             // else: escalate to the next tier.
+         }

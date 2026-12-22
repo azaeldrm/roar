@@ -1,0 +1,18 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+android {
+  namespace "dev.azaeldrm.roar"
+  // Compile android-core's Kotlin sources and manifest directly in this single Gradle project so Expo autolinking
+  // works out of the box with no consumer settings.gradle edits.
+  sourceSets {
+    main {
+      manifest.srcFile "../android-core/src/main/AndroidManifest.xml"
+      java.srcDirs += ["../android-core/src/main/java"]
+    }
+  }
+}
+
+apply from: "../android-core/gradle/roar-native.gradle"

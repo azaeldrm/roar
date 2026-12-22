@@ -1,0 +1,83 @@
+{
+  "engine": {
+    "name": "transcribe.cpp",
+    "version": "0.6.0",
+    "commit": "fcdf11ce393741db1bf7a84c9d3b6d74c6684866",
+    "url": "https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/fcdf11ce393741db1bf7a84c9d3b6d74c6684866",
+    "sha256": "2549f11a50447b95db742844b0c1f7c9eb4a9fa9408aa23ff800e34aa7a1a8a2"
+  },
+  "openclHeaders": {
+    "commit": "8a97ebc88daa3495d6f57ec10bb515224400186f",
+    "url": "https://codeload.github.com/KhronosGroup/OpenCL-Headers/tar.gz/8a97ebc88daa3495d6f57ec10bb515224400186f",
+    "sha256": "211b3897f91136a9d4ceeb7b892cae88388408ff6c4d06428e9d3f0face2ee53"
+  },
+  "openclIcdLoader": {
+    "commit": "ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f",
+    "url": "https://codeload.github.com/KhronosGroup/OpenCL-ICD-Loader/tar.gz/ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f",
+    "sha256": "2af329e7873817e8d568e9716532b8958bf722aef5ffa693718e0a6b52e94059"
+  },
+  "llamaCpp": {
+    "commit": "ddf699022c3ad086134cb41aa1d6f0cea66c8996",
+    "url": "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/ddf699022c3ad086134cb41aa1d6f0cea66c8996",
+    "sha256": "bf9d491f29a7ccdda5015ad1185584052ef1d8dff7861d997db416ef2d289e4b"
+  },
+  "fastrpc": {
+    "commit": "cee3789f0dad7238908acf3c6fded7d17a71ba6a",
+    "url": "https://codeload.github.com/qualcomm/fastrpc/tar.gz/cee3789f0dad7238908acf3c6fded7d17a71ba6a",
+    "sha256": "71f8294aebc9ad0a440293ae64976e9a0610d97235234639d7c0eef2c83acec6"
+  },
+  "hexagonToolchain": {
+    "name": "llvm-project",
+    "url": "https://github.com/llvm/llvm-project.git",
+    "commit": "a3d24e4a4eb6066c4f3cb0cab31c452994c1c635"
+  },
+  "files": [
+    {
+      "id": "whisper",
+      "name": "Whisper",
+      "prefix": "whisper-large-v3-turbo-q8_0",
+      "size": 886381728,
+      "sha256": "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
+      "url": "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q8_0.gguf",
+      "gpu": true,
+      "hints": true,
+      "strict": false,
+      "npuDecoder": "gpu"
+    },
+    {
+      "id": "whisperSmall",
+      "name": "Whisper Small",
+      "prefix": "whisper-small-q8_0",
+      "size": 269751136,
+      "sha256": "9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860",
+      "url": "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q8_0.gguf",
+      "gpu": false,
+      "hints": true,
+      "strict": false
+    },
+    {
+      "id": "nano",
+      "name": "Cohere Nano",
+      "prefix": "cohere-transcribe-2.0-nano-q8_0",
+      "size": 527797280,
+      "sha256": "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+      "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+      "gpu": false,
+      "hints": false,
+      "strict": true,
+      "npuDecoder": "cpu"
+    },
+    {
+      "id": "cohere2b",
+      "name": "Cohere 2B",
+      "prefix": "cohere-transcribe-2.0-q8_0",
+      "size": 2352361856,
+      "sha256": "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+      "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+      "gpu": false,
+      "hints": true,
+      "strict": true,
+      "npuDecoder": "cpu"
+    }
+  ]
+}

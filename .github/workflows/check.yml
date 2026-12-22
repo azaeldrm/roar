@@ -1,0 +1,40 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Install CMake, Ninja, unzip, and zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build unzip zip
+      - name: Cache core downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            core/build/check/transcribe_src-prefix/src
+            !core/build/check/transcribe_src-prefix/src/transcribe_src
+            !core/build/check/transcribe_src-prefix/src/transcribe_src-stamp
+          key: core-downloads-${{ runner.os }}-${{ hashFiles('core/models.json') }}
+      - run: npm ci
+      - run: npm run check

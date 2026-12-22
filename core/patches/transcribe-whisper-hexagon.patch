@@ -1,0 +1,69 @@
+Whisper's encoder on ggml-hexagon: pass attention K/V as F16. The backend's FLASH_ATTN_EXT takes F16 or Q8_0 K/V only,
+so F32 K/V sent all 32 layers to the CPU (S24 Ultra, 11 s clip: encode 4300 ms, 880 ms with this). Other backends are unchanged.
+
+--- a/src/arch/whisper/encoder.cpp
++++ b/src/arch/whisper/encoder.cpp
+@@ -28,6 +28,7 @@
+ #include "weights.h"
+ 
+ #include <cmath>
++#include <cstring>
+ #include <cstdio>
+ #include <cstdlib>
+ 
+@@ -66,7 +67,8 @@
+                           ggml_tensor *  out_b,
+                           int            n_heads,
+                           int            d_model,
+-                          bool           use_flash) {
++                          bool           use_flash,
++                          bool           kv_f16) {
+     const int     head_dim = d_model / n_heads;
+     const float   scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+     const int64_t T        = x->ne[1];
+@@ -100,8 +102,9 @@
+     if (use_flash) {
+         // flash_attn_ext wants q/k/v contiguous.
+         ggml_tensor * q_c = ggml_cont(ctx, q);
+-        ggml_tensor * k_c = ggml_cont(ctx, k);
+-        ggml_tensor * v_c = ggml_cont(ctx, v);
++        // ggml-hexagon's attention takes F16 (or Q8_0) K/V only; F32 would send every layer back to the CPU.
++        ggml_tensor * k_c = kv_f16 ? ggml_cast(ctx, k, GGML_TYPE_F16) : ggml_cont(ctx, k);
++        ggml_tensor * v_c = kv_f16 ? ggml_cast(ctx, v, GGML_TYPE_F16) : ggml_cont(ctx, v);
+         o                 = ggml_flash_attn_ext(ctx, q_c, k_c, v_c, nullptr, scale, 0.0f, 0.0f);
+         o                 = ggml_reshape_2d(ctx, o, d_model, T);
+     } else {
+@@ -156,12 +159,13 @@
+                           const WhisperEncBlock & b,
+                           int                     n_heads,
+                           int                     d_model,
+-                          bool                    use_flash) {
++                          bool                    use_flash,
++                          bool                    kv_f16) {
+     // Self-attention sublayer.
+     {
+         ggml_tensor * y = layer_norm(ctx, x, b.norm_attn_w, b.norm_attn_b);
+         y = mha_encoder(ctx, y, b.attn_q_w, b.attn_q_b, b.attn_k_w, b.attn_v_w, b.attn_v_b, b.attn_out_w, b.attn_out_b,
+-                        n_heads, d_model, use_flash);
++                        n_heads, d_model, use_flash, kv_f16);
+         x = ggml_add(ctx, x, y);
+     }
+     // FFN sublayer.
+@@ -181,7 +185,7 @@
+                                  int                    n_mel_frames,
+                                  bool                   use_flash,
+                                  const char *           backend_name) {
+-    (void) backend_name;
++    const bool kv_f16 = backend_name != nullptr && std::strncmp(backend_name, "HTP", 3) == 0;
+ 
+     EncoderBuild eb{};
+ 
+@@ -265,7 +269,7 @@
+     const int n_blocks = static_cast<int>(w.enc_blocks.size());
+     eb.dumps.block_outs.reserve(static_cast<size_t>(n_blocks));
+     for (int i = 0; i < n_blocks; ++i) {
+-        x = build_block(ctx, x, w.enc_blocks[i], n_heads, d_model, use_flash);
++        x = build_block(ctx, x, w.enc_blocks[i], n_heads, d_model, use_flash, kv_f16);
+ 
+         // Name every block for layer-by-layer comparison. block0 / block_last
+         // are stashed separately for callers that only want the spot-check pair.

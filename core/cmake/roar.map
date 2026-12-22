@@ -1,0 +1,6 @@
+{
+    global:
+        roar_*;
+    local:
+        *;
+};

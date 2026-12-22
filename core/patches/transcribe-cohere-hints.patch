@@ -1,0 +1,148 @@
+roar: decoder phrase boost (vocabulary hints) for Cohere Transcribe 2 (cohere_v2):
+- src/arch/cohere_v2/capabilities.cpp: advertises TRANSCRIBE_FEATURE_VOCABULARY (no context-text prompt).
+- src/arch/cohere_v2/model.cpp: builds a PhraseBoost trie from transcribe_run_params::vocabulary with score 5.0
+  and first-token bonus 0.0 (matching PhraseBoost default), encoding each term and its first-letter case-flipped
+  variant, and applies it to single-stream greedy decoding without ever overriding EOS.
+
+--- a/src/arch/cohere_v2/capabilities.cpp
++++ b/src/arch/cohere_v2/capabilities.cpp
+@@ -21,6 +21,7 @@
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_LONG_FORM, true);
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE, true);
++    transcribe::set_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY, true);
+ }
+ 
+ }  // namespace transcribe::cohere_v2
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -26,9 +26,12 @@
+ #include "transcribe-log.h"
+ #include "transcribe-mel.h"
+ #include "transcribe-meta.h"
++#include "transcribe-phrase-boost.h"
++#include "transcribe-prompting.h"
+ #include "weights.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+@@ -487,6 +490,7 @@
+ 
+ struct RunConfig {
+     std::vector<int32_t>      prompt;
++    std::vector<std::string>  terms;  // vocabulary terms for greedy decoder phrase boost
+     std::string               language;  // a code, or "auto"
+     transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
+     DumpLevel                 dump    = DumpLevel::None;
+@@ -524,6 +528,7 @@
+ 
+     // Prompt: prefix + style + language (P apply_transcription_request).
+     rc.prompt = hp.prompt_prefix_ids;
++    rc.terms  = transcribe::prompting::terms(params);
+     std::string style;
+     switch (params != nullptr ? params->transcript_style : TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT) {
+         case TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM:
+@@ -814,6 +819,45 @@
+ // Decoder: greedy generation over one or more streams
+ // ---------------------------------------------------------------------------
+ 
++// Token-level vocabulary phrase boost for Cohere Transcribe 2 (roar): score 5.0 per
++// continuation token and 0.0 on each term's first token (upstream PhraseBoost default).
++constexpr float kPhraseBoostScore = 5.0f;
++
++// Encodes each term and its first-letter case-flipped variant (so capitalized names match
++// mid-sentence and lowercase names match sentence-initial), skipping any containing unk_id.
++void build_boost(const CohereV2Model * m, const std::vector<std::string> & terms, transcribe::PhraseBoost & boost) {
++    std::vector<std::vector<int32_t>> phrases;
++    for (std::string term : terms) {
++        for (int k = 0; k < 2; ++k) {
++            std::vector<int32_t> ids = m->text.encode(term);
++            if (std::find(ids.begin(), ids.end(), m->hparams.unk_id) == ids.end()) {
++                phrases.push_back(std::move(ids));
++            }
++            if (term.empty() || !std::isalpha(static_cast<unsigned char>(term[0]))) {
++                break;
++            }
++            term[0] ^= 0x20;
++        }
++    }
++    boost.build(phrases, kPhraseBoostScore);
++}
++
++// Applies phrase-boost bonuses to one greedy step without ever overriding EOS.
++int32_t boosted_token(const transcribe::PhraseBoost & boost, int & state, ggml_tensor * logits, size_t row, int n_vocab,
++                      int32_t plain, int32_t eos, std::vector<float> & scratch) {
++    if (plain == eos) {
++        return eos;
++    }
++    scratch.resize(static_cast<size_t>(n_vocab));
++    ggml_backend_tensor_get(logits, scratch.data(), row * static_cast<size_t>(n_vocab) * sizeof(float),
++                            static_cast<size_t>(n_vocab) * sizeof(float));
++    boost.apply(state, scratch.data(), n_vocab, eos);
++    scratch[static_cast<size_t>(eos)] = -INFINITY;
++    const int32_t best = static_cast<int32_t>(std::max_element(scratch.begin(), scratch.end()) - scratch.begin());
++    state              = boost.next(state, best);
++    return best;
++}
++
+ struct StreamOut {
+     std::vector<int32_t> generated;  // without eos
+     bool                 eos       = false;
+@@ -826,6 +870,7 @@
+     ggml_type                    kv_type   = GGML_TYPE_F32;
+     DumpLevel                    dump      = DumpLevel::None;  // single stream only
+     bool                         long_form = false;
++    const transcribe::PhraseBoost * boost  = nullptr;          // single stream only
+ };
+ 
+ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
+@@ -864,6 +909,8 @@
+     const int                    eos    = hp.eos_id;
+     const bool                   single = (B == 1);
+     outs.assign(B, StreamOut{});
++    int                boost_state = transcribe::PhraseBoost::root;
++    std::vector<float> boost_row;
+ 
+     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+         return st;
+@@ -932,6 +979,10 @@
+         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+         for (int b = 0; b < B; ++b) {
+             next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
++            if (single && req.boost != nullptr) {
++                next[b] = boosted_token(*req.boost, boost_state, dg.logits, static_cast<size_t>(P - 1), hp.vocab_size,
++                                        next[b], eos, boost_row);
++            }
+             streams[b].n_past = P;
+         }
+     }
+@@ -1048,6 +1099,9 @@
+         }
+         std::vector<int32_t> am(static_cast<size_t>(nb));
+         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
++        if (single && req.boost != nullptr) {
++            am[0] = boosted_token(*req.boost, boost_state, dg.logits, 0, hp.vocab_size, am[0], eos, boost_row);
++        }
+         std::vector<int> still;
+         for (int i = 0; i < nb; ++i) {
+             const int b = active[i];
+@@ -1251,6 +1305,8 @@
+     bool                     aborted = false;
+     transcribe_status        err     = TRANSCRIBE_OK;
+     int64_t                  mel_us = 0, enc_us = 0, dec_us = 0;
++    transcribe::PhraseBoost  boost;
++    build_boost(m, rc.terms, boost);
+     for (size_t ci = 0; ci < spans.size(); ++ci) {
+         if (s->poll_abort()) {
+             aborted = true;
+@@ -1298,6 +1354,7 @@
+         dr.cap       = rc.cap;
+         dr.kv_type   = rc.kv_type;
+         dr.dump      = dump;
++        dr.boost     = boost.empty() ? nullptr : &boost;
+         dr.long_form = long_form;
+         st           = decode_streams(s, m, { &enc }, dr, outs);
+         if (!outs.empty()) {

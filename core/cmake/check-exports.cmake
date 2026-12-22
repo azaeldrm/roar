@@ -1,0 +1,28 @@
+# Fails if the host shared library exports anything other than roar_* C ABI entry points,
+# or is missing core audio/engine symbols.
+execute_process(COMMAND "${NM}" -D --defined-only "${LIB}" OUTPUT_VARIABLE exports COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX REPLACE "\n$" "" exports "${exports}")
+string(REPLACE "\n" ";" exports "${exports}")
+
+set(found_count 0)
+set(has_audio FALSE)
+set(has_engine FALSE)
+foreach(line IN LISTS exports)
+    if(line STREQUAL "")
+        continue()
+    endif()
+    if(NOT line MATCHES " roar_[A-Za-z0-9_]+(@|$)")
+        message(FATAL_ERROR "${LIB} exports a non-roar symbol: ${line}")
+    endif()
+    math(EXPR found_count "${found_count} + 1")
+    if(line MATCHES " roar_chunker_create(@|$)")
+        set(has_audio TRUE)
+    endif()
+    if(line MATCHES " roar_engine_load(@|$)")
+        set(has_engine TRUE)
+    endif()
+endforeach()
+
+if(found_count EQUAL 0 OR NOT has_audio OR NOT has_engine)
+    message(FATAL_ERROR "${LIB} is missing expected roar_* exports (count=${found_count}, audio=${has_audio}, engine=${has_engine})")
+endif()

@@ -1,0 +1,992 @@
+Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roar):
+- include/transcribe.h, src/transcribe.cpp: add decoder_backend and decoder_device to
+  transcribe_model_load_params (behind struct_size).
+- src/transcribe-load-common.{h,cpp}: init_decoder_backend() and load_weights_split() place
+  encoder weights on the primary device (e.g. Hexagon HTP) and "dec.*" weights on the decoder
+  device (CPU or OpenCL GPU), with TRANSCRIBE_DECODER_DEVICE env fallback.
+- src/arch/whisper/*, src/arch/cohere_v2/*: run decoder graphs, KV caches, and cross-KV on
+  the decoder plan/scheduler when split, leaving single-backend runs unchanged.
+
+--- a/include/transcribe.h
++++ b/include/transcribe.h
+@@ -1126,6 +1126,10 @@
+     transcribe_device_t        device;
+     bool                       no_mmap;
+     bool                       metadata_only;
++    /* Split-backend decoder placement (roar): when decoder_device is set or decoder_backend != AUTO,
++     * decoder weights and graphs run on that backend while encoder weights and graphs stay on backend/device. */
++    transcribe_backend_request decoder_backend;
++    transcribe_device_t        decoder_device;
+ };
+ 
+ TRANSCRIBE_API void transcribe_model_load_params_init(struct transcribe_model_load_params * params);
+--- a/src/arch/cohere_v2/cohere_v2.h
++++ b/src/arch/cohere_v2/cohere_v2.h
+@@ -75,7 +75,13 @@
+     ggml_context * ctx_meta = nullptr;
+ 
+     transcribe::BackendPlan                plan;
++    transcribe::BackendPlan                dec_plan;
+     transcribe::load_common::WeightStorage weight_storage;
++    transcribe::load_common::WeightStorage dec_weight_storage;
++
++    const transcribe::BackendPlan & decoder_plan() const {
++        return dec_plan.primary != nullptr ? dec_plan : plan;
++    }
+ 
+     // BF16/F16 -> F32 promoted weights (the weight slots point here).
+     ggml_context *        f32_ctx    = nullptr;
+@@ -103,8 +109,12 @@
+     // Decoder caches, reused across runs / chunks (index = batch stream).
+     std::vector<std::unique_ptr<KvCache>> caches;
+ 
++    // Separate decoder scheduler when CohereV2Model::dec_plan is active.
++    ggml_backend_sched_t dec_sched = nullptr;
++
+     CohereV2Session() = default;
+     ~CohereV2Session() override;
++    void on_scratch_released() noexcept override;
+ };
+ 
+ }  // namespace transcribe::cohere_v2
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -78,6 +78,13 @@
+         ctx_meta = nullptr;
+     }
+     weight_storage.reset();
++    dec_weight_storage.reset();
++    for (auto it = dec_plan.scheduler_list.rbegin(); it != dec_plan.scheduler_list.rend(); ++it) {
++        safe_backend_free(*it);
++    }
++    dec_plan.scheduler_list.clear();
++    dec_plan.primary      = nullptr;
++    dec_plan.primary_kind = transcribe::BackendKind::Unknown;
+     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
+         safe_backend_free(*it);
+     }
+@@ -88,6 +95,13 @@
+ 
+ CohereV2Session::~CohereV2Session() {
+     caches.clear();  // frees the KV buffers before the base frees sched / compute_ctx
++    safe_sched_free(dec_sched);
++    dec_sched = nullptr;
++}
++
++void CohereV2Session::on_scratch_released() noexcept {
++    safe_sched_free(dec_sched);
++    dec_sched = nullptr;
+ }
+ 
+ namespace {
+@@ -443,10 +457,14 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    if (const auto st = load_common::init_decoder_backend(m->plan, params, kTag, m->dec_plan); st != TRANSCRIBE_OK) {
++        gguf_free(gguf_data);
++        return st;
++    }
+     m->backend         = ggml_backend_name(m->plan.primary);
+     m->primary_backend = m->plan.primary;
+-    if (const auto st =
+-            load_common::load_weights(loader.path(), gguf_data, m->ctx_meta, m->plan, params, kTag, m->weight_storage);
++    if (const auto st = load_common::load_weights_split(loader.path(), gguf_data, m->ctx_meta, m->plan, m->dec_plan,
++                                                        params, kTag, m->weight_storage, m->dec_weight_storage);
+         st != TRANSCRIBE_OK) {
+         gguf_free(gguf_data);
+         return st;
+@@ -596,8 +614,8 @@
+ // Compute helpers
+ // ---------------------------------------------------------------------------
+ 
+-bool primary_is_cpu(const CohereV2Model * m) {
+-    return m->plan.primary_kind == transcribe::BackendKind::Cpu;
++bool decoder_is_cpu(const CohereV2Model * m) {
++    return m->decoder_plan().primary_kind == transcribe::BackendKind::Cpu;
+ }
+ 
+ transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t graph_size) {
+@@ -626,17 +644,38 @@
+     return TRANSCRIBE_OK;
+ }
+ 
+-transcribe_status alloc_and_compute(CohereV2Session *             s,
++transcribe_status ensure_dec_sched(CohereV2Session * s, CohereV2Model * m, ggml_backend_sched_t & out) {
++    if (m->dec_plan.primary == nullptr) {
++        if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
++            return st;
++        }
++        out = s->sched;
++        return TRANSCRIBE_OK;
++    }
++    if (s->dec_sched == nullptr) {
++        s->dec_sched = ggml_backend_sched_new(m->dec_plan.scheduler_list.data(), nullptr,
++                                              static_cast<int>(m->dec_plan.scheduler_list.size()), 32768, false, true);
++        if (s->dec_sched == nullptr) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new (decoder) failed", kTag);
++            return TRANSCRIBE_ERR_BACKEND;
++        }
++    }
++    transcribe::configure_sched_n_threads(s->dec_sched, s->n_threads);
++    out = s->dec_sched;
++    return TRANSCRIBE_OK;
++}
++
++transcribe_status alloc_and_compute(ggml_backend_sched_t          sched,
+                                     ggml_cgraph *                 g,
+                                     const std::function<void()> & fill,
+                                     const char *                  what) {
+-    ggml_backend_sched_reset(s->sched);
+-    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, g, kTag)) {
++    ggml_backend_sched_reset(sched);
++    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(sched, g, kTag)) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s graph allocation failed (out of memory)", kTag, what);
+         return TRANSCRIBE_ERR_OOM;
+     }
+     fill();
+-    if (const ggml_status gs = ggml_backend_sched_graph_compute(s->sched, g); gs != GGML_STATUS_SUCCESS) {
++    if (const ggml_status gs = ggml_backend_sched_graph_compute(sched, g); gs != GGML_STATUS_SUCCESS) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s compute failed (%d)", kTag, what, static_cast<int>(gs));
+         return TRANSCRIBE_ERR_BACKEND;
+     }
+@@ -769,7 +808,7 @@
+     const bool         dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
+     const int64_t      t_enc0    = ggml_time_us();
+     if (const auto st = alloc_and_compute(
+-            s, eg.graph,
++            s->sched, eg.graph,
+             [&]() {
+                 ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
+                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
+@@ -882,7 +921,7 @@
+         c = std::make_unique<KvCache>();
+     }
+     if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type) {
+-        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type)) {
++        if (!c->init(m->decoder_plan().primary, m->hparams, n_ctx, T, type)) {
+             return nullptr;
+         }
+     }
+@@ -912,7 +951,8 @@
+     int                boost_state = transcribe::PhraseBoost::root;
+     std::vector<float> boost_row;
+ 
+-    if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
++    ggml_backend_sched_t dsched = nullptr;
++    if (const auto st = ensure_dec_sched(s, m, dsched); st != TRANSCRIBE_OK) {
+         return st;
+     }
+     std::vector<DecStream> streams(B);
+@@ -930,7 +970,7 @@
+         }
+         CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c);
+         if (const auto st = alloc_and_compute(
+-                s, cg.graph,
++                dsched, cg.graph,
+                 [&]() {
+                     ggml_backend_tensor_set(cg.enc_in, encs[b]->enc_dec.data(), 0,
+                                             encs[b]->enc_dec.size() * sizeof(float));
+@@ -944,7 +984,7 @@
+     // Batched rows must take the kernel a single stream's rows take (see
+     // DecodeOptions::force_vec_dot): only where llamafile would pick sgemm
+     // for the batch but not for one stream.
+-    const bool sgemm_split = primary_is_cpu(m) && kSgemmMinRows > 1 && cpu_has_llamafile();
++    const bool sgemm_split = decoder_is_cpu(m) && kSgemmMinRows > 1 && cpu_has_llamafile();
+     auto       force_for   = [&](int n_tok, int n_streams) {
+         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
+     };
+@@ -967,7 +1007,7 @@
+             toks.insert(toks.end(), prompt.begin(), prompt.end());
+         }
+         if (const auto st = alloc_and_compute(
+-                s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
++                dsched, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
+             st != TRANSCRIBE_OK) {
+             return st;
+         }
+@@ -1007,7 +1047,7 @@
+     // (DecodeOptions::static_kv), built and allocated once and refilled each
+     // step; rebuilt only when a stream finishes. CPU: the exact-length graph
+     // of every step (the reference-dtype parity path).
+-    const bool       static_steps = !primary_is_cpu(m);
++    const bool       static_steps = !decoder_is_cpu(m);
+     DecodeGraph      sg;
+     std::vector<int> sg_active;
+     int              sg_window = 0;
+@@ -1049,8 +1089,8 @@
+                 }
+                 sg        = build_decode_graph(s->compute_ctx, m->weights, hp, act, opt);
+                 sg_active = active;
+-                ggml_backend_sched_reset(s->sched);
+-                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, sg.graph, kTag)) {
++                ggml_backend_sched_reset(dsched);
++                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dsched, sg.graph, kTag)) {
+                     log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decode step graph allocation failed (out of memory)",
+                             kTag);
+                     return TRANSCRIBE_ERR_OOM;
+@@ -1058,7 +1098,7 @@
+             }
+             dg = sg;
+             fill_static_step_inputs(dg, hp, act, toks);
+-            if (const ggml_status gs = ggml_backend_sched_graph_compute(s->sched, dg.graph);
++            if (const ggml_status gs = ggml_backend_sched_graph_compute(dsched, dg.graph);
+                 gs != GGML_STATUS_SUCCESS) {
+                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decode step compute failed (%d)", kTag, static_cast<int>(gs));
+                 return TRANSCRIBE_ERR_BACKEND;
+@@ -1073,8 +1113,8 @@
+                 }
+                 if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
+                     DecodeGraph wg = build_decode_graph(s->compute_ctx, m->weights, hp, worst, opt);
+-                    ggml_backend_sched_reset(s->sched);
+-                    ggml_backend_sched_reserve(s->sched, wg.graph);
++                    ggml_backend_sched_reset(dsched);
++                    ggml_backend_sched_reserve(dsched, wg.graph);
+                 }
+                 reserved = true;
+             }
+@@ -1083,7 +1123,7 @@
+             }
+             dg = build_decode_graph(s->compute_ctx, m->weights, hp, act, opt);
+             if (const auto st = alloc_and_compute(
+-                    s, dg.graph, [&]() { fill_decode_inputs(dg, hp, act, 1, toks); }, "decode step");
++                    dsched, dg.graph, [&]() { fill_decode_inputs(dg, hp, act, 1, toks); }, "decode step");
+                 st != TRANSCRIBE_OK) {
+                 return st;
+             }
+@@ -1139,7 +1179,7 @@
+             if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
+                 DecodeGraph dg = build_decode_graph(s->compute_ctx, m->weights, hp, one, opt);
+                 if (alloc_and_compute(
+-                        s, dg.graph, [&]() { fill_decode_inputs(dg, hp, one, opt.n_tok, seq); }, "teacher-forced") ==
++                        dsched, dg.graph, [&]() { fill_decode_inputs(dg, hp, one, opt.n_tok, seq); }, "teacher-forced") ==
+                     TRANSCRIBE_OK) {
+                     transcribe::debug::dump_tensor("dec.forced.logits_raw", dg.logits, kTag);
+                 }
+--- a/src/arch/whisper/model.cpp
++++ b/src/arch/whisper/model.cpp
+@@ -59,6 +59,13 @@
+         ctx_meta = nullptr;
+     }
+     weight_storage.reset();
++    dec_weight_storage.reset();
++    for (auto it = dec_plan.scheduler_list.rbegin(); it != dec_plan.scheduler_list.rend(); ++it) {
++        safe_backend_free(*it);
++    }
++    dec_plan.scheduler_list.clear();
++    dec_plan.primary      = nullptr;
++    dec_plan.primary_kind = transcribe::BackendKind::Unknown;
+     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
+         safe_backend_free(*it);
+     }
+@@ -70,11 +77,16 @@
+ WhisperSession::~WhisperSession() {
+     kv_cache.free();
+     enc_out.free();
++    dec_enc_out.free();
++    safe_sched_free(dec_sched);
++    dec_sched = nullptr;
+ }
+ 
+ // Base release_scratch has freed sched/compute_ctx; drop what pointed into them.
+ void WhisperSession::on_scratch_released() noexcept {
+     compute_ctx_size = 0;
++    safe_sched_free(dec_sched);
++    dec_sched = nullptr;
+ }
+ 
+ bool enc_out_init(WhisperEncOut & enc_out, ggml_backend_t backend, int d_model, int T_enc) {
+@@ -532,11 +544,18 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    if (const transcribe_status st =
++            transcribe::load_common::init_decoder_backend(m->plan, params, "whisper", m->dec_plan);
++        st != TRANSCRIBE_OK) {
++        gguf_free(gguf_data);
++        return st;
++    }
+     m->backend         = ggml_backend_name(m->plan.primary);
+     m->primary_backend = m->plan.primary;
+ 
+-    if (const transcribe_status st = transcribe::load_common::load_weights(
+-            loader.path(), gguf_data, m->ctx_meta, m->plan, params, "whisper", m->weight_storage);
++    if (const transcribe_status st = transcribe::load_common::load_weights_split(
++            loader.path(), gguf_data, m->ctx_meta, m->plan, m->dec_plan, params, "whisper", m->weight_storage,
++            m->dec_weight_storage);
+         st != TRANSCRIBE_OK) {
+         gguf_free(gguf_data);
+         return st;
+@@ -572,6 +591,29 @@
+ 
+ namespace {
+ 
++ggml_backend_sched_t ensure_dec_sched(WhisperSession * cc, WhisperModel * cm) {
++    if (cm->dec_plan.primary == nullptr) {
++        if (cc->sched == nullptr) {
++            cc->sched = ggml_backend_sched_new(cm->plan.scheduler_list.data(), nullptr,
++                                               static_cast<int>(cm->plan.scheduler_list.size()), 16384, false, true);
++            if (cc->sched == nullptr) {
++                return nullptr;
++            }
++            transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
++        }
++        return cc->sched;
++    }
++    if (cc->dec_sched == nullptr) {
++        cc->dec_sched = ggml_backend_sched_new(cm->dec_plan.scheduler_list.data(), nullptr,
++                                               static_cast<int>(cm->dec_plan.scheduler_list.size()), 16384, false, true);
++        if (cc->dec_sched == nullptr) {
++            return nullptr;
++        }
++        transcribe::configure_sched_n_threads(cc->dec_sched, cc->n_threads);
++    }
++    return cc->dec_sched;
++}
++
+ // Run the encoder on one mel window, leaving the output in the backend-resident
+ // cc->enc_out.tensor (F32 [d_enc, T_enc]) that downstream graphs read via views
+ // (no host roundtrip). cc->enc_host is populated on demand only for language
+@@ -1760,6 +1802,11 @@
+             st != TRANSCRIBE_OK) {
+             return st;
+         }
++        ggml_backend_sched_t dec_sched = ensure_dec_sched(cc, cm);
++        if (dec_sched == nullptr) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: decoder scheduler init failed");
++            return TRANSCRIBE_ERR_BACKEND;
++        }
+         if (is_first_chunk) {
+             cc->t_encode_us  = ggml_time_us() - t_enc_start;
+             t_decode_start   = ggml_time_us();
+@@ -1785,8 +1832,8 @@
+             if (det_db.out == nullptr || det_db.graph == nullptr) {
+                 return TRANSCRIBE_ERR_GGUF;
+             }
+-            ggml_backend_sched_reset(cc->sched);
+-            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, det_db.graph, "whisper")) {
++            ggml_backend_sched_reset(dec_sched);
++            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, det_db.graph, "whisper")) {
+                 return TRANSCRIBE_ERR_OOM;
+             }
+             const int32_t sot = cm->hparams.decoder_start_token_id;
+@@ -1796,7 +1843,7 @@
+                 const float zero = 0.0f;
+                 ggml_backend_tensor_set(det_db.causal_mask_in, &zero, 0, sizeof(float));
+             }
+-            if (ggml_backend_sched_graph_compute(cc->sched, det_db.graph) != GGML_STATUS_SUCCESS) {
++            if (ggml_backend_sched_graph_compute(dec_sched, det_db.graph) != GGML_STATUS_SUCCESS) {
+                 return TRANSCRIBE_ERR_BACKEND;
+             }
+             const size_t row_bytes = static_cast<size_t>(vocab_size) * sizeof(float);
+@@ -2002,7 +2049,7 @@
+                     !cm->weights.dec_blocks.empty() ? cm->weights.dec_blocks[0].self_q_w : nullptr;
+                 kv_type_g = (probe != nullptr && probe->type == GGML_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+             }
+-            if (!kv_cache_init(cc->kv_cache, cm->plan.primary, static_cast<int>(n_ctx_decoder), T_enc_local,
++            if (!kv_cache_init(cc->kv_cache, cm->decoder_plan().primary, static_cast<int>(n_ctx_decoder), T_enc_local,
+                                cm->hparams.dec_d_model, n_layers, kv_type_g)) {
+                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: KV cache init failed");
+                 return TRANSCRIBE_ERR_OOM;
+@@ -2014,31 +2061,46 @@
+         // (both tier-invariant), so compute once per chunk and reuse across
+         // fallback tiers.
+         {
++            ggml_tensor * enc_for_dec = cc->enc_out.tensor;
++            if (cm->dec_plan.primary != nullptr) {
++                const int d_enc_x = cc->enc_out.d_model;
++                const int T_enc_x = cc->enc_out.T_enc;
++                if (cc->dec_enc_out.tensor == nullptr || cc->dec_enc_out.d_model != d_enc_x ||
++                    cc->dec_enc_out.T_enc != T_enc_x) {
++                    if (!enc_out_init(cc->dec_enc_out, cm->dec_plan.primary, d_enc_x, T_enc_x)) {
++                        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: dec_enc_out init failed");
++                        return TRANSCRIBE_ERR_OOM;
++                    }
++                }
++                const size_t enc_bytes = static_cast<size_t>(d_enc_x) * static_cast<size_t>(T_enc_x) * sizeof(float);
++                cc->enc_host.resize(static_cast<size_t>(d_enc_x) * static_cast<size_t>(T_enc_x));
++                ggml_backend_tensor_get(cc->enc_out.tensor, cc->enc_host.data(), 0, enc_bytes);
++                ggml_backend_tensor_set(cc->dec_enc_out.tensor, cc->enc_host.data(), 0, enc_bytes);
++                enc_for_dec = cc->dec_enc_out.tensor;
++            }
+             const int64_t t_cross_build_start = ggml_time_us();
+             if (!new_compute_ctx(8 * 1024 * 1024)) {
+                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: ggml_init for cross_kv failed");
+                 return TRANSCRIBE_ERR_OOM;
+             }
+             DecoderBuild cross_db = build_cross_kv_graph(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache,
+-                                                         cc->enc_out.tensor, T_enc_local);
++                                                         enc_for_dec, T_enc_local);
+             if (cross_db.graph == nullptr) {
+                 return TRANSCRIBE_ERR_GGUF;
+             }
+             cc->perf.cross_build.add(ggml_time_us() - t_cross_build_start);
+ 
+             const int64_t t_cross_alloc_start = ggml_time_us();
+-            ggml_backend_sched_reset(cc->sched);
+-            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, cross_db.graph, "whisper")) {
++            ggml_backend_sched_reset(dec_sched);
++            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, cross_db.graph, "whisper")) {
+                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: alloc_graph failed (cross_kv)");
+                 return TRANSCRIBE_ERR_OOM;
+             }
+-            // No tensor_set: cross-KV reads cc->enc_out.tensor via
+-            // a view inside build_cross_kv_graph, populated by the
+-            // encoder graph's final ggml_cpy.
++            // No tensor_set: cross-KV reads enc_for_dec via a view inside build_cross_kv_graph.
+             cc->perf.cross_alloc.add(ggml_time_us() - t_cross_alloc_start);
+ 
+             const int64_t t_cross_compute_start = ggml_time_us();
+-            if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, cross_db.graph);
++            if (const ggml_status gs = ggml_backend_sched_graph_compute(dec_sched, cross_db.graph);
+                 gs != GGML_STATUS_SUCCESS) {
+                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: cross_kv compute failed (%d)", static_cast<int>(gs));
+                 return TRANSCRIBE_ERR_BACKEND;
+@@ -2077,7 +2139,7 @@
+                 if (!new_compute_ctx(16 * 1024 * 1024)) {
+                     return TRANSCRIBE_ERR_OOM;
+                 }
+-                const int    kv_pad = kv_pad_self_attn(cm->plan.primary_kind, cc->decoder_use_flash);
++                const int    kv_pad = kv_pad_self_attn(cm->decoder_plan().primary_kind, cc->decoder_use_flash);
+                 DecoderBuild db     = build_decoder_graph_kv(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache,
+                                                              /*n_tokens=*/seq_len, /*n_past=*/0, T_enc_local,
+                                                              /*kv_pad=*/kv_pad,
+@@ -2088,8 +2150,8 @@
+                 cc->perf.prompt_build.add(ggml_time_us() - t_prompt_build_start);
+ 
+                 const int64_t t_prompt_alloc_start = ggml_time_us();
+-                ggml_backend_sched_reset(cc->sched);
+-                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, db.graph, "whisper")) {
++                ggml_backend_sched_reset(dec_sched);
++                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, db.graph, "whisper")) {
+                     log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: alloc_graph failed (prompt)");
+                     return TRANSCRIBE_ERR_OOM;
+                 }
+@@ -2134,7 +2196,7 @@
+                 cc->perf.prompt_alloc.add(ggml_time_us() - t_prompt_alloc_start);
+ 
+                 const int64_t t_prompt_compute_start = ggml_time_us();
+-                if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, db.graph);
++                if (const ggml_status gs = ggml_backend_sched_graph_compute(dec_sched, db.graph);
+                     gs != GGML_STATUS_SUCCESS) {
+                     return TRANSCRIBE_ERR_BACKEND;
+                 }
+@@ -2242,9 +2304,9 @@
+             //     max_n_kv window with a runtime mask).
+             //   CPU/debug: per-step build_decoder_graph_kv with dynamic n_kv.
+             int        n_past         = seq_len;
+-            const bool primary_is_gpu = cm->plan.primary_kind != transcribe::BackendKind::Cpu &&
+-                                        cm->plan.primary_kind != transcribe::BackendKind::Accel &&
+-                                        cm->plan.primary_kind != transcribe::BackendKind::Unknown;
++            const bool primary_is_gpu = cm->decoder_plan().primary_kind != transcribe::BackendKind::Cpu &&
++                                        cm->decoder_plan().primary_kind != transcribe::BackendKind::Accel &&
++                                        cm->decoder_plan().primary_kind != transcribe::BackendKind::Unknown;
+             const bool use_step_graph = primary_is_gpu && !transcribe::debug::enabled();
+ 
+             // Sized to fit prompt + max generated tail, padded to next pow2,
+@@ -2274,8 +2336,8 @@
+                     log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: build_step_graph failed");
+                     return TRANSCRIBE_ERR_GGUF;
+                 }
+-                ggml_backend_sched_reset(cc->sched);
+-                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, sb.graph, "whisper")) {
++                ggml_backend_sched_reset(dec_sched);
++                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, sb.graph, "whisper")) {
+                     log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run: sched_alloc_graph failed (step)");
+                     return TRANSCRIBE_ERR_OOM;
+                 }
+@@ -2336,7 +2398,7 @@
+                     cc->perf.step_alloc.add(ggml_time_us() - t_step_alloc_start);
+ 
+                     const int64_t t_step_compute_start = ggml_time_us();
+-                    if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, sb.graph);
++                    if (const ggml_status gs = ggml_backend_sched_graph_compute(dec_sched, sb.graph);
+                         gs != GGML_STATUS_SUCCESS) {
+                         return TRANSCRIBE_ERR_BACKEND;
+                     }
+@@ -2354,7 +2416,7 @@
+                     if (!new_compute_ctx(4 * 1024 * 1024)) {
+                         return TRANSCRIBE_ERR_OOM;
+                     }
+-                    const int    kv_pad = kv_pad_self_attn(cm->plan.primary_kind, cc->decoder_use_flash);
++                    const int    kv_pad = kv_pad_self_attn(cm->decoder_plan().primary_kind, cc->decoder_use_flash);
+                     DecoderBuild step_db =
+                         build_decoder_graph_kv(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache,
+                                                /*n_tokens=*/1, /*n_past=*/n_past, T_enc_local,
+@@ -2366,8 +2428,8 @@
+                     cc->perf.step_build.add(ggml_time_us() - t_step_build_start);
+ 
+                     const int64_t t_step_alloc_start = ggml_time_us();
+-                    ggml_backend_sched_reset(cc->sched);
+-                    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, step_db.graph, "whisper")) {
++                    ggml_backend_sched_reset(dec_sched);
++                    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, step_db.graph, "whisper")) {
+                         return TRANSCRIBE_ERR_OOM;
+                     }
+ 
+@@ -2400,7 +2462,7 @@
+                     cc->perf.step_alloc.add(ggml_time_us() - t_step_alloc_start);
+ 
+                     const int64_t t_step_compute_start = ggml_time_us();
+-                    if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, step_db.graph);
++                    if (const ggml_status gs = ggml_backend_sched_graph_compute(dec_sched, step_db.graph);
+                         gs != GGML_STATUS_SUCCESS) {
+                         return TRANSCRIBE_ERR_BACKEND;
+                     }
+@@ -2661,9 +2723,9 @@
+     // all handled in-batch; what still peels the WHOLE call to serial is the
+     // device/topology constraints + word timestamps (unsupported) + the
+     // ALL_SEGMENTS-without-condition error (let serial surface it).
+-    const bool                      primary_is_gpu = cm->plan.primary_kind != transcribe::BackendKind::Cpu &&
+-                                                     cm->plan.primary_kind != transcribe::BackendKind::Accel &&
+-                                                     cm->plan.primary_kind != transcribe::BackendKind::Unknown;
++    const bool                      primary_is_gpu = cm->decoder_plan().primary_kind != transcribe::BackendKind::Cpu &&
++                                                     cm->decoder_plan().primary_kind != transcribe::BackendKind::Accel &&
++                                                     cm->decoder_plan().primary_kind != transcribe::BackendKind::Unknown;
+     const transcribe_timestamp_kind req_ts = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_NONE;
+     const bool want_ts = req_ts == TRANSCRIBE_TIMESTAMPS_AUTO || req_ts == TRANSCRIBE_TIMESTAMPS_SEGMENT;
+     if (n == 1 || !cc->decoder_use_flash || !primary_is_gpu || transcribe::debug::enabled() ||
+@@ -2915,8 +2977,12 @@
+             if (det.out == nullptr || det.graph == nullptr) {
+                 return TRANSCRIBE_ERR_GGUF;
+             }
+-            ggml_backend_sched_reset(cc->sched);
+-            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, det.graph, "whisper")) {
++            ggml_backend_sched_t det_sched = ensure_dec_sched(cc, cm);
++            if (det_sched == nullptr) {
++                return TRANSCRIBE_ERR_BACKEND;
++            }
++            ggml_backend_sched_reset(det_sched);
++            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(det_sched, det.graph, "whisper")) {
+                 return TRANSCRIBE_ERR_OOM;
+             }
+             const int32_t sot = hp.decoder_start_token_id;
+@@ -2926,7 +2992,7 @@
+                 const float zero = 0.0f;
+                 ggml_backend_tensor_set(det.causal_mask_in, &zero, 0, sizeof(float));
+             }
+-            if (ggml_backend_sched_graph_compute(cc->sched, det.graph) != GGML_STATUS_SUCCESS) {
++            if (ggml_backend_sched_graph_compute(det_sched, det.graph) != GGML_STATUS_SUCCESS) {
+                 return TRANSCRIBE_ERR_BACKEND;
+             }
+             std::vector<float> ll(static_cast<size_t>(vocab_size));
+@@ -3018,7 +3084,7 @@
+         cc->kv_cache.free();
+     }
+     if (cc->kv_cache.buffer == nullptr) {
+-        if (!kv_cache_init_batched(cc->kv_cache, cm->plan.primary, max_n_kv, T_enc_max, d_model, n_layer, B,
++        if (!kv_cache_init_batched(cc->kv_cache, cm->decoder_plan().primary, max_n_kv, T_enc_max, d_model, n_layer, B,
+                                    kv_type_g)) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper run_batch: kv_cache_init_batched failed");
+             return TRANSCRIBE_ERR_OOM;
+@@ -3049,6 +3115,11 @@
+ 
+     const int64_t t_dec0 = ggml_time_us();
+ 
++    ggml_backend_sched_t dec_sched = ensure_dec_sched(cc, cm);
++    if (dec_sched == nullptr) {
++        return TRANSCRIBE_ERR_BACKEND;
++    }
++
+     // ---- Batched cross-attention K/V (tier-invariant; computed once). ----
+     {
+         if (!new_compute_ctx(16 * 1024 * 1024)) {
+@@ -3058,8 +3129,8 @@
+         if (cross.graph == nullptr) {
+             return TRANSCRIBE_ERR_GGUF;
+         }
+-        ggml_backend_sched_reset(cc->sched);
+-        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, cross.graph, "whisper")) {
++        ggml_backend_sched_reset(dec_sched);
++        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, cross.graph, "whisper")) {
+             return TRANSCRIBE_ERR_OOM;
+         }
+         std::vector<float> packed(static_cast<size_t>(d_model) * T_enc_max * B, 0.0f);
+@@ -3071,7 +3142,7 @@
+                         static_cast<size_t>(d_model) * T_enc[b] * sizeof(float));
+         }
+         ggml_backend_tensor_set(cross.encoder_out_in, packed.data(), 0, packed.size() * sizeof(float));
+-        if (ggml_backend_sched_graph_compute(cc->sched, cross.graph) != GGML_STATUS_SUCCESS) {
++        if (ggml_backend_sched_graph_compute(dec_sched, cross.graph) != GGML_STATUS_SUCCESS) {
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+         cc->kv_cache.cross_populated = true;
+@@ -3106,8 +3177,8 @@
+         if (sb.graph == nullptr || sb.logits_out == nullptr) {
+             return TRANSCRIBE_ERR_GGUF;
+         }
+-        ggml_backend_sched_reset(cc->sched);
+-        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, sb.graph, "whisper")) {
++        ggml_backend_sched_reset(dec_sched);
++        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(dec_sched, sb.graph, "whisper")) {
+             return TRANSCRIBE_ERR_OOM;
+         }
+         ggml_backend_tensor_set(sb.cross_mask_in, cmask.data(), 0, cmask.size() * sizeof(ggml_fp16_t));
+@@ -3132,7 +3203,7 @@
+         ggml_backend_tensor_set(sb.pos_ids_in, pos_buf.data(), 0, B * sizeof(int32_t));
+         ggml_backend_tensor_set(sb.kv_idx_in, kvidx_buf.data(), 0, B * sizeof(int64_t));
+         ggml_backend_tensor_set(sb.self_mask_in, smask.data(), 0, smask.size() * sizeof(ggml_fp16_t));
+-        if (ggml_backend_sched_graph_compute(cc->sched, sb.graph) != GGML_STATUS_SUCCESS) {
++        if (ggml_backend_sched_graph_compute(dec_sched, sb.graph) != GGML_STATUS_SUCCESS) {
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+         return TRANSCRIBE_OK;
+--- a/src/arch/whisper/whisper.h
++++ b/src/arch/whisper/whisper.h
+@@ -271,7 +271,13 @@
+ 
+     // Runtime backend plan. See transcribe-backend.h.
+     transcribe::BackendPlan                plan;
++    transcribe::BackendPlan                dec_plan;
+     transcribe::load_common::WeightStorage weight_storage;
++    transcribe::load_common::WeightStorage dec_weight_storage;
++
++    const transcribe::BackendPlan & decoder_plan() const {
++        return dec_plan.primary != nullptr ? dec_plan : plan;
++    }
+ 
+     // .bin loads: the tensor table and filterbank, for load_from_bin_weights.
+     std::string                                        bin_path;
+@@ -303,6 +309,10 @@
+ 
+     // Persistent backend-resident encoder output (see WhisperEncOut).
+     WhisperEncOut enc_out;
++    // Decoder-side mirror of encoder output when WhisperModel::dec_plan is active.
++    WhisperEncOut dec_enc_out;
++    // Separate decoder scheduler when WhisperModel::dec_plan is active.
++    ggml_backend_sched_t dec_sched = nullptr;
+ 
+     // Host-side mirror of the encoder output, populated only when a path needs
+     // an F32 input fed via ggml_backend_tensor_set (language detection on the
+--- a/src/transcribe.cpp
++++ b/src/transcribe.cpp
+@@ -1111,6 +1111,21 @@
+                                 enum_field_raw(&params->backend));
+             return TRANSCRIBE_ERR_INVALID_ARG;
+     }
++    switch (enum_field_raw(&params->decoder_backend)) {
++        case TRANSCRIBE_BACKEND_AUTO:
++        case TRANSCRIBE_BACKEND_CPU:
++        case TRANSCRIBE_BACKEND_METAL:
++        case TRANSCRIBE_BACKEND_VULKAN:
++        case TRANSCRIBE_BACKEND_CPU_ACCEL:
++        case TRANSCRIBE_BACKEND_CUDA:
++        case TRANSCRIBE_BACKEND_ROCM:
++            break;
++        default:
++            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
++                                "transcribe_model_load_file: invalid decoder backend request %d",
++                                enum_field_raw(&params->decoder_backend));
++            return TRANSCRIBE_ERR_INVALID_ARG;
++    }
+ 
+     // Format sniff by reading the first four bytes (not the file extension,
+     // which HF/users mislabel): GGUF magic 0x46554747 is the canonical path,
+--- a/src/transcribe-load-common.cpp
++++ b/src/transcribe-load-common.cpp
+@@ -24,6 +24,7 @@
+ #include "transcribe-path.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -769,6 +770,251 @@
+     return stream_tensor_data(path, gguf_data, ctx_meta, error_tag, &out);
+ }
+ 
++namespace {
++
++std::string ascii_lower(const char * s) {
++    std::string out;
++    if (s == nullptr) {
++        return out;
++    }
++    for (; *s != '\0'; ++s) {
++        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
++    }
++    return out;
++}
++
++bool is_hexagon_device(ggml_backend_dev_t d) {
++    const std::string nm = ascii_lower(ggml_backend_dev_name(d));
++    const std::string ds = ascii_lower(ggml_backend_dev_description(d));
++    return nm.rfind("htp", 0) == 0 || ds.find("hexagon") != std::string::npos;
++}
++
++ggml_backend_dev_t find_decoder_device(const std::string & spec) {
++    const std::string want = ascii_lower(spec.c_str());
++    const size_t      n    = ggml_backend_dev_count();
++    if (want == "cpu") {
++        for (size_t i = 0; i < n; ++i) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                return d;
++            }
++        }
++        return nullptr;
++    }
++    if (want == "hexagon" || want == "htp") {
++        for (size_t i = 0; i < n; ++i) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            if (is_hexagon_device(d)) {
++                return d;
++            }
++        }
++        return nullptr;
++    }
++    if (want == "gpu" || want == "opencl") {
++        for (size_t i = 0; i < n; ++i) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            const auto         t = ggml_backend_dev_type(d);
++            if ((t != GGML_BACKEND_DEVICE_TYPE_GPU && t != GGML_BACKEND_DEVICE_TYPE_IGPU) || is_hexagon_device(d)) {
++                continue;
++            }
++            if (ascii_lower(ggml_backend_dev_name(d)).find("opencl") != std::string::npos) {
++                return d;
++            }
++        }
++        for (size_t i = 0; i < n; ++i) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            const auto         t = ggml_backend_dev_type(d);
++            if ((t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) && !is_hexagon_device(d)) {
++                return d;
++            }
++        }
++        return nullptr;
++    }
++    for (size_t i = 0; i < n; ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (ascii_lower(ggml_backend_dev_name(d)) == want) {
++            return d;
++        }
++    }
++    for (size_t i = 0; i < n; ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (ascii_lower(ggml_backend_dev_name(d)).find(want) != std::string::npos ||
++            ascii_lower(ggml_backend_dev_description(d)).find(want) != std::string::npos) {
++            return d;
++        }
++    }
++    return nullptr;
++}
++
++void promote_opencl_tensors(ggml_context * ctx_meta, bool enc_opencl, bool dec_opencl, const char * error_tag) {
++    if (!enc_opencl && !dec_opencl) {
++        return;
++    }
++    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
++        const bool embd = dec_opencl &&
++                          (std::strcmp(t->name, "dec.token_embd.weight") == 0 ||
++                           std::strcmp(t->name, "dec.embed.token.weight") == 0) &&
++                          ggml_is_quantized(t->type);
++        const bool conv = enc_opencl &&
++                          (std::strcmp(t->name, "enc.conv.0.weight") == 0 ||
++                           std::strcmp(t->name, "enc.conv.1.weight") == 0) &&
++                          t->type == GGML_TYPE_F32;
++        if (!embd && !conv) {
++            continue;
++        }
++        t->type  = GGML_TYPE_F16;
++        t->nb[0] = ggml_type_size(GGML_TYPE_F16);
++        t->nb[1] = t->nb[0] * t->ne[0];
++        t->nb[2] = t->nb[1] * t->ne[1];
++        t->nb[3] = t->nb[2] * t->ne[2];
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: %s loaded as F16 for OpenCL", error_tag, t->name);
++    }
++}
++
++}  // namespace
++
++transcribe_status init_decoder_backend(const BackendPlan &                  enc_plan,
++                                       const transcribe_model_load_params * params,
++                                       const char *                         error_tag,
++                                       BackendPlan &                        dec_plan) {
++    dec_plan = BackendPlan{};
++
++    transcribe_device_t        dec_dev = (params != nullptr) ? params->decoder_device : nullptr;
++    transcribe_backend_request dec_req = (params != nullptr) ? params->decoder_backend : TRANSCRIBE_BACKEND_AUTO;
++
++    if (dec_dev != nullptr) {
++        ggml_backend_dev_t dev = reinterpret_cast<ggml_backend_dev_t>(dec_dev);
++        if (enc_plan.primary != nullptr && ggml_backend_get_device(enc_plan.primary) == dev) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: decoder backend matches encoder (%s); sharing plan", error_tag,
++                    ggml_backend_dev_name(dev));
++            return TRANSCRIBE_OK;
++        }
++        if (dec_req == TRANSCRIBE_BACKEND_AUTO && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            dec_req = TRANSCRIBE_BACKEND_CPU;
++        }
++        const transcribe_status st = init_backends(dec_req, dec_dev, error_tag, dec_plan);
++        if (st == TRANSCRIBE_OK) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: split backend: encoder=%s, decoder=%s", error_tag,
++                    enc_plan.primary ? ggml_backend_name(enc_plan.primary) : "-",
++                    dec_plan.primary ? ggml_backend_name(dec_plan.primary) : "-");
++        }
++        return st;
++    }
++
++    if (dec_req != TRANSCRIBE_BACKEND_AUTO) {
++        if (dec_req == TRANSCRIBE_BACKEND_CPU && enc_plan.primary_kind == BackendKind::Cpu) {
++            return TRANSCRIBE_OK;
++        }
++        const transcribe_status st = init_backends(dec_req, nullptr, error_tag, dec_plan);
++        if (st != TRANSCRIBE_OK) {
++            return st;
++        }
++        if (enc_plan.primary != nullptr && dec_plan.primary != nullptr &&
++            ggml_backend_get_device(enc_plan.primary) == ggml_backend_get_device(dec_plan.primary)) {
++            for (auto it = dec_plan.scheduler_list.rbegin(); it != dec_plan.scheduler_list.rend(); ++it) {
++                safe_backend_free(*it);
++            }
++            dec_plan = BackendPlan{};
++            return TRANSCRIBE_OK;
++        }
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: split backend: encoder=%s, decoder=%s", error_tag,
++                enc_plan.primary ? ggml_backend_name(enc_plan.primary) : "-",
++                dec_plan.primary ? ggml_backend_name(dec_plan.primary) : "-");
++        return TRANSCRIBE_OK;
++    }
++
++    const char * raw = std::getenv("TRANSCRIBE_DECODER_DEVICE");
++    if (raw == nullptr || raw[0] == '\0') {
++        return TRANSCRIBE_OK;
++    }
++    ggml_backend_dev_t dev = find_decoder_device(raw);
++    if (dev == nullptr) {
++        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: TRANSCRIBE_DECODER_DEVICE=\"%s\" matched no backend device",
++                error_tag, raw);
++        return TRANSCRIBE_ERR_BACKEND;
++    }
++    if (enc_plan.primary != nullptr && ggml_backend_get_device(enc_plan.primary) == dev) {
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: decoder backend matches encoder (%s); sharing plan", error_tag,
++                ggml_backend_dev_name(dev));
++        return TRANSCRIBE_OK;
++    }
++    const transcribe_backend_request req =
++        (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) ? TRANSCRIBE_BACKEND_CPU : TRANSCRIBE_BACKEND_AUTO;
++    const transcribe_status st = init_backends(req, reinterpret_cast<transcribe_device_t>(dev), error_tag, dec_plan);
++    if (st == TRANSCRIBE_OK) {
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: split backend: encoder=%s, decoder=%s", error_tag,
++                enc_plan.primary ? ggml_backend_name(enc_plan.primary) : "-",
++                dec_plan.primary ? ggml_backend_name(dec_plan.primary) : "-");
++    }
++    return st;
++}
++
++transcribe_status load_weights_split(const std::string &                  path,
++                                     const gguf_context *                 gguf_data,
++                                     ggml_context *                       ctx_meta,
++                                     const BackendPlan &                  enc_plan,
++                                     const BackendPlan &                  dec_plan,
++                                     const transcribe_model_load_params * params,
++                                     const char *                         error_tag,
++                                     WeightStorage &                      enc_out,
++                                     WeightStorage &                      dec_out) {
++    if (dec_plan.primary == nullptr) {
++        return load_weights(path, gguf_data, ctx_meta, enc_plan, params, error_tag, enc_out);
++    }
++    if (enc_plan.primary == nullptr || gguf_data == nullptr || ctx_meta == nullptr) {
++        return TRANSCRIBE_ERR_INVALID_ARG;
++    }
++
++    const bool enc_opencl = std::strstr(ggml_backend_name(enc_plan.primary), "OpenCL") != nullptr;
++    const bool dec_opencl = std::strstr(ggml_backend_name(dec_plan.primary), "OpenCL") != nullptr;
++    promote_opencl_tensors(ctx_meta, enc_opencl, dec_opencl, error_tag);
++
++    std::vector<ggml_tensor *> enc_tensors;
++    std::vector<ggml_tensor *> dec_tensors;
++    size_t                     enc_bytes = 0, dec_bytes = 0;
++    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
++        if (t->data != nullptr || t->view_src != nullptr) {
++            continue;
++        }
++        if (std::strncmp(t->name, "dec.", 4) == 0) {
++            dec_tensors.push_back(t);
++            dec_bytes += ggml_nbytes(t);
++        } else {
++            enc_tensors.push_back(t);
++            enc_bytes += ggml_nbytes(t);
++        }
++    }
++
++    if (!enc_tensors.empty()) {
++        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(
++            ggml_backend_get_default_buffer_type(enc_plan.primary), enc_tensors.data(),
++            static_cast<int>(enc_tensors.size()));
++        if (buf == nullptr) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: encoder weight buffer allocation failed", error_tag);
++            return TRANSCRIBE_ERR_OOM;
++        }
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        enc_out.copy_buffer_ = buf;
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: encoder weights: %.1f MiB (%zu tensors) in %s", error_tag,
++                enc_bytes / k_mib, enc_tensors.size(), ggml_backend_buffer_name(buf));
++    }
++    if (!dec_tensors.empty()) {
++        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(
++            ggml_backend_get_default_buffer_type(dec_plan.primary), dec_tensors.data(),
++            static_cast<int>(dec_tensors.size()));
++        if (buf == nullptr) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decoder weight buffer allocation failed", error_tag);
++            return TRANSCRIBE_ERR_OOM;
++        }
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        dec_out.copy_buffer_ = buf;
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: decoder weights: %.1f MiB (%zu tensors) in %s", error_tag,
++                dec_bytes / k_mib, dec_tensors.size(), ggml_backend_buffer_name(buf));
++    }
++
++    return stream_tensor_data(path, gguf_data, ctx_meta, error_tag, nullptr);
++}
++
+ transcribe_status stream_tensor_data(const std::string &   path,
+                                      const gguf_context *  gguf_data,
+                                      ggml_context *        ctx_meta,
+--- a/src/transcribe-load-common.h
++++ b/src/transcribe-load-common.h
+@@ -127,6 +127,15 @@
+                                                      const BackendPlan & plan,
+                                                      const char *        error_tag,
+                                                      WeightStorage &     out);
++    friend transcribe_status load_weights_split(const std::string &                  path,
++                                                const gguf_context *                 gguf_data,
++                                                ggml_context *                       ctx_meta,
++                                                const BackendPlan &                  enc_plan,
++                                                const BackendPlan &                  dec_plan,
++                                                const transcribe_model_load_params * params,
++                                                const char *                         error_tag,
++                                                WeightStorage &                      enc_out,
++                                                WeightStorage &                      dec_out);
+ 
+     MappedFile            file_;
+     ggml_backend_buffer_t mapped_buffer_ = nullptr;
+@@ -210,6 +219,27 @@
+                                const char *                         error_tag,
+                                WeightStorage &                      out);
+ 
++// Optional decoder backend from params->decoder_device / params->decoder_backend,
++// or the TRANSCRIBE_DECODER_DEVICE env var ("cpu", "gpu"/"opencl", "hexagon", or a device name/substring).
++// Leaves dec_plan empty when unset or matching enc_plan.primary.
++transcribe_status init_decoder_backend(const BackendPlan &                  enc_plan,
++                                       const transcribe_model_load_params * params,
++                                       const char *                         error_tag,
++                                       BackendPlan &                        dec_plan);
++
++// Like load_weights, but when dec_plan.primary != nullptr places every "dec.*" tensor on
++// dec_plan.primary (dec_out) and all other tensors on enc_plan.primary (enc_out), applying
++// OpenCL F16 promotions per component.
++transcribe_status load_weights_split(const std::string &                  path,
++                                     const gguf_context *                 gguf_data,
++                                     ggml_context *                       ctx_meta,
++                                     const BackendPlan &                  enc_plan,
++                                     const BackendPlan &                  dec_plan,
++                                     const transcribe_model_load_params * params,
++                                     const char *                         error_tag,
++                                     WeightStorage &                      enc_out,
++                                     WeightStorage &                      dec_out);
++
+ // A single F16 → F32 promotion target: `dst_slot` is a pointer into a
+ // family weights struct (e.g. &block.conv_pw1_w) that currently holds
+ // the F16 source tensor and will be repointed to the F32 replacement.

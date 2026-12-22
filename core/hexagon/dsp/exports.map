@@ -1,0 +1,6 @@
+{
+    global:
+        htp_iface_skel_handle_invoke;
+    local:
+        *;
+};

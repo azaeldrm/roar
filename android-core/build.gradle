@@ -1,0 +1,89 @@
+plugins {
+  id 'com.android.library'
+  id 'maven-publish'
+}
+
+// AGP 9+ compiles Kotlin natively (registers the `kotlin` extension); apply the Kotlin Android plugin only under AGP 8.x
+// or when a host project opts out of built-in Kotlin.
+if (extensions.findByName('kotlin') == null) {
+  apply plugin: 'org.jetbrains.kotlin.android'
+}
+
+android {
+  namespace 'dev.azaeldrm.roar.core'
+  compileSdk (rootProject.findProperty('compileSdkVersion')?.toString()?.toInteger() ?: 36)
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+  publishing {
+    singleVariant('release') {
+      withSourcesJar()
+    }
+  }
+}
+
+apply from: 'gradle/roar-native.gradle'
+
+afterEvaluate {
+  publishing {
+    publications {
+      release(MavenPublication) {
+        from components.release
+        groupId = 'dev.azaeldrm.roar'
+        artifactId = 'roar-android'
+        version = project.version.toString()
+
+        pom {
+          name = 'Roar Android'
+          description = 'On-device Android speech-to-text engine (Whisper & Cohere Transcribe 2 across CPU, Adreno OpenCL GPU, and zero-SDK Qualcomm Hexagon NPU).'
+          url = 'https://github.com/azaeldrm/roar'
+          licenses {
+            license {
+              name = 'MIT License'
+              url = 'https://opensource.org/licenses/MIT'
+            }
+          }
+          developers {
+            developer {
+              id = 'azaeldrm'
+              name = 'Azael'
+            }
+          }
+          scm {
+            connection = 'scm:git:git://github.com/azaeldrm/roar.git'
+            developerConnection = 'scm:git:ssh://github.com/azaeldrm/roar.git'
+            url = 'https://github.com/azaeldrm/roar'
+          }
+        }
+      }
+    }
+    repositories {
+      maven {
+        name = 'localStaging'
+        url = layout.buildDirectory.dir('local-maven')
+      }
+    }
+  }
+}
+
+tasks.register('cleanLocalMavenRepo', Delete) {
+  delete layout.buildDirectory.dir('local-maven')
+}
+
+tasks.matching { it.name == 'publishReleasePublicationToLocalStagingRepository' }.configureEach {
+  mustRunAfter tasks.named('cleanLocalMavenRepo')
+}
+
+tasks.register('zipLocalMavenRepo', Zip) {
+  dependsOn 'cleanLocalMavenRepo', 'publishReleasePublicationToLocalStagingRepository'
+  from layout.buildDirectory.dir('local-maven')
+  destinationDirectory = layout.buildDirectory.dir('distributions')
+  archiveFileName = "roar-android-${project.version}-maven.zip"
+  preserveFileTimestamps = false
+  reproducibleFileOrder = true
+}
+
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+}

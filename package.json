@@ -1,0 +1,147 @@
+{
+  "name": "roar",
+  "version": "0.1.0",
+  "description": "On-device mobile speech-to-text engine (Whisper & Cohere Transcribe 2 across CPU, Adreno OpenCL GPU, and zero-SDK Qualcomm Hexagon NPU) with live streaming chunking, verified model downloads, and domain-aware spelling post-processing.",
+  "license": "MIT",
+  "author": {
+    "name": "Azael del Rosario",
+    "url": "https://github.com/azaeldrm"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/azaeldrm/roar.git"
+  },
+  "homepage": "https://github.com/azaeldrm/roar#readme",
+  "bugs": {
+    "url": "https://github.com/azaeldrm/roar/issues"
+  },
+  "keywords": [
+    "speech-to-text",
+    "stt",
+    "asr",
+    "whisper",
+    "cohere-transcribe",
+    "on-device",
+    "android",
+    "expo",
+    "react-native",
+    "ggml",
+    "opencl",
+    "hexagon",
+    "npu",
+    "cpp"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./native": {
+      "types": "./dist/native.d.ts",
+      "default": "./dist/native.js"
+    },
+    "./models": {
+      "types": "./dist/models.d.ts",
+      "default": "./dist/models.js"
+    },
+    "./hints": {
+      "types": "./dist/hints.d.ts",
+      "default": "./dist/hints.js"
+    },
+    "./spelling": {
+      "types": "./dist/spelling.d.ts",
+      "default": "./dist/spelling.js"
+    },
+    "./recording": {
+      "types": "./dist/recording.d.ts",
+      "default": "./dist/recording.js"
+    },
+    "./hooks": {
+      "types": "./dist/hooks.d.ts",
+      "default": "./dist/hooks.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/mock.d.ts",
+      "default": "./dist/testing/mock.js"
+    },
+    "./plugin": "./app.plugin.js",
+    "./app.plugin.js": "./app.plugin.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "app.plugin.js",
+    "expo-module.config.json",
+    "LICENSE",
+    "LICENSES.md",
+    "NOTICE",
+    "README.md",
+    "core/CMakeLists.txt",
+    "core/models.json",
+    "core/include",
+    "core/src",
+    "core/cmake",
+    "core/patches",
+    "core/hexagon",
+    "android-core",
+    "android",
+    "plugin/with-roar.js",
+    "scripts/build-hexagon-toolchain.sh",
+    "scripts/release-apk-check.sh",
+    "!android-core/build",
+    "!android-core/.cxx",
+    "!android-core/.gradle",
+    "!android-core/.kotlin",
+    "!android-core/src/test",
+    "!android-core/gradlew",
+    "!android-core/gradlew.bat",
+    "!android-core/gradle/wrapper",
+    "!android/build",
+    "!android/.cxx",
+    "!android/.gradle",
+    "!android/.kotlin",
+    "!android/src/test"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "gen:catalog": "node scripts/gen-catalog.mjs",
+    "test:catalog": "node scripts/gen-catalog.mjs --check",
+    "test:ts": "jest",
+    "test:plugin": "node --test plugin/*.test.mjs",
+    "test:apk-check": "node --test scripts/release-apk-check.test.mjs",
+    "test:toolchain": "node --test scripts/build-hexagon-toolchain.test.mjs",
+    "test:verify-aar": "node --test scripts/verify-aar.test.mjs",
+    "test:package-release": "node --test scripts/package-release.test.mjs",
+    "test:contract": "node --test scripts/native-contract.test.mjs",
+    "test:policy": "node --test scripts/repo-policy.test.mjs",
+    "test:core": "node scripts/core-test.mjs",
+    "test:jvm": "cd jvm && ./gradlew test --console=plain --no-daemon",
+    "test": "npm run test:catalog && npm run test:ts && npm run test:plugin && npm run test:apk-check && npm run test:toolchain && npm run test:verify-aar && npm run test:package-release && npm run test:contract && npm run test:policy",
+    "check": "node scripts/check.mjs"
+  },
+  "peerDependencies": {
+    "expo": "*",
+    "expo-modules-core": "*",
+    "react": "*",
+    "react-native": "*"
+  },
+  "peerDependenciesMeta": {
+    "expo": { "optional": true },
+    "expo-modules-core": { "optional": true },
+    "react": { "optional": true },
+    "react-native": { "optional": true }
+  },
+  "devDependencies": {
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.0",
+    "jest": "^30.0.0",
+    "react": "^19.1.0",
+    "ts-jest": "^29.4.0",
+    "typescript": "^5.8.3"
+  }
+}

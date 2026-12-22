@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- On-phone dictation: Roar records only while the host app asks it to record -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <!-- Model downloads wait for Wi-Fi on metered networks unless allowed -->
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <application>
+    <!-- Dictation on the GPU (libroar_opencl.so) runs on the phone's own OpenCL driver;
+         Android lends it only to apps that ask. Not required: phones without one install normally. -->
+    <uses-native-library android:name="libOpenCL.so" android:required="false" />
+    <!-- Hexagon NPU backend (libroar_hexagon.so) talks to Qualcomm's Hexagon DSP through
+         FastRPC; Android lends libcdsprpc.so only to apps that declare it. Not required: non-Qualcomm phones install normally. -->
+    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+  </application>
+</manifest>

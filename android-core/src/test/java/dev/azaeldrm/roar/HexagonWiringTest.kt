@@ -1,0 +1,538 @@
+package dev.azaeldrm.roar
+
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.FloatBuffer
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HexagonWiringTest {
+  private fun sha256(bytes: ByteArray): String =
+    ModelPin.hex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+  private inner class MemoryDspSource(
+    var bytes: ByteArray?,
+    var hashOverride: String? = null,
+    var failAfterBytes: Int = -1,
+    val openCount: AtomicInteger = AtomicInteger(0),
+  ) : DspAssetSource {
+    override fun hasSkel(): Boolean = bytes != null
+    override fun expectedSha256(): String? = hashOverride ?: bytes?.let { sha256(it) }
+    override fun openSkel(): InputStream? {
+      val data = bytes ?: return null
+      openCount.incrementAndGet()
+      if (failAfterBytes < 0) return ByteArrayInputStream(data)
+      return object : InputStream() {
+        private var pos = 0
+        override fun read(): Int {
+          if (pos >= failAfterBytes) throw IOException("simulated interrupted copy")
+          return if (pos < data.size) data[pos++].toInt() and 0xff else -1
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+          if (pos >= failAfterBytes) throw IOException("simulated interrupted copy")
+          if (pos >= data.size) return -1
+          val n = minOf(len, data.size - pos, failAfterBytes - pos)
+          System.arraycopy(data, pos, b, off, n)
+          pos += n
+          return n
+        }
+      }
+    }
+  }
+
+  private fun withTempDir(block: (File) -> Unit) {
+    val dir = Files.createTempDirectory("roar-dsp-test-").toFile()
+    try {
+      block(dir)
+    } finally {
+      dir.deleteRecursively()
+    }
+  }
+
+  // ─── DspAssets cheap check and extraction ───
+
+  @Test fun isPackagedChecksAssetAndHashWithoutOpeningOrExtractingSkel() {
+    val src = MemoryDspSource("hexagon-skel-v1".toByteArray())
+    assertTrue(DspAssets.isPackaged(src))
+    assertEquals(0, src.openCount.get())
+
+    src.hashOverride = "not-a-valid-sha256"
+    assertFalse(DspAssets.isPackaged(src))
+    assertEquals(0, src.openCount.get())
+
+    src.hashOverride = null
+    src.bytes = null
+    assertFalse(DspAssets.isPackaged(src))
+    assertEquals(0, src.openCount.get())
+  }
+
+  @Test fun extractsSkelOnceAndReusesWithoutReopeningWhenUnchanged() = withTempDir { dir ->
+    val payload = "hexagon-skel-v1".toByteArray()
+    val src = MemoryDspSource(payload)
+
+    val out1 = DspAssets.ensureExtracted(dir, "100:1000", src)
+    assertEquals(dir, out1)
+    assertArrayEquals(payload, File(dir, DSP_SKEL_NAME).readBytes())
+    assertEquals(1, src.openCount.get())
+
+    // Second call with same version tag and matching hash must not re-open the asset stream.
+    val out2 = DspAssets.ensureExtracted(dir, "100:1000", src)
+    assertEquals(dir, out2)
+    assertEquals(1, src.openCount.get())
+    assertTrue(dir.listFiles { _, name -> name.endsWith(".tmp") }.orEmpty().isEmpty())
+  }
+
+  @Test fun refreshesWhenAppVersionChangesOrContentOnDiskDiffers() = withTempDir { dir ->
+    val v1 = "hexagon-skel-v1".toByteArray()
+    val v2 = "hexagon-skel-v2-updated".toByteArray()
+    val src = MemoryDspSource(v1)
+
+    assertEquals(dir, DspAssets.ensureExtracted(dir, "100:1000", src))
+    assertEquals(1, src.openCount.get())
+
+    // App update (new version tag, same or new bytes) refreshes.
+    src.bytes = v2
+    assertEquals(dir, DspAssets.ensureExtracted(dir, "101:2000", src))
+    assertArrayEquals(v2, File(dir, DSP_SKEL_NAME).readBytes())
+    assertEquals(2, src.openCount.get())
+
+    // Corrupting the extracted file on disk triggers a refresh even with the same version tag.
+    File(dir, DSP_SKEL_NAME).writeBytes("corrupted".toByteArray())
+    assertEquals(dir, DspAssets.ensureExtracted(dir, "101:2000", src))
+    assertArrayEquals(v2, File(dir, DSP_SKEL_NAME).readBytes())
+    assertEquals(3, src.openCount.get())
+  }
+
+  @Test fun survivesInterruptedCopyAndHashMismatchWithoutCorruptingExistingFile() = withTempDir { dir ->
+    val good = "good-hexagon-skel-v1".toByteArray()
+    val src = MemoryDspSource(good)
+    assertEquals(dir, DspAssets.ensureExtracted(dir, "1:1", src))
+
+    // Simulate a leftover stale .tmp file from an earlier crash.
+    val staleTmp = File(dir, "$DSP_SKEL_NAME.stale.tmp").apply { writeBytes("half".toByteArray()) }
+
+    // Interrupted copy on update leaves existing good file untouched and removes partial tmp.
+    val v2 = "new-hexagon-skel-v2-longer-payload".toByteArray()
+    src.bytes = v2
+    src.failAfterBytes = 5
+    assertNull(DspAssets.ensureExtracted(dir, "2:2", src))
+    assertFalse(staleTmp.exists())
+    assertTrue(dir.listFiles { _, name -> name.endsWith(".tmp") }.orEmpty().isEmpty())
+    assertArrayEquals(good, File(dir, DSP_SKEL_NAME).readBytes())
+
+    // Hash mismatch also fails cleanly without touching the good file.
+    src.failAfterBytes = -1
+    src.hashOverride = "0".repeat(64)
+    assertNull(DspAssets.ensureExtracted(dir, "2:2", src))
+    assertArrayEquals(good, File(dir, DSP_SKEL_NAME).readBytes())
+
+    // Once valid again, update completes cleanly.
+    src.hashOverride = null
+    assertEquals(dir, DspAssets.ensureExtracted(dir, "2:2", src))
+    assertArrayEquals(v2, File(dir, DSP_SKEL_NAME).readBytes())
+  }
+
+  @Test fun concurrentCallersExtractOnceAndAllSucceed() = withTempDir { dir ->
+    val payload = ByteArray(128 * 1024) { (it * 31).toByte() }
+    val src = MemoryDspSource(payload)
+    val pool = Executors.newFixedThreadPool(8)
+    val ready = CountDownLatch(8)
+    val go = CountDownLatch(1)
+    try {
+      val futures = (1..8).map {
+        pool.submit(Callable {
+          ready.countDown()
+          go.await()
+          DspAssets.ensureExtracted(dir, "500:9999", src)
+        })
+      }
+      ready.await()
+      go.countDown()
+      for (f in futures) {
+        assertEquals(dir, f.get())
+      }
+      assertEquals(1, src.openCount.get())
+      assertArrayEquals(payload, File(dir, DSP_SKEL_NAME).readBytes())
+      assertTrue(dir.listFiles { _, name -> name.endsWith(".tmp") }.orEmpty().isEmpty())
+    } finally {
+      pool.shutdownNow()
+    }
+  }
+
+  @Test fun absentAssetReturnsNullCleanly() = withTempDir { dir ->
+    val absent = MemoryDspSource(null)
+    assertNull(DspAssets.ensureExtracted(dir, "1:1", absent))
+    assertFalse(File(dir, DSP_SKEL_NAME).exists())
+  }
+
+  // ─── Session fallback and warm-up with Hexagon NPU ───
+
+  private class FakeEngine(override val processor: String, var loads: Boolean = true) : SpeechLib {
+    val events = mutableListOf<String>()
+    val jobs = mutableListOf<Long>()
+    val counts = mutableListOf<Int>()
+    val allZeros = mutableListOf<Boolean>()
+    val seenHints = mutableListOf<String?>()
+    val seenLangs = mutableListOf<String?>()
+    val abortedJobs = mutableListOf<Long>()
+    var heard: ByteArray? = "ok-$processor".toByteArray()
+    var detectedLang: String? = null
+    var status = "backend_error"
+    var onTranscribe: ((handle: Long, count: Int, job: Long) -> ByteArray?)? = null
+    var onAbort: ((job: Long) -> Unit)? = null
+    private var next = 0L
+
+    override fun load(file: String, threads: Int): Long {
+      events += "load"
+      return if (loads) ++next else 0L
+    }
+    override fun outOfMemory() = false
+    override fun free(handle: Long) { events += "free $handle" }
+    override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long): ByteArray? =
+      transcribe(handle, pcm, count, hints, job, null)
+    override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long, language: String?): ByteArray? {
+      events += "transcribe $handle"
+      jobs += job
+      counts += count
+      var zero = true
+      for (i in 0 until minOf(count, pcm.capacity())) {
+        if (pcm.get(i) != 0f) { zero = false; break }
+      }
+      allZeros += zero
+      seenHints += hints?.toString(Charsets.UTF_8)
+      seenLangs += language
+      val hook = onTranscribe
+      return if (hook != null) hook(handle, count, job) else heard
+    }
+    override fun abort(job: Long) {
+      events += "abort $job"
+      abortedJobs += job
+      onAbort?.invoke(job)
+    }
+    override fun lastStatus() = status
+    override fun lastDetectedLanguage() = detectedLang
+  }
+
+  private fun routeEngines(hex: SpeechLib?, gpu: SpeechLib, cpu: SpeechLib): (ModelPin) -> List<SpeechLib> = { pin ->
+    listOfNotNull(
+      if (pin.npuDecoder != null) hex else null,
+      if (pin.gpu) gpu else null,
+      cpu,
+    )
+  }
+
+  @Test fun hexagonLoadFailureFallsBackCleanlyToGpuForWhisperAndCpuForNanoAndCohere2b() {
+    val hex = FakeEngine("NPU", loads = false)
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+
+    val whisperOut = session.transcribe(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "hint", 1) { 1 }
+    assertEquals("ok-GPU", whisperOut)
+    assertEquals("GPU", session.processor)
+    assertTrue(session.fellBack)
+    assertEquals(listOf("load"), hex.events)
+    assertEquals(listOf("load", "transcribe 1"), gpu.events)
+
+    // Subsequent dictation keeps GPU fallback without thrashing broken NPU load.
+    assertEquals("ok-GPU", session.transcribe(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "hint", 2) { 2 })
+    assertTrue(session.fellBack)
+    assertEquals(listOf("load"), hex.events)
+
+    val nanoOut = session.transcribe(ModelPin.nano, { File("nano.gguf") }, directFloats(16), null, 3) { 3 }
+    assertEquals("ok-CPU", nanoOut)
+    assertEquals("CPU", session.processor)
+    assertTrue(session.fellBack)
+    assertEquals(listOf("load", "transcribe 1"), cpu.events)
+
+    val cohereOut = session.transcribe(ModelPin.cohere2b, { File("cohere2b.gguf") }, directFloats(16), "roar", 4) { 4 }
+    assertEquals("ok-CPU", cohereOut)
+    assertEquals("CPU", session.processor)
+    assertTrue(session.fellBack)
+    assertTrue(logs.any { it.contains("Hexagon NPU couldn't load") })
+  }
+
+  @Test fun hexagonTranscribeFailureRetriesSamePieceOnFallbackAndRetriesHexagonNextDictation() {
+    val hex = FakeEngine("NPU", loads = true).apply { heard = null }
+    val gpu = FakeEngine("GPU", loads = true)
+    val cpu = FakeEngine("CPU", loads = true)
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+
+    // First piece fails on Hexagon and falls back immediately to GPU so the user gets text.
+    val r1 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, allowNpu = true)
+    assertNotNull(r1)
+    assertEquals("ok-GPU", r1!!.text)
+    assertEquals("GPU", r1.processor)
+    assertTrue(session.fellBack)
+    assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
+    assertEquals(listOf("load", "transcribe 1"), gpu.events)
+
+    // Subsequent piece in the same dictation (allowNpu = false) stays on GPU without retrying Hexagon.
+    val r2 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, allowNpu = false)
+    assertEquals("ok-GPU", r2!!.text)
+    assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
+    assertEquals(listOf("load", "transcribe 1", "transcribe 1"), gpu.events)
+
+    // Next dictation (allowNpu = true) tries Hexagon again and succeeds once Hexagon recovers.
+    hex.heard = "ok-NPU".toByteArray()
+    val r3 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 2, { 2 }, allowNpu = true)
+    assertEquals("ok-NPU", r3!!.text)
+    assertEquals("NPU", r3.processor)
+    assertFalse(session.fellBack)
+    assertEquals(listOf("load", "transcribe 1", "free 1", "load", "transcribe 2"), hex.events)
+  }
+
+  @Test fun cancelledTranscriptionOnNpuIsNotRetriedOnFallback() {
+    val hex = FakeEngine("NPU", loads = true).apply { heard = null }
+    val gpu = FakeEngine("GPU", loads = true)
+    val cpu = FakeEngine("CPU", loads = true)
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) {}
+
+    val out = session.transcribe(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), null, 1) {
+      if ("transcribe 1" in hex.events) 0 else 1
+    }
+    assertNull(out)
+    assertEquals(listOf("load", "transcribe 1"), hex.events)
+    assertEquals(emptyList<String>(), gpu.events)
+  }
+
+  @Test fun whenBothHexagonAndFallbackFailTranscribeThrowsFailed() {
+    val hex = FakeEngine("NPU", loads = true).apply { heard = null }
+    val cpu = FakeEngine("CPU", loads = true).apply { heard = null }
+    val session = Session({ listOf(hex, cpu) }, { 4 }) {}
+
+    val err = assertThrows(EngineError::class.java) {
+      session.transcribe(ModelPin.nano, { File("nano.gguf") }, directFloats(16), null, 1) { 1 }
+    }
+    assertEquals("failed", err.code)
+    assertNull(session.loaded)
+  }
+
+  // ─── Post-load NPU warm-up tests ───
+
+  @Test fun warmUpRunsOnceAfterNpuLoadWithSilentMinPadBufferAndOwnJobId() {
+    val hex = FakeEngine("NPU")
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    var clock = 100L
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+    val file = { File("whisper.gguf") }
+
+    session.ensure(ModelPin.whisper, file)
+    assertTrue(session.warmUp(ModelPin.whisper, file, clockMs = { clock += 45; clock }))
+    // Calling warmUp a second time on the same load is a no-op.
+    assertFalse(session.warmUp(ModelPin.whisper, file, clockMs = { clock += 45; clock }))
+
+    assertEquals(listOf("load", "transcribe 1"), hex.events)
+    assertEquals(listOf(MIN_PAD_SAMPLES), hex.counts)
+    assertEquals(listOf(true), hex.allZeros)
+    assertEquals(listOf<String?>(null), hex.seenHints)
+    assertEquals(listOf<String?>(null), hex.seenLangs)
+    assertTrue(hex.jobs.single() != 0L && hex.jobs.single() < 0L)
+    assertTrue(logs.any { it == "warm-up: model=whisper ms=45 status=ok" })
+    assertTrue(logs.none { "ok-NPU" in it })
+  }
+
+  @Test fun warmUpDoesNotRunOnCpuOrGpuRoutes() {
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex = null, gpu = gpu, cpu = cpu), { 4 }) { logs += it }
+
+    session.ensure(ModelPin.whisper, { File("whisper.gguf") })
+    assertEquals("GPU", session.processor)
+    assertFalse(session.warmUp(ModelPin.whisper, { File("whisper.gguf") }))
+    assertEquals(listOf("load"), gpu.events)
+
+    session.ensure(ModelPin.whisperSmall, { File("small.gguf") })
+    assertEquals("CPU", session.processor)
+    assertFalse(session.warmUp(ModelPin.whisperSmall, { File("small.gguf") }))
+    assertEquals(listOf("load"), cpu.events)
+    assertTrue(logs.none { it.startsWith("warm-up:") })
+  }
+
+  @Test fun warmUpIsSkippedWhenRealWorkIsAlreadyWaitingAndRealWorkMarksHandleWarm() {
+    val hex = FakeEngine("NPU")
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+    val file = { File("cohere2b.gguf") }
+
+    session.ensure(ModelPin.cohere2b, file)
+    assertFalse(session.warmUp(ModelPin.cohere2b, file, workWaiting = { true }))
+    assertEquals(listOf("load"), hex.events)
+    assertTrue(logs.none { it.startsWith("warm-up:") })
+
+    // Real work runs right away and warms the handle, so a later warmUp on the same load is a no-op.
+    assertEquals("ok-NPU", session.transcribe(ModelPin.cohere2b, file, directFloats(16), "roar", 1) { 1 })
+    assertFalse(session.warmUp(ModelPin.cohere2b, file, workWaiting = { false }))
+    assertEquals(listOf("load", "transcribe 1"), hex.events)
+  }
+
+  @Test fun warmUpAbortedByRealWorkOrCancelDoesNotFallBackAndProtectsSingleSlotCanceller() {
+    val hex = FakeEngine("NPU")
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+    val file = { File("whisper.gguf") }
+
+    val started = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    val abandoned = AtomicLong(0L) // models roar_canceller's single abandoned job slot
+    hex.onAbort = { job ->
+      abandoned.set(job)
+    }
+    hex.onTranscribe = { _, _, job ->
+      if (job < 0L) {
+        started.countDown()
+        assertTrue(release.await(5, TimeUnit.SECONDS))
+        if (abandoned.get() == job) null else "unexpected".toByteArray()
+      } else {
+        "real-speech".toByteArray()
+      }
+    }
+
+    session.ensure(ModelPin.whisper, file)
+    val worker = Executors.newSingleThreadExecutor()
+    try {
+      val warmFuture = worker.submit(Callable { session.warmUp(ModelPin.whisper, file) })
+      assertTrue(started.await(5, TimeUnit.SECONDS))
+
+      // Real work aborts the running warm-up; a concurrent Engine.cancel(realJob) must NOT overwrite warmUpJob in the canceller.
+      session.abortWarmUp()
+      session.abort(42L)
+      release.countDown()
+
+      assertFalse(warmFuture.get(5, TimeUnit.SECONDS))
+    } finally {
+      worker.shutdownNow()
+    }
+
+    val warmJob = hex.jobs.single()
+    assertTrue(warmJob < 0L)
+    // Both abort calls targeted warmJob, never overwriting abandoned with 42L.
+    assertEquals(warmJob, abandoned.get())
+    assertTrue(hex.abortedJobs.all { it == warmJob })
+    assertEquals("NPU", session.processor)
+    assertEquals(ModelPin.whisper, session.loaded)
+    assertEquals(emptyList<String>(), gpu.events)
+    assertTrue(logs.any { it.startsWith("warm-up: model=whisper ") && it.endsWith(" status=aborted") })
+
+    // Once warm-up has ended, abortWarmUp() is a no-op and never overwrites a real job's cancellation.
+    session.abort(99L)
+    assertEquals(99L, abandoned.get())
+    session.abortWarmUp()
+    assertEquals(99L, abandoned.get())
+
+    // Real work runs cleanly on the same NPU handle without falling back.
+    assertEquals("real-speech", session.transcribe(ModelPin.whisper, file, directFloats(16), null, 1) { 1 })
+    assertFalse(session.fellBack)
+    assertEquals("NPU", session.processor)
+  }
+
+  @Test fun warmUpFailureCountsAsNpuLoadFailureAndFallsBackBeforeRealAudio() {
+    val hex = FakeEngine("NPU").apply { heard = null; status = "htp_failed" }
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+    val file = { File("whisper.gguf") }
+
+    session.ensure(ModelPin.whisper, file)
+    assertEquals("NPU", session.processor)
+    assertFalse(session.warmUp(ModelPin.whisper, file))
+
+    // Warm-up freed the broken NPU handle and loaded GPU fallback, without touching fellBack yet.
+    assertEquals("GPU", session.processor)
+    assertEquals(ModelPin.whisper, session.loaded)
+    assertFalse(session.fellBack)
+    assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
+    assertEquals(listOf("load"), gpu.events)
+    assertTrue(logs.any { it.startsWith("warm-up: model=whisper ") && it.endsWith(" status=htp_failed") })
+
+    // User's first real clip runs straight on GPU fallback without retrying NPU, and reports fellBack = true.
+    assertEquals("ok-GPU", session.transcribe(ModelPin.whisper, file, directFloats(16), "hint", 1) { 1 })
+    assertTrue(session.fellBack)
+    assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
+    assertEquals(listOf("load", "transcribe 1"), gpu.events)
+  }
+
+  @Test fun warmUpRunsAgainAfterFreeOrModelSwitch() {
+    val hex = FakeEngine("NPU")
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) {}
+    val whisperFile = { File("whisper.gguf") }
+    val nanoFile = { File("nano.gguf") }
+
+    session.ensure(ModelPin.whisper, whisperFile)
+    assertTrue(session.warmUp(ModelPin.whisper, whisperFile))
+    assertFalse(session.warmUp(ModelPin.whisper, whisperFile))
+
+    // Unload / free resets warm-up state, so reloading warms again.
+    session.free()
+    session.ensure(ModelPin.whisper, whisperFile)
+    assertTrue(session.warmUp(ModelPin.whisper, whisperFile))
+
+    // Switching models frees the previous handle and warms the newly loaded model.
+    session.ensure(ModelPin.nano, nanoFile)
+    assertTrue(session.warmUp(ModelPin.nano, nanoFile))
+    assertEquals(3, hex.events.count { it.startsWith("transcribe ") })
+    assertEquals(3, hex.jobs.distinct().size)
+  }
+
+  @Test fun warmUpHasNoEffectOnFellBackLanguageOrTranscriptResults() {
+    val hex = FakeEngine("NPU")
+    val gpu = FakeEngine("GPU")
+    val cpu = FakeEngine("CPU")
+    val logs = mutableListOf<String>()
+    val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
+    val file = { File("whisper.gguf") }
+
+    hex.onTranscribe = { _, _, job ->
+      if (job < 0L) {
+        hex.detectedLang = "fr"
+        "secret hallucinated warmup text".toByteArray()
+      } else {
+        hex.detectedLang = "en"
+        "Real dictation.".toByteArray()
+      }
+    }
+
+    session.ensure(ModelPin.whisper, file)
+    assertTrue(session.warmUp(ModelPin.whisper, file))
+    assertFalse(session.fellBack)
+    assertTrue(logs.none { "secret" in it || "hallucinated" in it || "warmup" in it })
+
+    val runner = StreamRunner(session, ModelPin.whisper, file, "roar", job = 1, current = { 1 }, clockMs = { 10L }, log = { logs += it })
+    assertTrue(runner.processPiece(AudioPiece(0, 0, RATE * 12, directFloats(RATE * 2), false, CutReason.PAUSE)))
+    val summary = runner.finish(AudioPiece(1, RATE * 12, RATE * 18, directFloats(RATE * 2), false, CutReason.STOP), 18_000L, "roar", { 50L }, 0L)!!
+
+    assertEquals("Real dictation. Real dictation.", summary.text)
+    assertFalse(summary.fellBack)
+    // Piece 0 ran with null language (never warm-up's "fr") and locked "en" for piece 1.
+    assertEquals(listOf(null, null, "en"), hex.seenLangs)
+    assertTrue(logs.none { "secret" in it || "Real dictation" in it })
+  }
+}

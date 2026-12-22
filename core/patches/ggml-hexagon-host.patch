@@ -1,0 +1,99 @@
+Zero-SDK host build for ggml-hexagon (from llama.cpp @ ddf69902):
+- ggml/src/ggml-hexagon/CMakeLists.txt: add ROAR_HEXAGON_HOST_DIR branch that builds a link-time
+  libcdsprpc.so stub and compiles ggml-hexagon against core/hexagon/host/htp-drv.cpp,
+  core/hexagon/iface/htp_iface_stub.c, qualcomm/fastrpc headers, and ggml-compat.h (no Hexagon SDK, no dlopen).
+- ggml/src/ggml-hexagon/htp-drv.h, ggml-hexagon.cpp: dispatch the three optional libcdsprpc.so symbols
+  (rpcmem_alloc2, dspqueue_read_noblock, remote_system_request) through weak-symbol-checked wrappers in
+  core/hexagon/host/htp-drv.cpp so builds never jump through a null weak reference on older libcdsprpc.so.
+
+--- a/ggml/src/ggml-hexagon/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/CMakeLists.txt
+@@ -30,6 +30,32 @@
+     return()
+ endif()
+ 
++if (ROAR_HEXAGON_HOST_DIR)
++    message(STATUS "hexagon: building zero-SDK host backend (direct link against libcdsprpc)")
++
++    add_library(roar_cdsprpc_stub SHARED "${ROAR_HEXAGON_HOST_DIR}/cdsprpc-stub.c")
++    set_target_properties(roar_cdsprpc_stub PROPERTIES
++        OUTPUT_NAME cdsprpc
++        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cdsprpc-stub")
++    target_link_options(roar_cdsprpc_stub PRIVATE -Wl,-soname,libcdsprpc.so)
++
++    ggml_add_backend_library(${TARGET_NAME}
++        ${HEXAGON_HOST_SOURCES}
++        "${ROAR_HEXAGON_HOST_DIR}/htp-drv.cpp"
++        "${ROAR_HEXAGON_IFACE_DIR}/htp_iface_stub.c")
++
++    target_include_directories(${TARGET_NAME} PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_CURRENT_SOURCE_DIR}/htp
++        ${ROAR_HEXAGON_HOST_DIR}
++        ${ROAR_HEXAGON_IFACE_DIR}
++        ${ROAR_FASTRPC_INC_DIR})
++    target_compile_options(${TARGET_NAME} PRIVATE
++        $<$<COMPILE_LANGUAGE:CXX>:-include;${ROAR_HEXAGON_HOST_DIR}/ggml-compat.h>)
++    add_dependencies(${TARGET_NAME} roar_cdsprpc_stub)
++    return()
++endif()
++
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ if (NOT HEXAGON_SDK_ROOT)
+     set(HEXAGON_SDK_ROOT "$ENV{HEXAGON_SDK_ROOT}")
+--- a/ggml/src/ggml-hexagon/htp-drv.h
++++ b/ggml/src/ggml-hexagon/htp-drv.h
+@@ -118,6 +118,17 @@
+ 
+ HTPDRV_API int remote_system_request(system_req_payload * req);
+ HTPDRV_API bool htpdrv_has_read_noblock(void);
++HTPDRV_API void * htpdrv_rpcmem_alloc2(int heapid, uint32_t flags, size_t size);
++HTPDRV_API AEEResult htpdrv_dspqueue_read(dspqueue_t               queue,
++                                          uint32_t *               flags,
++                                          uint32_t                 max_buffers,
++                                          uint32_t *               num_buffers,
++                                          struct dspqueue_buffer * buffers,
++                                          uint32_t                 max_message_length,
++                                          uint32_t *               message_length,
++                                          uint8_t *                message,
++                                          uint32_t                 timeout_us);
++HTPDRV_API int htpdrv_remote_system_request(system_req_payload * req);
+ 
+ #ifdef __cplusplus
+ }
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -444,7 +444,7 @@
+     std::unordered_set<ggml_hexagon_session *> clones;
+ 
+     ggml_hexagon_rpcmem_block(size_t size) {
+-        base = (uint8_t *) rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size);
++        base = (uint8_t *) htpdrv_rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size);
+         if (!base) {
+             throw std::runtime_error("ggml-hex: rpcmem_alloc failed");
+         }
+@@ -1935,7 +1935,7 @@
+             const uint32_t timeo = (opt_oppoll == 1 || (opt_oppoll > 1 && std::chrono::steady_clock::now() < poll_deadline))
+                 ? 0 : DSPQUEUE_TIMEOUT;
+ 
+-            err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
++            err = htpdrv_dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+             if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
+                 break;
+             }
+@@ -3645,13 +3645,13 @@
+     domain_info.sys.max_domains = 0;
+     domain_info.sys.flags       = DOMAINS_LIST_FLAGS_SET_TYPE(0, FASTRPC_NSP);
+ 
+-    int err = remote_system_request(&domain_info);
++    int err = htpdrv_remote_system_request(&domain_info);
+     if (err == AEE_SUCCESS && domain_info.sys.num_domains > 0) {
+         std::vector<fastrpc_domain> domains(domain_info.sys.num_domains);
+         domain_info.sys.domains     = domains.data();
+         domain_info.sys.max_domains = (int) domains.size();
+ 
+-        err = remote_system_request(&domain_info);
++        err = htpdrv_remote_system_request(&domain_info);
+         if (err == AEE_SUCCESS) {
+             discovery_supported = true;
+             const int n_domains = std::min(domain_info.sys.num_domains, (int) domains.size());
