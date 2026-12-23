@@ -428,5 +428,5 @@
   // <px-roar>: the mark opening its jaw and roaring, 6 frames moved by CSS steps(6). Still frame: the mark itself.
   customElements.define("px-roar", class extends HTMLElement { connectedCallback() { this.innerHTML = S.roar.svg(PAL, 'aria-hidden="true"'); } });
 
-  window.RoarArt = { Grid, ascii, S, PAL, ICON, LUT, meadow, banner, redraw, turn: turnTo, wheel: () => sky.wheel };
+  window.RoarArt = { Grid, ascii, head, DR, S, PAL, ICON, LUT, meadow, banner, redraw, turn: turnTo, wheel: () => sky.wheel };
 })();
