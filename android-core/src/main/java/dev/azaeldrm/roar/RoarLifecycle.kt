@@ -33,12 +33,50 @@ internal class CoordinatorHeard(
   val fellBack: Boolean,
   val processor: String,
   val loadMs: Long,
+  val route: String = processor,
+  val fallbackReason: String? = null,
 )
 
-/** Pure-Kotlin callback for [RoarCoordinator.stop] and [RoarCoordinator.transcribeFile]. */
+/** Pure-Kotlin load outcome delivered by [RoarCoordinator.load]. */
+internal class CoordinatorLoadResult(
+  val model: String,
+  val loadMs: Long,
+  val warmUpMs: Long,
+  val alreadyLoaded: Boolean,
+  val processor: String,
+  val route: String,
+  val fellBack: Boolean,
+  val fallbackReason: String?,
+)
+
+/** Pure-Kotlin callback for [RoarCoordinator.stop], [RoarCoordinator.transcribeFile], and [RoarCoordinator.transcribeSamples]. */
 internal interface CoordinatorCallback {
   fun onResult(heard: CoordinatorHeard?)
   fun onError(error: CoordinatorError)
+}
+
+/** Pure-Kotlin callback for [RoarCoordinator.load]. */
+internal interface CoordinatorLoadCallback {
+  fun onLoaded(result: CoordinatorLoadResult?)
+  fun onError(error: CoordinatorError)
+}
+
+/** Pure-Kotlin callback for [RoarCoordinator.unload]. */
+internal interface CoordinatorUnloadCallback {
+  fun onUnloaded(unloaded: Boolean)
+}
+
+/**
+ * Copies [samples] synchronously into a zero-padded direct [FloatBuffer] (at least [MIN_PAD_SAMPLES] floats when
+ * non-empty) and returns `(buffer, originalSampleCount)` so callers may reuse or wipe [samples] right after return.
+ */
+internal fun copySamplesToDirect(samples: FloatArray): Pair<FloatBuffer, Int> {
+  val count = samples.size
+  if (count == 0) return directFloats(0) to 0
+  val buf = directFloats(maxOf(count, MIN_PAD_SAMPLES))
+  buf.put(samples)
+  buf.rewind()
+  return buf to count
 }
 
 /**
@@ -118,6 +156,8 @@ internal class RoarCoordinator(
   private val onDeleteAfterUnload: (ModelPin) -> Unit = {},
   private val onCloseExtras: () -> Unit = {},
   private val awaitMicMs: Long = 200L,
+  private val resolvePin: (String) -> ModelPin? = ModelPin::named,
+  private val isPinValid: (ModelPin) -> Boolean = { true },
 ) {
   private val stateLock = Any()
   @Volatile private var closed = false
@@ -146,6 +186,27 @@ internal class RoarCoordinator(
     }
   }
 
+  private fun wrapOnce(cb: CoordinatorLoadCallback): CoordinatorLoadCallback {
+    val settled = AtomicBoolean(false)
+    return object : CoordinatorLoadCallback {
+      override fun onLoaded(result: CoordinatorLoadResult?) {
+        if (settled.compareAndSet(false, true)) cb.onLoaded(result)
+      }
+      override fun onError(error: CoordinatorError) {
+        if (settled.compareAndSet(false, true)) cb.onError(error)
+      }
+    }
+  }
+
+  private fun wrapOnce(cb: CoordinatorUnloadCallback): CoordinatorUnloadCallback {
+    val settled = AtomicBoolean(false)
+    return object : CoordinatorUnloadCallback {
+      override fun onUnloaded(unloaded: Boolean) {
+        if (settled.compareAndSet(false, true)) cb.onUnloaded(unloaded)
+      }
+    }
+  }
+
   /** Opens a new recording for [pin]; superseded starts cancel/release their take and return cleanly. */
   fun start(pin: ModelPin, hints: String?) {
     val mine: Long
@@ -155,6 +216,7 @@ internal class RoarCoordinator(
     val prevStopping: List<RecordingTake>
     synchronized(stateLock) {
       if (closed) throw CoordinatorError("failed", "Roar is closed")
+      if (!isPinValid(pin)) throw CoordinatorError("noModel", "Unknown speech model: ${pin.id}")
       mine = ++generation
       opening = mine
       myPinGen = pinGenerations[pin] ?: 0L
@@ -185,7 +247,7 @@ internal class RoarCoordinator(
 
     val won = synchronized(stateLock) {
       if (opening == mine) opening = 0L
-      if (closed || generation != mine || (pinGenerations[pin] ?: 0L) != myPinGen) {
+      if (closed || generation != mine || (pinGenerations[pin] ?: 0L) != myPinGen || !isPinValid(pin)) {
         false
       } else {
         activeTake = take
@@ -323,8 +385,37 @@ internal class RoarCoordinator(
    * whose microphone is still opening) always wins, and a file asked for or reached during one gives null.
    */
   fun transcribeFile(model: String, path: String, hints: String?, callback: CoordinatorCallback) {
+    transcribeAudio(model, hints, language = null, sourceErrorPath = path, callback = callback) {
+      val pcm = readWav(path)
+      pcm to pcm.capacity()
+    }
+  }
+
+  /**
+   * Copies [samples] synchronously into a zero-padded direct buffer and queues transcription on the same path as
+   * [transcribeFile]. [audioMs] is computed from the caller's sample count, not the padded buffer length.
+   */
+  fun transcribeSamples(
+    model: String,
+    samples: FloatArray,
+    hints: String?,
+    language: String?,
+    callback: CoordinatorCallback,
+  ) {
+    val copied = copySamplesToDirect(samples)
+    transcribeAudio(model, hints, language = normalizeLanguage(language), sourceErrorPath = null, callback = callback) { copied }
+  }
+
+  private fun transcribeAudio(
+    model: String,
+    hints: String?,
+    language: String?,
+    sourceErrorPath: String?,
+    callback: CoordinatorCallback,
+    audioSource: () -> Pair<FloatBuffer, Int>,
+  ) {
     val cb = wrapOnce(callback)
-    val pin = ModelPin.named(model)
+    val pin = resolvePin(model)
     if (pin == null) {
       stopQueue.submit(
         onCancelled = { cb.onResult(null) },
@@ -370,13 +461,13 @@ internal class RoarCoordinator(
             cb.onResult(null)
             return@submit
           }
-          val pcm = readWav(path)
+          val (pcm, sampleCount) = audioSource()
           if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
             Thread.interrupted()
             cb.onResult(null)
             return@submit
           }
-          if (pcm.capacity() == 0) {
+          if (sampleCount == 0 || pcm.capacity() == 0) {
             cb.onError(CoordinatorError("silent", "Nothing heard"))
             return@submit
           }
@@ -386,13 +477,13 @@ internal class RoarCoordinator(
             cb.onResult(null)
             return@submit
           }
-          val heard = engine.transcribe(fileJob, fileFor(pin), pcm, hints).get()
+          val audioMs = sampleCount.toLong() * 1000L / RATE
+          val heard = engine.transcribe(fileJob, fileFor(pin), pcm, hints, language = language, audioMs = audioMs).get()
           if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
             Thread.interrupted()
             cb.onResult(null)
             return@submit
           }
-          val audioMs = pcm.capacity() * 1000L / RATE
           cb.onResult(heard?.let { toHeard(it, pin.id, audioMs) })
         } catch (e: InterruptedException) {
           fileJob.cancel()
@@ -424,16 +515,154 @@ internal class RoarCoordinator(
           if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
             Thread.interrupted()
             cb.onResult(null)
+          } else if (sourceErrorPath != null) {
+            cb.onError(CoordinatorError("file", e.message ?: "Couldn't read $sourceErrorPath", e))
           } else {
-            cb.onError(CoordinatorError("file", e.message ?: "Couldn't read $path", e))
+            cb.onError(CoordinatorError("failed", "Transcription failed (${errorReason(e)})", e))
           }
         }
       },
     )
   }
 
-  /** Cancels any active/loading/queued work for [pin], unloads [pin], and deletes its files without disturbing other models. */
-  fun deleteModel(pin: ModelPin) {
+  /**
+   * Queues a preload & warm-up job for [model] in the same queue as [transcribeFile]/[transcribeSamples].
+   * Delivers null when cancelled, replaced, closed, or while a live dictation is running; propagates load errors
+   * (`noModel`, `badModel`, `memory`, `load`) to [CoordinatorLoadCallback.onError].
+   */
+  fun load(model: String, callback: CoordinatorLoadCallback) {
+    val cb = wrapOnce(callback)
+    val pin = resolvePin(model)
+    if (pin == null) {
+      stopQueue.submit(
+        onCancelled = { cb.onLoaded(null) },
+        body = {
+          if (closed || stopQueue.isClosed) {
+            Thread.interrupted()
+            cb.onLoaded(null)
+          } else {
+            cb.onError(CoordinatorError("noModel", "Unknown speech model: $model"))
+          }
+        },
+      )
+      return
+    }
+
+    val fileJob = engine.newFileJob(pin)
+    val liveAtRequest: Boolean
+    val alreadyClosed: Boolean
+    synchronized(stateLock) {
+      alreadyClosed = closed
+      liveAtRequest = isLiveLocked()
+    }
+    if (alreadyClosed) {
+      fileJob.cancel()
+      cb.onLoaded(null)
+      return
+    }
+
+    stopQueue.submit(
+      onCancelled = {
+        fileJob.cancel()
+        cb.onLoaded(null)
+      },
+      body = {
+        try {
+          if (closed || stopQueue.isClosed || fileJob.cancelled || liveAtRequest || hasActiveRecording()) {
+            fileJob.cancel()
+            Thread.interrupted()
+            cb.onLoaded(null)
+            return@submit
+          }
+          if (!engine.beginFileJob(fileJob)) {
+            cb.onLoaded(null)
+            return@submit
+          }
+          val res = engine.loadModel(fileJob, fileFor(pin)).get()
+          if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
+            Thread.interrupted()
+            cb.onLoaded(null)
+            return@submit
+          }
+          cb.onLoaded(res?.let {
+            CoordinatorLoadResult(
+              model = it.model,
+              loadMs = it.loadMs,
+              warmUpMs = it.warmUpMs,
+              alreadyLoaded = it.alreadyLoaded,
+              processor = it.processor,
+              route = it.route,
+              fellBack = it.fellBack,
+              fallbackReason = it.fallbackReason,
+            )
+          })
+        } catch (e: InterruptedException) {
+          fileJob.cancel()
+          if (closed || stopQueue.isClosed) {
+            Thread.interrupted()
+            cb.onLoaded(null)
+          } else {
+            cb.onError(CoordinatorError("failed", "Load failed (${errorReason(e)})", e))
+          }
+        } catch (e: ExecutionException) {
+          if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
+            Thread.interrupted()
+            cb.onLoaded(null)
+          } else {
+            val cause = e.cause
+            cb.onError(
+              if (cause is EngineError) CoordinatorError(cause.code, cause.message ?: "Load failed")
+              else CoordinatorError("failed", "Load failed (${errorReason(cause)})", cause)
+            )
+          }
+        } catch (e: Throwable) {
+          if (closed || stopQueue.isClosed || !fileJob.isCurrent) {
+            Thread.interrupted()
+            cb.onLoaded(null)
+          } else {
+            cb.onError(CoordinatorError("failed", "Load failed (${errorReason(e)})", e))
+          }
+        }
+      },
+    )
+  }
+
+  /**
+   * Queues an unload after work already asked for; never interrupts anything and [cancel] does not drop it.
+   * Reports `true` when no model remains in memory, or `false` when kept due to an active/opening/pending dictation
+   * or a closed instance.
+   */
+  fun unload(callback: CoordinatorUnloadCallback) {
+    val cb = wrapOnce(callback)
+    if (closed || stopQueue.isClosed) {
+      cb.onUnloaded(false)
+      return
+    }
+    stopQueue.submit(
+      onCancelled = { cb.onUnloaded(false) },
+      body = {
+        try {
+          if (closed || stopQueue.isClosed) {
+            Thread.interrupted()
+            cb.onUnloaded(false)
+            return@submit
+          }
+          val unloaded = engine.unloadIfIdle {
+            synchronized(stateLock) { closed || isLiveLocked() }
+          }.get()
+          cb.onUnloaded(unloaded)
+        } catch (_: InterruptedException) {
+          Thread.interrupted()
+          cb.onUnloaded(false)
+        } catch (_: Throwable) {
+          cb.onUnloaded(false)
+        }
+      },
+    )
+  }
+
+  /** Cancels any active/loading/queued work for [pin], unloads [pin], and runs [afterUnload] without disturbing other models. */
+  fun deleteModel(pin: ModelPin, afterUnload: () -> Unit = { onDeleteAfterUnload(pin) }) {
     val toCancel: Pair<RecordingTake?, SpeechWorker.StreamHandle?>?
     val stoppingForPin: List<RecordingTake>
     synchronized(stateLock) {
@@ -454,7 +683,7 @@ internal class RoarCoordinator(
     stoppingForPin.forEach { it.cancel(awaitReleaseMs = awaitMicMs) }
     engine.cancelIfUsing(pin)
     engine.unload(pin).get()
-    onDeleteAfterUnload(pin)
+    afterUnload()
   }
 
   /** Cancels active recordings and transcriptions, waits briefly for mic release, and settles every queued/running callback. */
@@ -488,7 +717,9 @@ internal class RoarCoordinator(
     waitMs = it.waitMs,
     fellBack = it.fellBack,
     processor = it.processor,
-    loadMs = engine.loadMs,
+    loadMs = it.loadMs,
+    route = it.route,
+    fallbackReason = it.fallbackReason,
   )
 }
 

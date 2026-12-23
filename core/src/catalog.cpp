@@ -1,9 +1,12 @@
 #include "roar.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace {
+
+constexpr size_t kModelInfoV010Size = offsetof(roar_model_info, gpu_backend);
 
 constexpr roar_model_info kModels[] = {
 #include "generated/catalog.inc"
@@ -24,10 +27,16 @@ roar_status write_model_info(const roar_model_info &src, roar_model_info *out) {
 
 extern "C" {
 
-ROAR_API void roar_model_info_init(roar_model_info *info) {
-  if (!info) return;
-  std::memset(info, 0, sizeof(*info));
-  info->struct_size = sizeof(*info);
+ROAR_API void roar_model_info_init_sized(roar_model_info *info, size_t struct_size) {
+  if (!info || struct_size == 0) return;
+  std::memset(info, 0, struct_size);
+  if (struct_size >= sizeof(size_t)) {
+    info->struct_size = struct_size;
+  }
+}
+
+ROAR_API void (roar_model_info_init)(roar_model_info *info) {
+  roar_model_info_init_sized(info, kModelInfoV010Size);
 }
 
 ROAR_API int32_t roar_model_count(void) {

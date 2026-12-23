@@ -1,7 +1,8 @@
 import { PermissionsAndroid } from "react-native";
 import { setNativeModule } from "./native";
+import { registerModel } from "./models";
 import { RoarVoice, clearListeners, emit, heard, installRoarMock, modelOf, uninstallRoarMock, withReady } from "./testing/mock";
-import { VOICE_LINES, createRecorder, insertSaid, toVoiceError } from "./recording";
+import { VOICE_LINES, createRecorder, defaultPostProcess, insertSaid, toVoiceError } from "./recording";
 
 describe("insertSaid", () => {
   it("puts what was said at the cursor, spaced from the words around it", () => {
@@ -24,6 +25,17 @@ describe("toVoiceError", () => {
       .toBe("Custom failure.");
     expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).code).toBe("failed");
     expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).message).toContain("toString: weird");
+  });
+
+  it("maps badModel, duplicateModel, and badUrl preserving native messages or falling back to VOICE_LINES", () => {
+    expect(toVoiceError(Object.assign(new Error("Not a GGUF file"), { code: "badModel" })))
+      .toMatchObject({ code: "badModel", message: "Not a GGUF file" });
+    expect(toVoiceError({ code: "badModel" }))
+      .toMatchObject({ code: "badModel", message: VOICE_LINES.badModel });
+    expect(toVoiceError(Object.assign(new Error("Already exists"), { code: "duplicateModel" }), { duplicateModel: "Custom dup." }))
+      .toMatchObject({ code: "duplicateModel", message: "Custom dup." });
+    expect(toVoiceError(Object.assign(new Error("Must use https"), { code: "badUrl" })))
+      .toMatchObject({ code: "badUrl", message: "Must use https" });
   });
 });
 
@@ -234,5 +246,28 @@ describe("createRecorder", () => {
     await expect(s1).resolves.toBeUndefined();
     // Superseded start #1 must just resolve and must NOT call native start or undo the cancel.
     expect(RoarVoice.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("records with registered custom models and applies defaultPostProcess spelling fixes for custom cohere models only", async () => {
+    registerModel({ id: "custom-cohere", family: "cohere", path: "/data/c.gguf" });
+    registerModel({ id: "custom-whisper", family: "whisper", path: "/data/w.gguf" });
+
+    const cohereRec = createRecorder(() => "custom-cohere", () => "AgentScreen.tsx, devbox");
+    await cohereRec.start();
+    expect(RoarVoice.start).toHaveBeenCalledWith("custom-cohere", "AgentScreen.tsx, devbox");
+    RoarVoice.stop.mockResolvedValueOnce(heard("Open agent screen.tsx on Dev Box.", "custom-cohere", { processor: "GPU" }));
+    expect(await cohereRec.stop()).toBe("Open AgentScreen.tsx on devbox.");
+
+    const whisperRec = createRecorder(() => "custom-whisper", () => "AgentScreen.tsx, devbox");
+    await whisperRec.start();
+    expect(RoarVoice.start).toHaveBeenCalledWith("custom-whisper", "AgentScreen.tsx, devbox");
+    RoarVoice.stop.mockResolvedValueOnce(heard("Open agent screen.tsx on Dev Box.", "custom-whisper", { processor: "GPU" }));
+    expect(await whisperRec.stop()).toBe("Open agent screen.tsx on Dev Box.");
+
+    // Direct defaultPostProcess call checks
+    expect(defaultPostProcess("Open agent screen.tsx.", "AgentScreen.tsx", heard("Open agent screen.tsx.", "custom-cohere")))
+      .toBe("Open AgentScreen.tsx.");
+    expect(defaultPostProcess("Open agent screen.tsx.", "AgentScreen.tsx", heard("Open agent screen.tsx.", "custom-whisper")))
+      .toBe("Open agent screen.tsx.");
   });
 });

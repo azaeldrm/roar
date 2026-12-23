@@ -105,6 +105,10 @@ test("only core/models.json, generated files, docs, notices, and release-apk-che
     "scripts/release-apk-check.sh",
   ]);
 
+  const modelCommits = catalog.files
+    .map((f) => f.url.match(/huggingface\.co\/[^/]+\/[^/]+\/resolve\/([0-9a-f]{40})\//i)?.[1])
+    .filter(Boolean);
+
   const hashes = new Set([
     catalog.engine.sha256,
     catalog.engine.commit,
@@ -112,13 +116,28 @@ test("only core/models.json, generated files, docs, notices, and release-apk-che
     catalog.openclHeaders.commit,
     catalog.openclIcdLoader.sha256,
     catalog.openclIcdLoader.commit,
+    catalog.vulkanHeaders.sha256,
+    catalog.vulkanHeaders.commit,
+    catalog.spirvHeaders.sha256,
+    catalog.spirvHeaders.commit,
     catalog.llamaCpp.sha256,
     catalog.llamaCpp.commit,
     catalog.fastrpc.sha256,
     catalog.fastrpc.commit,
     catalog.hexagonToolchain.commit,
+    ...modelCommits,
     ...catalog.files.map((f) => f.sha256),
   ]);
+
+  const repoSlug = (url) => url.match(/github\.com\/([^/]+\/[^/]+)/i)?.[1];
+  const vulkanPinLiterals = [
+    catalog.vulkanHeaders.url,
+    catalog.spirvHeaders.url,
+    catalog.vulkanHeaders.tag,
+    catalog.spirvHeaders.tag,
+    repoSlug(catalog.vulkanHeaders.url),
+    repoSlug(catalog.spirvHeaders.url),
+  ].filter(Boolean);
 
   const sizeMatchers = catalog.files
     .map((f) => f.size)
@@ -143,6 +162,12 @@ test("only core/models.json, generated files, docs, notices, and release-apk-che
         break;
       }
     }
+    for (const pin of vulkanPinLiterals) {
+      if (lower.includes(pin.toLowerCase())) {
+        violations.push(`${rel}: contains Vulkan/SPIRV pin URL or version ("${pin}") outside core/models.json`);
+        break;
+      }
+    }
     for (const { size, re } of sizeMatchers) {
       if (re.test(text)) {
         violations.push(`${rel}: contains pinned size ${size}`);
@@ -164,21 +189,52 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
     ["engine", catalog.engine.commit],
     ["openclHeaders", catalog.openclHeaders.commit],
     ["openclIcdLoader", catalog.openclIcdLoader.commit],
+    ["vulkanHeaders", catalog.vulkanHeaders.commit],
+    ["spirvHeaders", catalog.spirvHeaders.commit],
     ["llamaCpp", catalog.llamaCpp.commit],
     ["fastrpc", catalog.fastrpc.commit],
     ["hexagonToolchain", catalog.hexagonToolchain.commit],
   ]) {
     assert.ok(notice.includes(commit), `NOTICE must state ${label} commit ${commit}`);
   }
+  assert.ok(notice.includes(catalog.vulkanHeaders.tag), `NOTICE must state vulkanHeaders tag ${catalog.vulkanHeaders.tag}`);
+  assert.ok(notice.includes(catalog.spirvHeaders.tag), `NOTICE must state spirvHeaders tag ${catalog.spirvHeaders.tag}`);
   for (const f of catalog.files) {
     assert.ok(notice.includes(f.sha256), `NOTICE must state ${f.id} SHA-256`);
     assert.ok(notice.includes(String(f.size)), `NOTICE must state ${f.id} byte size`);
     assert.ok(!licenses.includes(f.sha256), `LICENSES.md must not duplicate ${f.id} SHA-256 (keep pins in NOTICE)`);
     assert.ok(!licenses.includes(String(f.size)), `LICENSES.md must not duplicate ${f.id} byte size (keep pins in NOTICE)`);
     assert.ok(readme.includes(f.id), `README.md must document model ${f.id}`);
+    const mirrorMatch = f.url.match(/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([0-9a-f]{40})\//i);
+    if (mirrorMatch) {
+      const [, mirrorRepo, mirrorCommit] = mirrorMatch;
+      assert.ok(notice.includes(mirrorRepo), `NOTICE must name model mirror repo ${mirrorRepo}`);
+      assert.ok(notice.includes(mirrorCommit), `NOTICE must state model mirror commit ${mirrorCommit}`);
+      assert.ok(licenses.includes(mirrorRepo), `LICENSES.md must name model mirror repo ${mirrorRepo}`);
+      assert.ok(licenses.includes(mirrorCommit), `LICENSES.md must state model mirror commit ${mirrorCommit}`);
+      assert.ok(readme.includes(mirrorRepo), `README.md must name model mirror repo ${mirrorRepo}`);
+      assert.ok(readme.includes(mirrorCommit), `README.md must state model mirror commit ${mirrorCommit}`);
+    }
   }
+  for (const upstreamRepo of [
+    "handy-computer/whisper-large-v3-turbo-gguf",
+    "handy-computer/whisper-small-gguf",
+    "handy-computer/cohere-transcribe-2.0-nano-gguf",
+    "handy-computer/cohere-transcribe-2.0-gguf",
+  ]) {
+    assert.ok(notice.includes(upstreamRepo), `NOTICE must retain upstream origin ${upstreamRepo}`);
+    assert.ok(licenses.includes(upstreamRepo), `LICENSES.md must retain upstream origin ${upstreamRepo}`);
+  }
+  assert.ok(readme.includes("handy-computer"), "README.md must retain handy-computer upstream provenance");
+  const whisperSmallNotice = notice.match(/Whisper small,[\s\S]*?(?=\n\n  Cohere|\n*$)/)?.[0] ?? "";
+  assert.match(whisperSmallNotice, /Apache License 2\.0/, "NOTICE must attribute Whisper small as Apache License 2.0");
+  assert.doesNotMatch(whisperSmallNotice, /\bMIT\b/, "NOTICE must not attribute Whisper small as MIT");
 
   assert.ok(notice.includes("XNNPACK"), "NOTICE must include Google XNNPACK attribution");
+  assert.ok(licenses.includes(catalog.vulkanHeaders.commit), "LICENSES.md must state vulkanHeaders commit");
+  assert.ok(licenses.includes(catalog.spirvHeaders.commit), "LICENSES.md must state spirvHeaders commit");
+  assert.ok(licenses.includes("Vulkan-Headers"), "LICENSES.md must include Vulkan-Headers license");
+  assert.ok(licenses.includes("SPIRV-Headers"), "LICENSES.md must include SPIRV-Headers license");
   assert.ok(licenses.includes(catalog.llamaCpp.commit), "LICENSES.md must state llamaCpp commit");
   assert.ok(licenses.includes(catalog.fastrpc.commit), "LICENSES.md must state fastrpc commit");
   assert.ok(licenses.includes(catalog.hexagonToolchain.commit), "LICENSES.md must state hexagonToolchain commit");
@@ -200,6 +256,9 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
 
   assert.ok(readme.includes("scripts/build-hexagon-toolchain.sh"), "README.md must document scripts/build-hexagon-toolchain.sh");
   assert.ok(readme.includes("roarHexagon"), "README.md must document the roarHexagon opt-out property");
+  assert.ok(readme.includes("libroar_vulkan.so"), "README.md must document libroar_vulkan.so in the four-library layout");
+  assert.ok(readme.includes("Vulkan-Headers"), "README.md must mention pinned Vulkan-Headers");
+  assert.ok(readme.includes("SPIRV-Headers"), "README.md must mention pinned SPIRV-Headers");
 });
 
 test("Android C++ registers no static destructors", () => {
@@ -330,10 +389,19 @@ test("package.json exports, scripts, Expo plugin, and release-apk-check.sh satis
   const apkCheck = read("scripts/release-apk-check.sh");
   assert.match(apkCheck, /\$2 == "Stored"/, "release-apk-check.sh must reject uncompressed native libraries");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar.so"), "release-apk-check.sh must require libroar.so");
+  assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_vulkan.so"), "release-apk-check.sh must require libroar_vulkan.so");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_opencl.so"), "release-apk-check.sh must require libroar_opencl.so");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_hexagon.so"), "release-apk-check.sh must require libroar_hexagon.so");
+  assert.ok(apkCheck.includes("libvulkan.so"), "release-apk-check.sh must forbid packaging libvulkan.so");
   assert.ok(apkCheck.includes("assets/dsp/libggml-htp-v75.so"), "release-apk-check.sh must require assets/dsp/libggml-htp-v75.so");
   assert.ok(apkCheck.includes("--no-hexagon"), "release-apk-check.sh must support --no-hexagon");
+
+  const nativeGradle = read("android-core/gradle/roar-native.gradle");
+  for (const lib of ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so", "libroar_hexagon.so"]) {
+    assert.ok(nativeGradle.includes(lib), `roar-native.gradle must include ${lib} in the four-library layout`);
+  }
+  assert.ok(nativeGradle.includes("ROAR_VULKAN_HEADERS_LOCAL"), "roar-native.gradle must forward ROAR_VULKAN_HEADERS_LOCAL");
+  assert.ok(nativeGradle.includes("ROAR_SPIRV_HEADERS_LOCAL"), "roar-native.gradle must forward ROAR_SPIRV_HEADERS_LOCAL");
 
   const coreTest = read("scripts/core-test.mjs");
   assert.match(
@@ -374,6 +442,8 @@ test("npm pack list includes every file a consumer build needs and no build, tes
     "core/patches/transcribe-decoder-device.patch",
     "core/patches/transcribe-whisper-hexagon.patch",
     "core/patches/transcribe-whisper-fallback.patch",
+    "core/patches/ggml-vulkan-mobile.patch",
+    "core/patches/ggml-vulkan-mali.patch",
     "core/patches/ggml-hexagon-host.patch",
     "core/patches/ggml-hexagon-dsp.patch",
     "core/hexagon/README.md",
@@ -411,6 +481,14 @@ test("npm pack list includes every file a consumer build needs and no build, tes
   assert.ok(
     read("core/cmake/transcribe.cmake").includes("transcribe-whisper-fallback.patch"),
     "core/cmake/transcribe.cmake must apply transcribe-whisper-fallback.patch",
+  );
+  assert.ok(
+    read("core/cmake/transcribe.cmake").includes("ggml-vulkan-mobile.patch"),
+    "core/cmake/transcribe.cmake must apply ggml-vulkan-mobile.patch",
+  );
+  assert.ok(
+    read("core/cmake/transcribe.cmake").includes("ggml-vulkan-mali.patch"),
+    "core/cmake/transcribe.cmake must apply ggml-vulkan-mali.patch",
   );
   assert.ok(paths.some((p) => /^android-core\/src\/main\/cpp\/.*\.cpp$/.test(p)), "npm pack must include android-core JNI C++ sources");
   assert.ok(paths.some((p) => /^android-core\/src\/main\/java\/.*\.kt$/.test(p)), "npm pack must include android-core Kotlin sources");

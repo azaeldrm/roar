@@ -61,7 +61,7 @@ function parseKotlinMapKeys(moduleKt, anchorRegex, label) {
 }
 
 function parseTsObjectKeys(ts, typeName) {
-  const m = new RegExp(`export\\s+type\\s+${typeName}\\s*=\\s*\\{([\\s\\S]*?)\\};`).exec(ts);
+  const m = new RegExp(`export\\s+type\\s+${typeName}(?:\\s*<[^>{};]+>)?\\s*=\\s*\\{([\\s\\S]*?)\\};`).exec(ts);
   assert.ok(m, `could not locate 'export type ${typeName} = { ... };' in src/native.ts`);
   const stripped = m[1].replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
   const keys = sorted(
@@ -244,6 +244,11 @@ test("contract parsers fail loudly when declarations are missing or empty", () =
   assert.throws(() => parseWrapperContract(""), /could not locate 'type Native/);
   assert.throws(() => parseTsObjectKeys("", "Heard"), /could not locate/);
   assert.throws(() => parseTsObjectKeys("export type Heard = {};", "Heard"), /parsed 0 keys/);
+  assert.throws(() => parseTsObjectKeys("export type Heard<M extends string = string> = {};", "Heard"), /parsed 0 keys/);
+  assert.deepEqual(
+    parseTsObjectKeys("export type ModelState<M extends AnyModelId = ModelId> = { model: M; status: string; };", "ModelState"),
+    ["model", "status"],
+  );
   assert.throws(() => parseCatalogTsSizes(""), /could not locate MODEL_SIZES/);
   assert.throws(() => parseMockContract("", ""), /satisfies RoarVoiceNative/);
   assert.throws(() => parseModelsJsonContract('{"files":[]}'), /at least one model file/);

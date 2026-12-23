@@ -642,21 +642,21 @@ class LifecycleTest {
     }
   }
 
-  // ─── AND-06: SpeechHexagon openclSettings() before library load for either decoder ───
+  // ─── AND-06: NativeLibraryLoader applies backend settings before library load once ───
 
-  @Test fun hexagonLoaderAppliesOpenclSettingsBeforeLibraryLoadForEitherDecoder() {
+  @Test fun nativeLoaderAppliesBackendSettingsBeforeLibraryLoadOnce() {
     val events = mutableListOf<String>()
-    val loader = HexagonLibraryLoader(
-      configureOpencl = { events += "openclSettings" },
+    val loader = NativeLibraryLoader(
+      configure = { events += "vulkanSettings" },
       loadLibrary = { events += "loadLibrary"; true },
     )
-    // First load (even for CPU decoder models like nano/cohere2b) must configure OpenCL before loading the library.
+    // First load must configure Vulkan pipeline cache before loading the library.
     assertTrue(loader.ensureLoaded())
     assertTrue(loader.loaded)
-    assertEquals(listOf("openclSettings", "loadLibrary"), events)
+    assertEquals(listOf("vulkanSettings", "loadLibrary"), events)
     // Second call does not reload or reconfigure.
     assertTrue(loader.ensureLoaded())
-    assertEquals(listOf("openclSettings", "loadLibrary"), events)
+    assertEquals(listOf("vulkanSettings", "loadLibrary"), events)
   }
 
   // ─── AND-07: deleteModel() never disturbs another model, cancels in-flight work of deleted model ───

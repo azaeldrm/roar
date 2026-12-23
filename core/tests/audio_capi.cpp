@@ -64,6 +64,7 @@ TEST(catalog_lists_and_finds_models_and_respects_struct_size) {
 
   roar_model_info info;
   roar_model_info_init(&info);
+  CHECK_EQ(info.struct_size, sizeof(roar_model_info));
   CHECK_EQ(roar_model_at(0, &info), ROAR_OK);
   CHECK_STREQ(info.id, "whisper");
   CHECK_EQ(info.gpu, 1);
@@ -71,43 +72,85 @@ TEST(catalog_lists_and_finds_models_and_respects_struct_size) {
   CHECK_EQ(info.strict, 0);
   CHECK_EQ(info.npu, 1);
   CHECK_EQ(info.npu_decoder, ROAR_BACKEND_GPU);
+  CHECK_EQ(info.gpu_backend, ROAR_BACKEND_OPENCL);
 
   roar_model_info wsmall;
   roar_model_info_init(&wsmall);
   CHECK_EQ(roar_model_find("whisperSmall", &wsmall), ROAR_OK);
-  CHECK_EQ(wsmall.gpu, 0);
+  CHECK_EQ(wsmall.gpu, 1);
   CHECK_EQ(wsmall.hints, 1);
   CHECK_EQ(wsmall.strict, 0);
-  CHECK_EQ(wsmall.npu, 0);
-  CHECK_EQ(wsmall.npu_decoder, ROAR_BACKEND_CPU);
+  CHECK_EQ(wsmall.npu, 1);
+  CHECK_EQ(wsmall.npu_decoder, ROAR_BACKEND_GPU);
+  CHECK_EQ(wsmall.gpu_backend, ROAR_BACKEND_VULKAN);
 
   roar_model_info nano;
   roar_model_info_init(&nano);
   CHECK_EQ(roar_model_find("nano", &nano), ROAR_OK);
-  CHECK_EQ(nano.gpu, 0);
+  CHECK_EQ(nano.gpu, 1);
   CHECK_EQ(nano.hints, 0);
   CHECK_EQ(nano.strict, 1);
   CHECK_EQ(nano.npu, 1);
-  CHECK_EQ(nano.npu_decoder, ROAR_BACKEND_CPU);
+  CHECK_EQ(nano.npu_decoder, ROAR_BACKEND_GPU);
+  CHECK_EQ(nano.gpu_backend, ROAR_BACKEND_VULKAN);
 
   roar_model_info cohere;
   roar_model_info_init(&cohere);
   CHECK_EQ(roar_model_find("cohere2b", &cohere), ROAR_OK);
   CHECK(cohere.url != nullptr && cohere.url[0] != '\0');
-  CHECK_EQ(cohere.gpu, 0);
+  CHECK_EQ(cohere.gpu, 1);
   CHECK_EQ(cohere.hints, 1);
   CHECK_EQ(cohere.strict, 1);
   CHECK_EQ(cohere.npu, 1);
-  CHECK_EQ(cohere.npu_decoder, ROAR_BACKEND_CPU);
+  CHECK_EQ(cohere.npu_decoder, ROAR_BACKEND_GPU);
+  CHECK_EQ(cohere.gpu_backend, ROAR_BACKEND_VULKAN);
 
   CHECK_EQ(roar_model_at(-1, &info), ROAR_ERR_INVALID_ARG);
   CHECK_EQ(roar_model_at(n, &info), ROAR_ERR_INVALID_ARG);
   CHECK_EQ(roar_model_find("nope", &info), ROAR_ERR_INVALID_ARG);
   CHECK_EQ(roar_model_find(nullptr, &info), ROAR_ERR_INVALID_ARG);
 
-  // Zero struct_size rejected
+  // Zero struct_size rejected; NULL/0 init are safe no-ops
+  roar_model_info_init(nullptr);
+  roar_model_info_init_sized(nullptr, sizeof(roar_model_info));
   roar_model_info zero{};
+  roar_model_info_init_sized(&zero, 0);
   CHECK_EQ(roar_model_at(0, &zero), ROAR_ERR_INVALID_ARG);
+
+  // Legacy unsized roar_model_info_init initializes only the v0.1.0 prefix and never overwrites trailing bytes.
+  struct V010ModelInfo {
+    size_t struct_size;
+    const char *id;
+    const char *name;
+    const char *file_name;
+    uint64_t size;
+    const char *sha256;
+    const char *url;
+    int32_t gpu;
+    int32_t hints;
+    int32_t strict;
+    int32_t npu;
+    int32_t npu_decoder;
+  };
+  struct V010WithCanary {
+    V010ModelInfo info;
+    uint8_t canary[16];
+  } legacy{};
+  std::memset(legacy.canary, 0xA5, sizeof(legacy.canary));
+  (roar_model_info_init)(reinterpret_cast<roar_model_info *>(&legacy.info));
+  CHECK_EQ(legacy.info.struct_size, offsetof(roar_model_info, gpu_backend));
+  CHECK_EQ(roar_model_at(0, reinterpret_cast<roar_model_info *>(&legacy.info)), ROAR_OK);
+  CHECK_STREQ(legacy.info.id, "whisper");
+  CHECK_EQ(legacy.info.npu_decoder, ROAR_BACKEND_GPU);
+  for (uint8_t b : legacy.canary) CHECK_EQ(b, 0xA5);
+
+  // Also verify gpu_backend slot itself is untouched by legacy unsized init & read.
+  roar_model_info v010_slot{};
+  v010_slot.gpu_backend = 0x5A5A5A5A;
+  (roar_model_info_init)(&v010_slot);
+  CHECK_EQ(v010_slot.gpu_backend, 0x5A5A5A5A);
+  CHECK_EQ(roar_model_at(0, &v010_slot), ROAR_OK);
+  CHECK_EQ(v010_slot.gpu_backend, 0x5A5A5A5A);
 
   // Partial struct_size must not overwrite fields past struct_size
   roar_model_info partial{};
@@ -212,6 +255,13 @@ TEST(capi_validates_null_ranges_overflows_and_struct_sizes) {
   CHECK_EQ(roar_pieces_count(ps), 1);
   CHECK_EQ(roar_pieces_get(ps, -1, &piece, nullptr, nullptr), ROAR_ERR_INVALID_ARG);
   CHECK_EQ(roar_pieces_get(ps, 1, &piece, nullptr, nullptr), ROAR_ERR_INVALID_ARG);
+  size_t padded = 0;
+  CHECK_EQ(roar_pieces_get(ps, 0, &piece, nullptr, &padded), ROAR_OK);
+  CHECK_EQ(piece.end, 4);
+  CHECK_EQ(padded, static_cast<size_t>(ROAR_MIN_PIECE_SAMPLES));
+  roar_pieces_free(ps);
+  CHECK_EQ(roar_split(nullptr, 0, 0, &ps), ROAR_OK);
+  CHECK_EQ(roar_pieces_count(ps), 0);
   roar_pieces_free(ps);
   roar_pieces_free(nullptr);
 

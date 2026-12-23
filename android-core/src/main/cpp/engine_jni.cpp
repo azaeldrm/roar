@@ -12,6 +12,9 @@
 #include "jni-class.h"
 #include "jni-guard.h"
 #include "roar.h"
+#ifdef ROAR_JNI_VULKAN
+#include "vulkan_probe.h"
+#endif
 
 namespace {
 
@@ -114,8 +117,10 @@ jlong open_engine(JNIEnv *env, jstring file, jint threads) {
     roar_engine_params params;
     roar_engine_params_init(&params);
     params.model_path = path;
-#ifdef ROAR_JNI_GPU
-    params.backend = ROAR_BACKEND_GPU;
+#ifdef ROAR_JNI_VULKAN
+    params.backend = ROAR_BACKEND_VULKAN;
+#elif defined(ROAR_JNI_GPU)
+    params.backend = ROAR_BACKEND_OPENCL;
 #else
     params.backend = ROAR_BACKEND_CPU;
 #endif
@@ -140,7 +145,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *, void *) {
 #endif
 
 #ifdef ROAR_JNI_HEXAGON
-// Encoder on Qualcomm Hexagon HTP (ggml-hexagon) with CPU or OpenCL GPU decoder.
+// Encoder on Qualcomm Hexagon HTP (ggml-hexagon) with CPU or Vulkan GPU decoder.
 extern "C" JNIEXPORT jlong JNICALL
 JNI(nativeLoad)(JNIEnv *env, jobject, jstring file, jint threads, jboolean gpu_decoder, jstring dsp_lib_dir) {
     return open_hexagon_engine(env, file, threads, gpu_decoder, dsp_lib_dir);
@@ -149,6 +154,23 @@ JNI(nativeLoad)(JNIEnv *env, jobject, jstring file, jint threads, jboolean gpu_d
 extern "C" JNIEXPORT jlong JNICALL
 JNI(nativeLoad)(JNIEnv *env, jobject, jstring file, jint threads) {
     return open_engine(env, file, threads);
+}
+#endif
+
+#ifdef ROAR_JNI_VULKAN
+// {vendor ID, subgroup size, flags}, read by VulkanGpu.of; null without a usable GPU.
+extern "C" JNIEXPORT jintArray JNICALL
+JNI(nativeProbeGpu)(JNIEnv *env, jobject) {
+    return jni_guard<jintArray>(env, nullptr, [&]() -> jintArray {
+        roar_vulkan::GpuFacts g;
+        if (!roar_vulkan::probe_gpu(g)) return nullptr;
+        const jint flags = (g.integrated ? 1 : 0) | (g.subgroup_arithmetic ? 2 : 0) | (g.float16 ? 4 : 0) |
+                           (g.scalar_layout ? 8 : 0);
+        const jint raw[3] = {static_cast<jint>(g.vendor_id), static_cast<jint>(g.subgroup_size), flags};
+        jintArray out = env->NewIntArray(3);
+        if (out) env->SetIntArrayRegion(out, 0, 3, raw);
+        return out;
+    });
 }
 #endif
 

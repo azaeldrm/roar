@@ -27,6 +27,8 @@ struct roar_engine {
     transcribe_model *model = nullptr;
     transcribe_session *session = nullptr;
     bool use_vocab = false;
+    roar_backend backend = ROAR_BACKEND_CPU;
+    roar_backend decoder_backend = ROAR_BACKEND_CPU;
 };
 
 struct roar_result {

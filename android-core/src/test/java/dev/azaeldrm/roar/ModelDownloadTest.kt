@@ -24,7 +24,7 @@ class ModelDownloadTest {
 
   private fun testPin(payload: ByteArray): ModelPin = ModelPin(
     id = "test",
-    gpu = false,
+    gpu = null,
     prompt = false,
     strict = false,
     name = "test-model",

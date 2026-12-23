@@ -1,7 +1,15 @@
 #include "engine.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <new>
+
+namespace {
+
+constexpr size_t kEngineParamsV010Size = offsetof(roar_engine_params, pipeline_cache_dir);
+
+}  // namespace
 
 extern "C" {
 
@@ -17,13 +25,29 @@ ROAR_API void roar_canceller_free(roar_canceller *canceller) {
     delete canceller;
 }
 
-ROAR_API void roar_engine_params_init(roar_engine_params *params) {
-    if (!params) return;
-    std::memset(params, 0, sizeof(*params));
-    params->struct_size = sizeof(*params);
-    params->backend = ROAR_BACKEND_CPU;
-    params->threads = 4;
-    params->decoder_backend = ROAR_BACKEND_CPU;
+ROAR_API void roar_engine_params_init_sized(roar_engine_params *params, size_t struct_size) {
+    if (!params || struct_size == 0) return;
+    std::memset(params, 0, struct_size);
+    if (struct_size < sizeof(size_t)) return;
+    roar_engine_params defaults{};
+    defaults.struct_size = struct_size;
+    defaults.backend = ROAR_BACKEND_CPU;
+    defaults.threads = 4;
+    defaults.decoder_backend = ROAR_BACKEND_CPU;
+    auto copy_field = [&](size_t off, size_t sz) {
+        if (struct_size >= off + sz) {
+            std::memcpy(reinterpret_cast<char *>(params) + off,
+                        reinterpret_cast<const char *>(&defaults) + off, sz);
+        }
+    };
+    copy_field(offsetof(roar_engine_params, struct_size), sizeof(defaults.struct_size));
+    copy_field(offsetof(roar_engine_params, backend), sizeof(defaults.backend));
+    copy_field(offsetof(roar_engine_params, threads), sizeof(defaults.threads));
+    copy_field(offsetof(roar_engine_params, decoder_backend), sizeof(defaults.decoder_backend));
+}
+
+ROAR_API void (roar_engine_params_init)(roar_engine_params *params) {
+    roar_engine_params_init_sized(params, kEngineParamsV010Size);
 }
 
 ROAR_API roar_status roar_engine_load(const roar_engine_params *params, roar_engine **out, const char **detail) {
@@ -32,6 +56,14 @@ ROAR_API roar_status roar_engine_load(const roar_engine_params *params, roar_eng
 
 ROAR_API void roar_engine_free(roar_engine *engine) {
     roar::engine_free(engine);
+}
+
+ROAR_API roar_backend roar_engine_backend(const roar_engine *engine) {
+    return engine ? engine->backend : ROAR_BACKEND_CPU;
+}
+
+ROAR_API roar_backend roar_engine_decoder_backend(const roar_engine *engine) {
+    return engine ? engine->decoder_backend : ROAR_BACKEND_CPU;
 }
 
 ROAR_API void roar_run_params_init(roar_run_params *params) {

@@ -9,16 +9,36 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/** What a transcription gave: the text, how long it took (wait after stop), how long it first waited for the model to
- * load, whether an NPU route fell back instead ([Session.fellBack]), and where it ran ("CPU", "GPU" or "NPU"). */
-internal class EngineHeard(val text: String, val ms: Long, val waitMs: Long, val fellBack: Boolean, val processor: String)
+/** What a transcription gave: the text, timings, and route metadata captured on the worker thread. */
+internal class EngineHeard(
+  val text: String,
+  val ms: Long,
+  val waitMs: Long,
+  val fellBack: Boolean,
+  val processor: String,
+  val loadMs: Long = 0L,
+  val route: String = processor,
+  val fallbackReason: String? = null,
+)
+
+/** What an explicit [SpeechWorker.loadModel] gave, captured on the worker thread. */
+internal class EngineLoadResult(
+  val model: String,
+  val loadMs: Long,
+  val warmUpMs: Long,
+  val alreadyLoaded: Boolean,
+  val processor: String,
+  val route: String,
+  val fellBack: Boolean,
+  val fallbackReason: String?,
+)
 
 /**
- * Loads `libroar_hexagon.so` at most once, always applying [configureOpencl] before the library loads because ggml
- * creates its single OpenCL context on first device enumeration for either decoder.
+ * Loads a native backend library at most once, always applying [configure] (e.g. Vulkan pipeline cache or OpenCL
+ * settings) before loading so ggml sees the environment variables at first device enumeration.
  */
-internal class HexagonLibraryLoader(
-  private val configureOpencl: () -> Unit,
+internal class NativeLibraryLoader(
+  private val configure: () -> Unit,
   private val loadLibrary: () -> Boolean,
 ) {
   private val lock = Any()
@@ -30,7 +50,7 @@ internal class HexagonLibraryLoader(
     if (attempted) return loaded
     synchronized(lock) {
       if (!attempted) {
-        configureOpencl()
+        configure()
         loaded = runCatching { loadLibrary() }.getOrDefault(false)
         attempted = true
       }
@@ -241,7 +261,16 @@ internal class SpeechWorker(
         val loadWait = if (prepareDoneAt in 1L..asked) 0L else maxOf(0L, startedAt - asked)
         val pieces = splitOffline(pcm, pin.strict)
         val summary = runner.transcribeBatch(pieces, audioMs, finalHints, { clockMs() - startedAt }, loadWait) ?: return@submitWork null
-        EngineHeard(summary.text, clockMs() - startedAt, loadWait, summary.fellBack, session.processor)
+        EngineHeard(
+          text = summary.text,
+          ms = clockMs() - startedAt,
+          waitMs = loadWait,
+          fellBack = summary.fellBack,
+          processor = summary.processor,
+          loadMs = session.loadMs,
+          route = summary.route,
+          fallbackReason = summary.fallbackReason,
+        )
       }
     }
 
@@ -253,7 +282,16 @@ internal class SpeechWorker(
         val loadWait = if (prepareDoneAt > stopped) prepareDoneAt - stopped else 0L
         val summary = runner.finish(tail, audioMs, finalHints, { clockMs() - stopped }, loadWait) ?: return@submitWork null
         val waitAfterStop = clockMs() - stopped
-        EngineHeard(summary.text, maxOf(0L, waitAfterStop - loadWait), loadWait, summary.fellBack, session.processor)
+        EngineHeard(
+          text = summary.text,
+          ms = maxOf(0L, waitAfterStop - loadWait),
+          waitMs = loadWait,
+          fellBack = summary.fellBack,
+          processor = summary.processor,
+          loadMs = session.loadMs,
+          route = summary.route,
+          fallbackReason = summary.fallbackReason,
+        )
       }
     }
 
@@ -328,8 +366,69 @@ internal class SpeechWorker(
     }
   }
 
+  /**
+   * Loads [fileJob]'s model and warms it up on NPU/Vulkan routes, propagating load errors (`noModel`, `badModel`,
+   * `memory`, `load`) instead of swallowing them. If warm-up leaves no model in memory, calls `ensure()` again and
+   * reports that result or its error. Returns null if cancelled or superseded.
+   */
+  fun loadModel(fileJob: FileJob, file: () -> File?): Future<EngineLoadResult?> = submitWork {
+    if (!fileJob.isCurrent) return@submitWork null
+    val pin = fileJob.pin
+    val alreadyLoaded = session.isLoadedAndReusable(pin)
+    session.ensure(pin, file)
+    if (!alreadyLoaded) log("session load: model=${pin.id} load_ms=${session.loadMs}")
+    if (!fileJob.isCurrent) return@submitWork null
+
+    var warmUpMs = 0L
+    if (session.needsWarmUpNow(pin)) {
+      session.warmUp(
+        pin,
+        file,
+        workWaiting = { pendingWork.get() > 0 || !fileJob.isCurrent },
+        clockMs = clockMs,
+      )
+      warmUpMs = session.lastWarmUpMs
+      if (!fileJob.isCurrent) return@submitWork null
+      if (session.loaded != pin) {
+        session.ensure(pin, file)
+        if (!fileJob.isCurrent) return@submitWork null
+      }
+    }
+    if (!fileJob.isCurrent) return@submitWork null
+    EngineLoadResult(
+      model = pin.id,
+      loadMs = session.loadMs,
+      warmUpMs = warmUpMs,
+      alreadyLoaded = alreadyLoaded,
+      processor = session.processor,
+      route = session.routeName,
+      fellBack = session.currentFellBack,
+      fallbackReason = session.currentFallbackReason,
+    )
+  }
+
+  /**
+   * Unloads any loaded model on the worker thread without interrupting running work, provided no dictation is live or
+   * pending and [shouldKeep] is false (checked under [jobLock]). Returns true when no model remains in memory.
+   */
+  fun unloadIfIdle(shouldKeep: () -> Boolean): Future<Boolean> = worker.submit(Callable {
+    val keep = synchronized(jobLock) {
+      currentIsLive || pendingStreams.isNotEmpty() || shouldKeep()
+    }
+    if (keep) return@Callable false
+    session.free()
+    true
+  })
+
   /** Transcribes [pcm] under [fileJob]'s existing job ID (never allocating a new job or replacing a newer current job). */
-  fun transcribe(fileJob: FileJob, file: () -> File?, pcm: FloatBuffer, hints: String?): Future<EngineHeard?> {
+  fun transcribe(
+    fileJob: FileJob,
+    file: () -> File?,
+    pcm: FloatBuffer,
+    hints: String?,
+    language: String? = null,
+    audioMs: Long = pcm.capacity().toLong() * 1000L / RATE,
+  ): Future<EngineHeard?> {
     val asked = clockMs()
     return submitWork {
       if (!fileJob.isCurrent) return@submitWork null
@@ -339,11 +438,30 @@ internal class SpeechWorker(
       val started = clockMs()
       if (!wasLoaded) log("session load: model=${fileJob.pin.id} load_ms=${session.loadMs}")
       val loadWait = started - asked
-      val audioMs = pcm.capacity() * 1000L / RATE
-      val runner = StreamRunner(session, fileJob.pin, file, hints, fileJob.job, { currentJob }, clockMs, log, pathLabel = "stop")
+      val runner = StreamRunner(
+        session = session,
+        pin = fileJob.pin,
+        file = file,
+        startHints = hints,
+        job = fileJob.job,
+        current = { currentJob },
+        clockMs = clockMs,
+        log = log,
+        pathLabel = "stop",
+        initialLanguage = language,
+      )
       val pieces = splitOffline(pcm, fileJob.pin.strict)
       val summary = runner.transcribeBatch(pieces, audioMs, hints, { clockMs() - started }, loadWait) ?: return@submitWork null
-      EngineHeard(summary.text, clockMs() - started, loadWait, summary.fellBack, session.processor)
+      EngineHeard(
+        text = summary.text,
+        ms = clockMs() - started,
+        waitMs = loadWait,
+        fellBack = summary.fellBack,
+        processor = summary.processor,
+        loadMs = session.loadMs,
+        route = summary.route,
+        fallbackReason = summary.fallbackReason,
+      )
     }
   }
 

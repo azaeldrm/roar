@@ -1,11 +1,16 @@
 import { MODEL_SIZES } from "../catalog";
 import {
   setNativeModule,
+  type AnyModelId,
+  type CustomModel,
+  type CustomModelId,
   type Heard,
+  type ModelGpuBackend,
   type ModelId,
   type ModelState,
   type RoarVoiceNative,
   type TranscribeFileResult,
+  type VoiceErrorCode,
 } from "../native";
 
 /**
@@ -18,6 +23,116 @@ import {
  */
 type Listener = (e: any) => void;
 const listeners: Record<string, Set<Listener>> = {};
+
+const CUSTOM_ID_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
+const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+
+type MockRegistered = {
+  id: string;
+  family: "whisper" | "cohere";
+  name: string;
+  hints: boolean;
+  strict: boolean;
+  npu: boolean;
+  gpu: ModelGpuBackend;
+  path?: string;
+  url?: string;
+  sha256?: string;
+  size?: number;
+};
+
+const mockRegistered = new Map<string, MockRegistered>();
+const mockCustomStates = new Map<string, ModelState<AnyModelId>>();
+const mockMirrors = new Map<string, string>();
+
+function codedError(code: VoiceErrorCode, message: string): Error & { code: VoiceErrorCode } {
+  return Object.assign(new Error(message), { code });
+}
+
+function isCatalogId(id: string): id is ModelId {
+  return Object.hasOwn(MODEL_SIZES, id);
+}
+
+function isSafeHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.port === "" && u.username === "" && u.password === "" && u.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeSpec(raw: unknown): MockRegistered {
+  if (!raw || typeof raw !== "object") throw codedError("badModel", "Model spec must be an object");
+  const m = raw as Record<string, unknown>;
+  const id = m.id;
+  if (typeof id !== "string" || !CUSTOM_ID_RE.test(id)) {
+    throw codedError("badModel", "Invalid custom model id");
+  }
+  if (isCatalogId(id)) {
+    throw codedError("duplicateModel", `Model "${id}" is a built-in catalog model`);
+  }
+  const family = m.family;
+  if (family !== "whisper" && family !== "cohere") {
+    throw codedError("badModel", "Model family must be \"whisper\" or \"cohere\"");
+  }
+  const gpu = m.gpu ?? "vulkan";
+  if (gpu !== "vulkan" && gpu !== "opencl" && gpu !== "none") {
+    throw codedError("badModel", "Model gpu must be \"vulkan\", \"opencl\", or \"none\"");
+  }
+  const hasPath = m.path !== undefined;
+  const hasUrl = m.url !== undefined;
+  if (hasPath === hasUrl) {
+    throw codedError("badModel", "Specify exactly one of path or url");
+  }
+  if (hasPath) {
+    if (typeof m.path !== "string" || !m.path.trim()) {
+      throw codedError("badModel", "Model path must be a non-empty string");
+    }
+    if (m.sha256 !== undefined && (typeof m.sha256 !== "string" || !SHA256_RE.test(m.sha256))) {
+      throw codedError("badModel", "Invalid sha256");
+    }
+  } else {
+    if (!isSafeHttpsUrl(m.url)) {
+      throw codedError("badUrl", "Model URL must be https on the default port without credentials");
+    }
+    if (typeof m.sha256 !== "string" || !SHA256_RE.test(m.sha256)) {
+      throw codedError("badModel", "Valid 64-character hex sha256 is required for url models");
+    }
+    if (m.size !== undefined && (typeof m.size !== "number" || !Number.isInteger(m.size) || m.size <= 0)) {
+      throw codedError("badModel", "Model size must be a positive integer");
+    }
+  }
+  return {
+    id,
+    family,
+    name: typeof m.name === "string" && m.name.trim().length > 0 ? m.name : id,
+    hints: typeof m.hints === "boolean" ? m.hints : true,
+    strict: typeof m.strict === "boolean" ? m.strict : family === "cohere",
+    npu: typeof m.npu === "boolean" ? m.npu : true,
+    gpu,
+    ...(hasPath ? { path: m.path as string } : { url: m.url as string }),
+    ...(typeof m.sha256 === "string" ? { sha256: m.sha256.toLowerCase() } : {}),
+    ...(typeof m.size === "number" ? { size: m.size } : {}),
+  };
+}
+
+function sameSpec(a: MockRegistered, b: MockRegistered): boolean {
+  return (
+    a.id === b.id &&
+    a.family === b.family &&
+    a.name === b.name &&
+    a.hints === b.hints &&
+    a.strict === b.strict &&
+    a.npu === b.npu &&
+    a.gpu === b.gpu &&
+    a.path === b.path &&
+    a.url === b.url &&
+    a.sha256 === b.sha256 &&
+    a.size === b.size
+  );
+}
 
 export type MockFn<F extends (...args: any[]) => any> = F & {
   mock: { calls: Parameters<F>[] };
@@ -66,30 +181,42 @@ function createSpy<F extends (...args: any[]) => any>(defaultImpl: F): MockFn<F>
 export const SIZES: Record<ModelId, number> = { ...MODEL_SIZES };
 
 /** A model's state as the native module reports it: absent unless overridden by `o`. */
-export const modelOf = (model: ModelId, o: Partial<ModelState> = {}): ModelState => ({
+export const modelOf = <M extends AnyModelId = ModelId>(
+  model: M,
+  o: Partial<ModelState<M>> = {},
+): ModelState<M> => ({
   model,
   status: "absent",
   percent: 0,
   problem: null,
   bytes: 0,
-  size: SIZES[model],
+  size: isCatalogId(model) ? SIZES[model] : 0,
   ...o,
 });
 
 /** A model installed and ready on the phone. */
-export const readyModel = (model: ModelId): ModelState =>
-  modelOf(model, { status: "ready", percent: 100, bytes: SIZES[model] });
+export const readyModel = <M extends AnyModelId = ModelId>(
+  model: M,
+  size?: number,
+): ModelState<M> => {
+  const resolvedSize = size ?? (isCatalogId(model) ? SIZES[model] : 0);
+  return modelOf(model, { status: "ready", percent: 100, bytes: resolvedSize, size: resolvedSize });
+};
 
-/** Builds a `modelState` implementation with the given models ready. */
-export const withReady = (...on: ModelId[]) => (model: ModelId): ModelState =>
-  on.includes(model) ? readyModel(model) : modelOf(model);
+/** Builds a `modelState` implementation with the given models ready (also honors registered custom models). */
+export const withReady = (...on: AnyModelId[]) => <M extends AnyModelId = ModelId>(model: M): ModelState<M> => {
+  if (on.includes(model)) return readyModel(model);
+  const custom = mockCustomStates.get(model);
+  if (custom) return { ...custom } as ModelState<M>;
+  return modelOf(model);
+};
 
 /** Constructs a `Heard` payload returned by `RoarVoice.stop()`. */
-export const heard = (
+export const heard = <M extends AnyModelId = ModelId>(
   text: string,
-  model: ModelId = "whisper",
-  o: Partial<Omit<Heard, "text" | "model">> = {},
-): Heard => ({
+  model: M = "whisper" as M,
+  o: Partial<Omit<Heard<M>, "text" | "model">> = {},
+): Heard<M> => ({
   text,
   model,
   audioMs: 11_000,
@@ -103,14 +230,87 @@ export const heard = (
 export const RoarVoice = {
   npuSupported: createSpy((): boolean => false),
   gpuSupported: createSpy((): boolean => true),
-  start: createSpy(async (_model: ModelId, _hints: string | null = null): Promise<void> => {}),
-  stop: createSpy(async (_hints: string | null): Promise<Heard | null> => null),
+  vulkanSupported: createSpy((): boolean => true),
+  registerModel: createSpy((spec: CustomModel): ModelState<AnyModelId> => {
+    const norm = normalizeSpec(spec);
+    const existing = mockRegistered.get(norm.id);
+    if (existing) {
+      if (!sameSpec(existing, norm)) {
+        throw codedError("duplicateModel", `Model "${norm.id}" is already registered with different settings`);
+      }
+      return { ...mockCustomStates.get(norm.id)! };
+    }
+    mockRegistered.set(norm.id, norm);
+    const state: ModelState<AnyModelId> = norm.path
+      ? modelOf(norm.id, { status: "ready", percent: 100, bytes: 0, size: 0 })
+      : modelOf(norm.id, { status: "absent", percent: 0, bytes: 0, size: norm.size ?? 0 });
+    mockCustomStates.set(norm.id, state);
+    return { ...state };
+  }),
+  unregisterModel: createSpy(async (id: CustomModelId): Promise<void> => {
+    if (isCatalogId(id)) {
+      throw codedError("badModel", `Cannot unregister built-in catalog model "${id}"`);
+    }
+    mockRegistered.delete(id);
+    mockCustomStates.delete(id);
+    mockMirrors.delete(id);
+  }),
+  setModelMirror: createSpy((id: AnyModelId, url: string | null): void => {
+    if (!isCatalogId(id) && !mockRegistered.has(id)) {
+      throw codedError("noModel", `Unknown speech model: ${id}`);
+    }
+    if (mockRegistered.get(id)?.path) {
+      throw codedError("badModel", "Local path model cannot use a download mirror");
+    }
+    if (url === null) {
+      mockMirrors.delete(id);
+      return;
+    }
+    if (!isSafeHttpsUrl(url)) {
+      throw codedError("badUrl", "Mirror URL must be https on the default port without credentials");
+    }
+    mockMirrors.set(id, url);
+  }),
+  start: createSpy(async (_model: AnyModelId, _hints: string | null = null): Promise<void> => {}),
+  stop: createSpy(async (_hints: string | null): Promise<Heard<AnyModelId> | null> => null),
   cancel: createSpy(() => {}),
   modelState: createSpy(withReady()),
-  downloadModel: createSpy((_model: ModelId, _mobileData?: boolean) => {}),
+  downloadModel: createSpy((
+    model: AnyModelId,
+    _mobileData?: boolean | null,
+    url?: string | null,
+    sha256?: string | null,
+  ): void => {
+    if (!isCatalogId(model) && !mockRegistered.has(model)) {
+      throw codedError("noModel", `Unknown speech model: ${model}`);
+    }
+    const custom = mockRegistered.get(model);
+    if (custom?.path) {
+      throw codedError("badModel", `Local path model cannot be downloaded: "${model}"`);
+    }
+    if (url != null && !isSafeHttpsUrl(url)) {
+      throw codedError("badUrl", "Download URL must be https on the default port without credentials");
+    }
+    if (sha256 != null) {
+      if (!SHA256_RE.test(sha256)) {
+        throw codedError("badModel", "Invalid sha256");
+      }
+      if (custom?.sha256 && sha256.toLowerCase() !== custom.sha256) {
+        throw codedError("badModel", "sha256 does not match registered model");
+      }
+    }
+  }),
   setMobileDataDownloads: createSpy((_allow: boolean) => {}),
-  deleteModel: createSpy(async (_model: ModelId) => {}),
-  transcribeFile: createSpy(async (_model: ModelId, _path: string, _hints: string | null): Promise<TranscribeFileResult> => ({
+  deleteModel: createSpy(async (model: AnyModelId): Promise<void> => {
+    const custom = mockRegistered.get(model);
+    if (custom?.path) {
+      throw codedError("badModel", `Cannot delete caller-owned path model "${model}"`);
+    }
+    if (custom) {
+      mockCustomStates.set(model, modelOf(model, { status: "absent", percent: 0, bytes: 0, size: custom.size ?? 0 }));
+    }
+  }),
+  transcribeFile: createSpy(async (_model: AnyModelId, _path: string, _hints: string | null): Promise<TranscribeFileResult> => ({
     text: null,
     ms: 0,
     loadMs: 0,
@@ -121,6 +321,13 @@ export const RoarVoice = {
     return { remove: () => { listeners[event]?.delete(fn); } };
   }),
 } satisfies RoarVoiceNative;
+
+/** Clears mock-registered custom models and mirrors (called automatically by `installRoarMock` / `uninstallRoarMock`). */
+export const resetMockRegistry = (): void => {
+  mockRegistered.clear();
+  mockCustomStates.clear();
+  mockMirrors.clear();
+};
 
 /** Emits a native event (`onLevel` or `onDownload`) to all registered listeners. */
 export const emit = (event: string, e: unknown): void => {
@@ -134,12 +341,14 @@ export const clearListeners = (): void => {
 
 /** Installs `RoarVoice` mock into `roar/native` so all SDK calls use it cleanly without `moduleNameMapper` hacks. */
 export const installRoarMock = (): typeof RoarVoice => {
+  resetMockRegistry();
   setNativeModule(RoarVoice);
   return RoarVoice;
 };
 
-/** Removes the mock override and clears listeners. */
+/** Removes the mock override and clears listeners and mock registry state. */
 export const uninstallRoarMock = (): void => {
   clearListeners();
+  resetMockRegistry();
   setNativeModule(undefined);
 };

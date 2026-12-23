@@ -62,12 +62,14 @@ export function validateCatalog(data) {
   assertHttpsUrl(data.engine.url, "engine.url");
   assertPattern(data.engine.sha256, SHA256_RE, "a 64-char lowercase hex sha256", "engine.sha256");
 
-  for (const key of ["openclHeaders", "openclIcdLoader", "llamaCpp", "fastrpc"]) {
+  for (const key of ["openclHeaders", "openclIcdLoader", "vulkanHeaders", "spirvHeaders", "llamaCpp", "fastrpc"]) {
     assertObject(data[key], key);
     assertPattern(data[key].commit, COMMIT_RE, "a 40-char lowercase hex commit", `${key}.commit`);
     assertHttpsUrl(data[key].url, `${key}.url`);
     assertPattern(data[key].sha256, SHA256_RE, "a 64-char lowercase hex sha256", `${key}.sha256`);
   }
+
+  for (const key of ["vulkanHeaders", "spirvHeaders"]) assertString(data[key].tag, `${key}.tag`);
 
   assertObject(data.hexagonToolchain, "hexagonToolchain");
   assertString(data.hexagonToolchain.name, "hexagonToolchain.name");
@@ -91,11 +93,11 @@ export function validateCatalog(data) {
     assertPattern(f.sha256, SHA256_RE, "a 64-char lowercase hex sha256", `${p}.sha256`);
 
     assertHttpsUrl(f.url, `${p}.url`);
-    assertBoolean(f.gpu, `${p}.gpu`);
+    if (f.gpu !== "vulkan" && f.gpu !== "opencl") fail(`${p}.gpu must be "vulkan" or "opencl"`);
     assertBoolean(f.hints, `${p}.hints`);
     assertBoolean(f.strict, `${p}.strict`);
-    if (f.npuDecoder !== undefined && f.npuDecoder !== "cpu" && f.npuDecoder !== "gpu") {
-      fail(`${p}.npuDecoder must be "cpu" or "gpu", or left out when the model has no NPU route`);
+    if (f.npuDecoder !== undefined && f.npuDecoder !== "cpu" && f.npuDecoder !== "vulkan") {
+      fail(`${p}.npuDecoder must be "cpu" or "vulkan", or left out when the model has no NPU route`);
     }
   }
 
@@ -116,11 +118,12 @@ function renderCatalogInc(data) {
       `    ${f.size}ULL,`,
       `    ${cStr(f.sha256)},`,
       `    ${cStr(f.url)},`,
-      `    ${f.gpu ? 1 : 0},`,
+      "    1,",
       `    ${f.hints ? 1 : 0},`,
       `    ${f.strict ? 1 : 0},`,
       `    ${f.npuDecoder ? 1 : 0},`,
-      `    ${f.npuDecoder === "gpu" ? "ROAR_BACKEND_GPU" : "ROAR_BACKEND_CPU"},`,
+      `    ${f.npuDecoder === "vulkan" ? "ROAR_BACKEND_GPU" : "ROAR_BACKEND_CPU"},`,
+      `    ROAR_BACKEND_${f.gpu.toUpperCase()},`,
       "},",
     ].join("\n");
   });
@@ -136,7 +139,7 @@ function renderCatalogKt(data) {
     `    size = ${f.size}L,`,
     `    sha256 = ${ktStr(f.sha256)},`,
     `    url = ${ktStr(f.url)},`,
-    `    gpu = ${f.gpu},`,
+    `    gpu = GpuBackend.${f.gpu.toUpperCase()},`,
     `    hints = ${f.hints},`,
     `    strict = ${f.strict},`,
     `    npuDecoder = ${f.npuDecoder ? `NpuDecoder.${f.npuDecoder.toUpperCase()}` : "null"},`,
@@ -150,7 +153,10 @@ function renderCatalogKt(data) {
     "package dev.azaeldrm.roar",
     "",
     "/** Processor that runs a model's decoder while its encoder is on the NPU. */",
-    "internal enum class NpuDecoder { CPU, GPU }",
+    "internal enum class NpuDecoder { CPU, VULKAN }",
+    "",
+    "/** GPU engine a model runs on where there is no NPU. */",
+    "internal enum class GpuBackend { VULKAN, OPENCL }",
     "",
     "internal object Catalog {",
     "  data class File(",
@@ -160,7 +166,7 @@ function renderCatalogKt(data) {
     "    val size: Long,",
     "    val sha256: String,",
     "    val url: String,",
-    "    val gpu: Boolean,",
+    "    val gpu: GpuBackend,",
     "    val hints: Boolean,",
     "    val strict: Boolean,",
     "    /** Null when the model has no NPU route. */",

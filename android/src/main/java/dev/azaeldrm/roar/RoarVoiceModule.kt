@@ -37,6 +37,8 @@ class RoarVoiceModule : Module() {
     block()
   } catch (e: RoarException) {
     throw CodedException(e.code, e.message, e.cause)
+  } catch (e: CoordinatorError) {
+    throw CodedException(e.code, e.message, e.cause)
   }
 
   private fun ModelState.toMap(): Map<String, Any?> = mapOf(
@@ -82,12 +84,26 @@ class RoarVoiceModule : Module() {
 
     Function("gpuSupported") { roar().gpuSupported }
 
+    Function("vulkanSupported") { roar().vulkanSupported }
+
+    Function("registerModel") { model: Map<String, Any?> ->
+      mapped { roar().registerModel(ModelValidation.fromMap(model)).toMap() }
+    }
+
+    AsyncFunction("unregisterModel") { id: String ->
+      mapped { roar().unregisterModel(id) }
+    }
+
+    Function("setModelMirror") { id: String, url: String? ->
+      mapped { roar().setModelMirror(id, url) }
+    }
+
     Function("modelState") { model: String ->
       mapped { roar().modelState(model).toMap() }
     }
 
-    Function("downloadModel") { model: String, mobileData: Boolean? ->
-      mapped { roar().downloadModel(model, mobileData == true) }
+    Function("downloadModel") { model: String, mobileData: Boolean?, url: String?, sha256: String? ->
+      mapped { roar().downloadModel(model, mobileData == true, url, sha256) }
     }
 
     Function("setMobileDataDownloads") { allow: Boolean ->

@@ -133,7 +133,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Built-in speech models (mirror and upstream provenance)
+
+Roar downloads unmodified copies of the four built-in `Q8_0` GGUF models on demand from the Hugging Face mirror
+https://huggingface.co/azaeldrm/roar-models at commit `d63bbb4b7907fc82cd7d5c988d92ea622b5785b5`. Each file was
+originally converted to GGUF and quantized to `Q8_0` by `handy-computer` from the upstream model repositories below
+and keeps its original license:
+
 ## Whisper large-v3-turbo (the model's LICENSE)
+
+Downloaded from https://huggingface.co/azaeldrm/roar-models (`d63bbb4b7907fc82cd7d5c988d92ea622b5785b5`); originally from
+https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf at revision `18ada752005f5fddef499256f9a458d0b37a203a`
+(weights by OpenAI, https://huggingface.co/openai/whisper-large-v3-turbo, MIT License):
 
 ```
 MIT License
@@ -170,17 +181,40 @@ quantized files (Q8_0, Q6_K, Q5_K_M, Q4_K_M) also store them at reduced
 numeric precision. The weights were not retrained or fine-tuned.
 ```
 
+## Whisper small (the model and GGUF repository's NOTICE)
+
+Downloaded from https://huggingface.co/azaeldrm/roar-models (`d63bbb4b7907fc82cd7d5c988d92ea622b5785b5`); originally from
+https://huggingface.co/handy-computer/whisper-small-gguf at revision `4afdc7942ecf1997f359deae48a63506b062eac4`. The
+weights, by OpenAI (https://huggingface.co/openai/whisper-small), are under the Apache License, Version 2.0, whose full
+text is under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). The `handy-computer` GGUF
+repository carries this NOTICE:
+
+```
+Modifications: handy-computer converted
+https://huggingface.co/openai/whisper-small at commit 973afd2 to GGUF for
+transcribe.cpp (https://github.com/handy-computer/transcribe.cpp). Conversion
+repackages the weights, renaming and re-laying-out tensors; the quantized
+files (Q8_0, Q6_K, Q5_K_M, Q4_K_M) also store them at reduced numeric
+precision. The weights were not retrained or fine-tuned.
+```
+
 ## Cohere Transcribe 2.0-nano (the model)
 
-The weights, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), are under the Apache License, Version
-2.0, whose full text is under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). handy-computer
-converted them to GGUF for transcribe.cpp and stored them at reduced precision (Q8_0); neither repository has a NOTICE file.
+Downloaded from https://huggingface.co/azaeldrm/roar-models (`d63bbb4b7907fc82cd7d5c988d92ea622b5785b5`); originally from
+https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf at revision
+`e964315c3683c5c767418452ccce0819f455ac11`. The weights, by Cohere
+(https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), are under the Apache License, Version 2.0, whose full
+text is under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). `handy-computer` converted
+them to GGUF for transcribe.cpp and stored them at reduced precision (`Q8_0`); neither repository has a NOTICE file.
 
 ## Cohere Transcribe 2.0 (2B) (the model)
 
-The weights, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0), are under the Apache License, Version
-2.0, whose full text is under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). handy-computer
-converted them to GGUF for transcribe.cpp and stored them at reduced precision (Q8_0); neither repository has a NOTICE file.
+Downloaded from https://huggingface.co/azaeldrm/roar-models (`d63bbb4b7907fc82cd7d5c988d92ea622b5785b5`); originally from
+https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf at revision
+`c5ee570b152bafdede71a08da15a10526d889209`. The weights, by Cohere
+(https://huggingface.co/CohereLabs/cohere-transcribe-2.0), are under the Apache License, Version 2.0, whose full text is
+under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). `handy-computer` converted them to GGUF
+for transcribe.cpp and stored them at reduced precision (`Q8_0`); neither repository has a NOTICE file.
 
 ## SCOWL (the list of ordinary words)
 
@@ -427,6 +461,75 @@ from the Ispell distribution they are under the Ispell copyright:
   LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
   ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
   POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Vulkan-Headers (`libroar_vulkan.so` and `libroar_hexagon.so`)
+
+`Vulkan-Headers` from https://github.com/KhronosGroup/Vulkan-Headers (`vulkan-sdk-1.4.370.0`, commit
+`ca4ece43971296ea761ab4d80425b2bdc142db71`) are fetched at build time to compile `ggml-vulkan` into `libroar_vulkan.so`
+and `libroar_hexagon.so` (and desktop `libroar.so` when `-DROAR_VULKAN=ON`). Inline C++ wrapper definitions and
+constants from the headers are compiled into those binaries; at run time the system's `libvulkan.so` is used and never
+packaged. The headers carry `SPDX-License-Identifier: Apache-2.0 OR MIT` (Apache License 2.0 text is under "LLVM libc++"
+below, without the LLVM Exceptions; the MIT text from `Vulkan-Headers` follows):
+
+```
+MIT License
+
+Copyright 2015-2026 The Khronos Group Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## SPIRV-Headers (`libroar_vulkan.so` and `libroar_hexagon.so`)
+
+`SPIRV-Headers` from https://github.com/KhronosGroup/SPIRV-Headers (`vulkan-sdk-1.4.370.0`, commit
+`fb1379425b16e58dcbdda7be0f8604a7f5cdce78`) are header-only SPIR-V definitions fetched at build time for `ggml-vulkan`
+(only referenced constant values end up in the compiled binaries; no separate library is linked or shipped). Header files
+carry `License: MIT` and `Copyright: 2014-2024 The Khronos Group Inc.` (`LICENSE` states `Copyright (c) 2015-2024 The
+Khronos Group Inc.`):
+
+```
+Copyright (c) 2014-2024 The Khronos Group Inc.
+Copyright (c) 2015-2024 The Khronos Group Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and/or associated documentation files (the
+"Materials"), to deal in the Materials without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Materials, and to
+permit persons to whom the Materials are furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Materials.
+
+MODIFICATIONS TO THIS FILE MAY MEAN IT NO LONGER ACCURATELY REFLECTS
+KHRONOS STANDARDS. THE UNMODIFIED, NORMATIVE VERSIONS OF KHRONOS
+SPECIFICATIONS AND HEADER INFORMATION ARE LOCATED AT
+   https://www.khronos.org/registry/
+
+THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
 ```
 
 ## OpenCL headers (libroar_opencl.so, dictation on the GPU)

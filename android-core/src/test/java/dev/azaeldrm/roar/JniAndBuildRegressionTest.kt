@@ -143,7 +143,7 @@ class JniAndBuildRegressionTest {
       extern "C" {
       roar_canceller *roar_canceller_create(void) { return reinterpret_cast<roar_canceller *>(0x1); }
       void roar_cancel(roar_canceller *, int64_t) {}
-      void roar_engine_params_init(roar_engine_params *p) { std::memset(p, 0, sizeof(*p)); }
+      void roar_engine_params_init_sized(roar_engine_params *p, size_t sz) { std::memset(p, 0, sz); p->struct_size = sz; }
       roar_status roar_engine_load(const roar_engine_params *, roar_engine **, const char **) { return ROAR_ERR_LOAD; }
       void roar_engine_free(roar_engine *) {}
       void roar_run_params_init(roar_run_params *p) { std::memset(p, 0, sizeof(*p)); }

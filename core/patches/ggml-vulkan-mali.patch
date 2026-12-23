@@ -1,0 +1,1013 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -73,7 +73,7 @@
+ 
+     vk::BufferCreateInfo buffer_create_info{
+         vk::BufferCreateFlags(),
+-        size,
++        size + (device->mali && !import_ptr ? 256 : 0),   // roar: shaders may read a vector past the end, and nothing checks bounds
+         usage_flags,
+         vk::SharingMode::eExclusive,
+         0,
+@@ -491,7 +491,9 @@
+         }
+ 
+         ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_transfer_barrier(dst->device, subctx);
+         subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
++        ggml_vk_transfer_barrier(dst->device, subctx);
+         return;
+     }
+ 
+@@ -556,6 +558,7 @@
+ 
+         ggml_vk_sync_buffers(nullptr, subctx);
+         subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
++        ggml_vk_transfer_barrier(dst->device, subctx);
+         return true;
+     }
+     VK_LOG_DEBUG("STAGING");
+@@ -587,6 +590,7 @@
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+     subctx->s->buffer->buf.copyBuffer(staging_buffer->buffer, dst->buffer, slices);
++    ggml_vk_transfer_barrier(dst->device, subctx);
+ 
+     if (width == spitch) {
+         deferred_memcpy((uint8_t *)staging_buffer->ptr, src, staging_size, &subctx->in_memcpys);
+@@ -663,6 +667,7 @@
+         // Memory is pinned, use as staging buffer
+         ggml_vk_sync_buffers(nullptr, subctx);
+         subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
++        ggml_vk_transfer_barrier(src->device, subctx);
+ 
+         return true;
+     }
+@@ -695,6 +700,7 @@
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+     subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
++    ggml_vk_transfer_barrier(src->device, subctx);
+ 
+     if (width == dpitch) {
+         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
+@@ -799,7 +805,9 @@
+     }
+ 
+     // Fall back to GPU fillBuffer for non-UMA or non-host-visible buffers
++    ggml_vk_transfer_barrier(dst->device, ctx);
+     ctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
++    ggml_vk_transfer_barrier(dst->device, ctx);
+ }
+ 
+ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
+@@ -830,6 +838,7 @@
+     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+     vk_context subctx = ggml_vk_begin_sync_ctx(dst->device, dst->device->transfer_queue->cmd_pool);
+     subctx->s->buffer->buf.fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
++    ggml_vk_transfer_barrier(dst->device, subctx);
+     ggml_vk_submit_sync(dst->device, subctx);
+ }
+ 
+@@ -875,6 +884,9 @@
+         deferred_memcpy((uint8_t *) (*staging)->ptr + *staging_offset, r.host, r.size, &subctx->in_memcpys);
+         *staging_offset += r.size;
+     }
++    if (n > 0) {
++        ggml_vk_transfer_barrier(regions[0].buf->device, subctx);
++    }
+     return i;
+ }
+ 
+@@ -904,6 +916,9 @@
+         deferred_memcpy(r.host, (const uint8_t *) (*staging)->ptr + *staging_offset, r.size, &subctx->out_memcpys);
+         *staging_offset += r.size;
+     }
++    if (n > 0) {
++        ggml_vk_transfer_barrier(regions[0].buf->device, subctx);
++    }
+     return i;
+ }
+ 
+@@ -916,6 +931,9 @@
+         GGML_ASSERT(r.src->device == r.dst->device);
+         subctx->s->buffer->buf.copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
+     }
++    if (n > 0) {
++        ggml_vk_transfer_barrier(regions[0].src->device, subctx);
++    }
+ }
+ 
+ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -85,6 +85,7 @@
+ void ggml_vk_queue_command_pools_cleanup(vk_device& device);
+ vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buffer& buf, size_t offset = 0);
+ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx);
++void ggml_vk_transfer_barrier(const vk_device& device, vk_context& subctx);
+ void ggml_vk_set_event(vk_context& ctx, vk::Event& event);
+ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
+ vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1197,6 +1197,14 @@
+         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+     }
+ 
++    // roar: Arm GPUs run transfers on another hardware queue, so a barrier that names the transfer stage costs far more. Dispatches wait only
++    // for dispatches, and every transfer has its own barriers, see ggml_vk_transfer_barrier.
++    if (ctx && ctx->device->mali && !transfer_queue) {
++        subctx->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader, {},
++            { { vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite } }, {}, {});
++        return;
++    }
++
+     subctx->s->buffer->buf.pipelineBarrier(
+         subctx->p->q->stage_flags,
+         subctx->p->q->stage_flags,
+@@ -1210,6 +1218,13 @@
+     );
+ }
+ 
++// roar: call before and after each transfer command that shares a queue with dispatches; does nothing where ggml_vk_sync_buffers covers transfers
++void ggml_vk_transfer_barrier(const vk_device& device, vk_context& subctx) {
++    if (device->mali) {
++        ggml_vk_sync_buffers(nullptr, subctx);
++    }
++}
++
+ static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
+     VK_LOG_DEBUG("ggml_vk_set_event()");
+ 
+@@ -3683,6 +3698,40 @@
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
+ #endif
+ 
++    // roar: Arm Valhall, see mul_mm_mali.comp
++    if (device->mali) {
++#define ROAR_MALI(DST, NAME, BINDINGS, PC, ...) ggml_vk_create_pipeline(device, DST, #NAME, NAME##_len, NAME##_data, "main", BINDINGS, sizeof(PC), __VA_ARGS__, {}, 1)
++        ROAR_MALI(device->pipeline_pack_mali[0], pack_mali_f32, 2, vk_pack_mali_push_constants, {8, 64, 1});
++        ROAR_MALI(device->pipeline_pack_mali[1], pack_mali_f16, 2, vk_pack_mali_push_constants, {8, 64, 1});
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[0][0], "matmul_mali_q8_0", matmul_mali_q8_0_len, matmul_mali_q8_0_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {0}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[0][1], "matmul_mali_q8_0", matmul_mali_q8_0_len, matmul_mali_q8_0_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {1}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[1][0], "matmul_mali_f16", matmul_mali_f16_len, matmul_mali_f16_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {0}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[1][1], "matmul_mali_f16", matmul_mali_f16_len, matmul_mali_f16_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {1}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[2][0], "matmul_mali_f32", matmul_mali_f32_len, matmul_mali_f32_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {0}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[2][1], "matmul_mali_f32", matmul_mali_f32_len, matmul_mali_f32_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {1}, 1);
++        ROAR_MALI(device->pipeline_fa_mali_q, pack_mali_f32_scaled, 2, vk_pack_mali_push_constants, {8, 64, 1});
++        ROAR_MALI(device->pipeline_fa_mali_v[0], transpose_mali_f32, 2, uint32_t[2], {16, 64, 1});
++        ROAR_MALI(device->pipeline_fa_mali_v[1], transpose_mali_f16, 2, uint32_t[2], {16, 64, 1});
++        ROAR_MALI(device->pipeline_fa_mali_scores[0], scores_mali_f32, 3, vk_mat_mat_mali_push_constants, {16, 16, 1});
++        ROAR_MALI(device->pipeline_fa_mali_scores[1], scores_mali_f16, 3, vk_mat_mat_mali_push_constants, {16, 16, 1});
++        ROAR_MALI(device->pipeline_fa_mali_softmax, softmax_mali, 2, uint32_t[2], {1, 4, 1});
++        ROAR_MALI(device->pipeline_fa_mali_result, matmul_mali_f16_scaled, 4, vk_mat_mat_mali_push_constants, {16, 16, 1});
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[3][0], "matmul_mali_f32_any", matmul_mali_f32_any_len, matmul_mali_f32_any_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {0}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_matmul_mali[3][1], "matmul_mali_f32_any", matmul_mali_f32_any_len, matmul_mali_f32_any_data, "main", 3, sizeof(vk_mat_mat_mali_push_constants), {16, 16, 1}, {1}, 1);
++        ROAR_MALI(device->pipeline_matvec_mali[0], matvec_mali_q8_0, 5, vk_mat_vec_mali_push_constants, {2, 1, 1});
++        ROAR_MALI(device->pipeline_matvec_mali[1], matvec_mali_f16,  5, vk_mat_vec_mali_push_constants, {2, 1, 1});
++        ROAR_MALI(device->pipeline_matvec_mali[2], matvec_mali_f32,  5, vk_mat_vec_mali_push_constants, {2, 1, 1});
++#undef ROAR_MALI
++        for (uint32_t op = 0; op < ROWWISE_COUNT; op++) {
++            ggml_vk_create_pipeline(device, device->pipeline_rowwise_mali[op], "rowwise_mali", rowwise_mali_len, rowwise_mali_data, "main", 3, sizeof(vk_rowwise_mali_push_constants), {16, 1, 1}, {op}, 1);
++        }
++        for (uint32_t center : {0u, 1u}) {
++            for (uint32_t mul : {0u, 1u}) {
++                ggml_vk_create_pipeline(device, device->pipeline_norm_mali[center][mul], "norm_mali", norm_mali_len, norm_mali_data, "main", 3, sizeof(vk_norm_mali_push_constants), {1, 1, 1}, {center, mul}, 1);
++            }
++        }
++    }
++
+     // roar: small-tile matmul for phone GPUs, see mul_mm_mobile.comp
+     if (device->mobile_matmul) {
+         const char * strided_env = getenv("GGML_VK_MOBILE_MM_STRIDED");   // 25-30% faster on Adreno 750
+@@ -5465,6 +5514,20 @@
+             ? (device->fp16 && vk12_features.shaderFloat16)
+             : (!force_disable_f16 && storage_16bit_features.storageBuffer16BitAccess && fp16_compute && float16_int8_features.shaderFloat16);
+ 
++        // roar: Arm GPUs with 16-wide subgroups, F16 math and scalar layout get their own kernels. Their drivers can't turn robust buffer
++        // access off for one pipeline, and it costs every shader up to 40%, so it is off for the whole device. The general matmul reads past
++        // A's last row and must not run then: these GPUs use mul_mm_mali.comp or mul_mm_mobile.comp for all types Roar builds.
++        {
++            const char * mali_env = getenv("GGML_VK_MALI");
++            const char * mobile_env = getenv("GGML_VK_MOBILE_MM");
++            const bool scalar_layout = is_vk12 ? vk12_features.scalarBlockLayout : ext_scalar_block_layout && scalar_block_layout_features.scalarBlockLayout;
++            device->mali = device->vendor_id == 0x13b5 && device->uma && device->subgroup_size == 16 && device->subgroup_arithmetic && device->fp16 && scalar_layout && !device->coopmat_support &&
++                           (mali_env == nullptr || atoi(mali_env) != 0) && (mobile_env == nullptr || atoi(mobile_env) != 0);
++            if (device->mali && !pl_robustness_features.pipelineRobustness) {
++                device_features2.features.robustBufferAccess = VK_FALSE;
++            }
++        }
++
+ #if defined(VK_KHR_shader_bfloat16)
+         device->bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
+ #else
+@@ -7652,6 +7715,59 @@
+     return f16_type;
+ }
+ 
++// roar: matmul on Arm Valhall. Returns false when the operands don't fit, and the general path runs.
++static bool ggml_vk_mul_mat_mali(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int a = src0->type == GGML_TYPE_Q8_0 ? 0 : src0->type == GGML_TYPE_F16 ? 1 : src0->type == GGML_TYPE_F32 ? 2 : -1;
++    const int b = src1->type == GGML_TYPE_F32 ? 0 : src1->type == GGML_TYPE_F16 ? 1 : -1;
++    const uint64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1], batch = src1->ne[2] * src1->ne[3];
++    if (!ctx->device->mali || a < 0 || b < 0 || dst->type != GGML_TYPE_F32 || (K % 4 != 0 && a != 2) || ggml_prec_get_acc(dst) == GGML_PREC_F32) {
++        return false;
++    }
++    const bool any_k = a == 2 && (K % 4 != 0 || src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0);
++    const uint64_t unit = a == 0 || any_k ? ggml_type_size(src0->type) : 4 * ggml_type_size(src0->type);   // bytes per element of the shader's A
++    const auto & lim = ctx->device->properties.limits;
++    const vk_subbuffer sa = ggml_vk_tensor_subbuffer(ctx, src0, true), sb = ggml_vk_tensor_subbuffer(ctx, src1, true), sd = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    const uint64_t packed = CEIL_DIV(N, 8) * 8 * CEIL_DIV(K, 4) * 4 * 2 * batch;
++    if (src0->nb[0] != ggml_type_size(src0->type) || src0->nb[1] % unit != 0 || src0->nb[2] % unit != 0 || (src0->ne[3] > 1 && src0->nb[3] != src0->nb[2] * src0->ne[2]) ||
++        (dst->ne[3] > 1 && dst->nb[3] != dst->nb[2] * dst->ne[2]) || get_misalign_bytes(ctx, src0) != 0 ||
++        batch > lim.maxComputeWorkGroupCount[2] || CEIL_DIV(std::max(M, N), 8) > std::min(lim.maxComputeWorkGroupCount[0], lim.maxComputeWorkGroupCount[1]) ||
++        CEIL_DIV(K, 64) > lim.maxComputeWorkGroupCount[1] || std::max({ sa.size, sb.size, sd.size, packed }) > lim.maxStorageBufferRange) {
++        return false;
++    }
++
++    const bool columns_first = ggml_nbytes(src0) / (src0->ne[2] * src0->ne[3]) > std::max<uint64_t>(8u << 20, packed / batch);   // read the smaller operand repeatedly; tiny effect when A nearly fits the cache
++    vk_pipeline pack = ctx->device->pipeline_pack_mali[b], mm = ctx->device->pipeline_matmul_mali[any_k ? 3 : a][columns_first];
++    if (ctx->prealloc_size_y < packed) {
++        ctx->prealloc_size_y = packed;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, pack, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, mm, 1);
++
++    const vk_subbuffer sp = { ctx->prealloc_y, 0, packed };
++    const uint32_t k4 = CEIL_DIV(K, 4);
++    if (ctx->prealloc_y_last_pipeline_used != pack.get() || ctx->prealloc_y_last_tensor_used != src1) {
++        if (ctx->prealloc_y_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        const uint32_t ts = ggml_type_size(src1->type);
++        const vk_pack_mali_push_constants pc = { (uint32_t) K, (uint32_t) N, (uint32_t) src1->nb[0] / ts, (uint32_t) src1->nb[1] / ts, (uint32_t) src1->nb[2] / ts,
++                                                 (uint32_t) src1->nb[3] / ts, (uint32_t) src1->ne[2], k4, get_misalign_bytes(ctx, src1) / ts, 1.0f };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pack, { sb, sp }, pc, { (uint32_t) N, (uint32_t) K, (uint32_t) batch });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ctx->prealloc_y_last_pipeline_used = pack.get();
++        ctx->prealloc_y_last_tensor_used = src1;
++        ctx->prealloc_y_last_k_padded = false;
++    }
++    const vk_mat_mat_mali_push_constants pc = {
++        (uint32_t) M, (uint32_t) N, k4, (uint32_t) (src0->nb[1] / unit), (uint32_t) (dst->nb[1] / 4), (uint32_t) (src0->nb[2] / unit), (uint32_t) (dst->nb[2] / 4),
++        (uint32_t) src0->ne[2], (uint32_t) src1->ne[2], (uint32_t) (src1->ne[2] / src0->ne[2]), (uint32_t) (src1->ne[3] / src0->ne[3]), get_misalign_bytes(ctx, dst) / 4, 0, 0, (uint32_t) K,
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, mm, { sa, sp, sd }, pc, { (uint32_t) (columns_first ? N : M), (uint32_t) (columns_first ? M : N), (uint32_t) batch });
++    ctx->prealloc_y_need_sync = true;
++    return true;
++}
++
+ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+@@ -7660,6 +7776,10 @@
+     GGML_ASSERT(ggml_vk_dim01_contiguous(src0) || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);  // NOLINT
+     GGML_ASSERT(ggml_vk_dim01_contiguous(src1) || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);  // NOLINT
+ 
++    if (ggml_vk_mul_mat_mali(ctx, subctx, src0, src1, dst)) {
++        return;
++    }
++
+     const uint64_t ne00 = src0->ne[0];
+     const uint64_t ne01 = src0->ne[1];
+     const uint64_t ne02 = src0->ne[2];
+@@ -8051,7 +8171,47 @@
+     GGML_UNUSED(m);
+ }
+ 
++// roar: matrix times vector on Arm Valhall, with up to two fused biases. Returns false when the operands don't fit, and the general path runs.
++static bool ggml_vk_mul_mat_vec_mali(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * mm = cgraph->nodes[node_idx], * src0 = mm->src[0], * src1 = mm->src[1], * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++    const int a = src0->type == GGML_TYPE_Q8_0 ? 0 : src0->type == GGML_TYPE_F16 ? 1 : src0->type == GGML_TYPE_F32 ? 2 : -1;
++    const uint64_t M = src0->ne[1], batch = src1->ne[2] * src1->ne[3];
++    const auto & lim = ctx->device->properties.limits;
++    if (!ctx->device->mali || a < 0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->ne[1] != 1 || src0->ne[0] % 4 != 0) {
++        return false;
++    }
++    const uint64_t unit = a == 0 ? ggml_type_size(src0->type) : 4 * ggml_type_size(src0->type);
++    if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != 4 || src0->nb[1] % unit != 0 || src0->nb[2] % unit != 0 || src1->nb[2] % 16 != 0 ||
++        (src0->ne[3] > 1 && src0->nb[3] != src0->nb[2] * src0->ne[2]) || (src1->ne[3] > 1 && src1->nb[3] != src1->nb[2] * src1->ne[2]) || !ggml_is_contiguous(dst) ||
++        get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0 ||
++        CEIL_DIV(M, 2) > lim.maxComputeWorkGroupCount[0] || batch > lim.maxComputeWorkGroupCount[1] || ggml_nbytes(src0) > lim.maxStorageBufferRange) {
++        return false;
++    }
++    const vk_subbuffer sd = ggml_vk_tensor_subbuffer(ctx, dst);
++    vk_subbuffer bias[2] = { sd, sd };
++    for (int i = 0; i < ctx->num_additional_fused_ops; i++) {
++        const ggml_tensor * add = cgraph->nodes[node_idx + 1 + i];
++        const ggml_tensor * t = add->src[0] == cgraph->nodes[node_idx + i] ? add->src[1] : add->src[0];
++        if (i > 1 || t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, dst) || !ggml_is_contiguous(t) || get_misalign_bytes(ctx, t) != 0) {
++            return false;
++        }
++        bias[i] = ggml_vk_tensor_subbuffer(ctx, t);
++    }
++    vk_pipeline pipeline = ctx->device->pipeline_matvec_mali[a];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_mat_vec_mali_push_constants pc = {
++        (uint32_t) M, (uint32_t) (src0->ne[0] / 4), (uint32_t) (src0->nb[1] / unit), (uint32_t) (src0->nb[2] / unit), (uint32_t) (src1->nb[2] / 16), (uint32_t) M,
++        (uint32_t) src0->ne[2], (uint32_t) src1->ne[2], (uint32_t) (src1->ne[2] / src0->ne[2]), (uint32_t) (src1->ne[3] / src0->ne[3]), (1u << ctx->num_additional_fused_ops) - 1,
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), sd, bias[0], bias[1] }, pc, { (uint32_t) M, (uint32_t) batch, 1 });
++    return true;
++}
++
+ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
++    if (!swap_inputs && ggml_vk_mul_mat_vec_mali(ctx, subctx, cgraph, node_idx)) {
++        return;
++    }
++
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
+     const ggml_tensor * src1 = dst->src[swap_inputs ? 0 : 1];
+@@ -9057,7 +9217,9 @@
+             if (y_needs_k_padding) {
+                 GGML_ASSERT(y_sz % 4 == 0);
+                 // Zero B padding because clamping only A can produce 0 * Inf or NaN.
++                ggml_vk_transfer_barrier(ctx->device, subctx);
+                 subctx->s->buffer->buf.fillBuffer(d_Y->buffer, 0, y_sz, 0);
++                ggml_vk_transfer_barrier(ctx->device, subctx);
+                 ggml_vk_sync_buffers(ctx, subctx);
+                 const ggml_tensor y_staged_dst = make_y_staged_dst();
+                 const uint32_t y_staged_dst_type_size = ggml_type_size(y_staged_dst.type);
+@@ -9503,6 +9665,60 @@
+     return supported;
+ }
+ 
++// roar: attention without a mask on Arm Valhall, as two packed matmuls with a softmax between them. The caller has checked shapes and layout.
++// Scores need N x KV values per head, so only a few heads, or some of one head's queries, run at a time.
++static void ggml_vk_flash_attn_mali(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * dst, float scale) {
++    const auto & dev = ctx->device;
++    const uint32_t D = q->ne[0], N = q->ne[1], heads = q->ne[2], KV = k->ne[1], panels = CEIL_DIV(N, 8), kv4 = CEIL_DIV(KV, 4), f16 = k->type == GGML_TYPE_F16;
++    const uint64_t al = std::max<uint64_t>(dev->properties.limits.minStorageBufferOffsetAlignment, 64);
++    const uint64_t score_bytes = uint64_t(panels) * 8 * kv4 * 8;   // one head
++    const uint64_t budget = 16u << 20;   // measured on Mali-G710: 1-8 MB is 10-40% slower for N = KV = 1500, 64 MB is no faster
++    const uint32_t at_once = std::clamp<uint64_t>(budget / score_bytes, 1, heads);
++    const uint32_t part = at_once > 1 ? panels : std::clamp<uint64_t>(budget / (score_bytes / panels) & ~1ull, 2, panels), parts = CEIL_DIV(panels, part);   // panels at a time, an even number: a workgroup covers two
++    const uint32_t rounds = CEIL_DIV(heads, at_once) * parts;
++    const uint64_t q_size = ROUNDUP_POW2(uint64_t(panels) * 8 * D * 2 * heads, al), v_size = ROUNDUP_POW2(uint64_t(kv4) * 8 * D * heads, al);
++    const uint64_t s_size = ROUNDUP_POW2(score_bytes / panels * part * at_once, al), i_size = uint64_t(panels) * 8 * 4 * at_once, total = q_size + v_size + s_size + i_size;
++    if (ctx->prealloc_size_y < total) {
++        ctx->prealloc_size_y = total;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    vk_pipeline pack_q = dev->pipeline_fa_mali_q, turn_v = dev->pipeline_fa_mali_v[f16], scores = dev->pipeline_fa_mali_scores[f16];
++    vk_pipeline softmax = dev->pipeline_fa_mali_softmax, result = dev->pipeline_fa_mali_result;
++    ggml_pipeline_request_descriptor_sets(ctx, pack_q, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, turn_v, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, scores, rounds);
++    ggml_pipeline_request_descriptor_sets(ctx, softmax, rounds);
++    ggml_pipeline_request_descriptor_sets(ctx, result, rounds);
++    const vk_subbuffer sq = { ctx->prealloc_y, 0, q_size }, sv = { ctx->prealloc_y, q_size, v_size }, ss = { ctx->prealloc_y, q_size + v_size, s_size },
++                       si = { ctx->prealloc_y, q_size + v_size + s_size, i_size };
++
++    if (ctx->prealloc_y_need_sync) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++    const vk_pack_mali_push_constants pc_q = { D, N, 1, D, D * N, D * N * heads, heads, D / 4, 0, scale };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pack_q, { ggml_vk_tensor_subbuffer(ctx, q), sq }, pc_q, { N, D, heads });
++    const std::vector<uint32_t> pc_v = { KV, D };
++    ggml_vk_dispatch_pipeline(ctx, subctx, turn_v, { ggml_vk_tensor_subbuffer(ctx, v), sv }, pc_v, { D, KV, heads });
++    for (uint32_t h = 0; h < heads; h += at_once) {
++        const uint32_t n = std::min(at_once, heads - h);
++        for (uint32_t first = 0; first < panels; first += part) {
++            const uint32_t count = std::min(part, panels - first), queries = std::min(count * 8, N - first * 8);
++            ggml_vk_sync_buffers(ctx, subctx);
++            const vk_mat_mat_mali_push_constants pc_s = { KV, queries, D / 4, D / 4, 0, KV * D / 4, 0, n, n, 1, 1, 0, h, h * panels + first };
++            ggml_vk_dispatch_pipeline(ctx, subctx, scores, { ggml_vk_tensor_subbuffer(ctx, k), sq, ss }, pc_s, { KV, queries, n });
++            ggml_vk_sync_buffers(ctx, subctx);
++            const std::vector<uint32_t> pc_m = { KV, count };
++            ggml_vk_dispatch_pipeline(ctx, subctx, softmax, { ss, si }, pc_m, { 1, count, n });
++            ggml_vk_sync_buffers(ctx, subctx);
++            const vk_mat_mat_mali_push_constants pc_r = { D, queries, kv4, kv4, D * heads, D * kv4, D, n, n, 1, 1, h * D + first * 8 * D * heads, h, 0 };
++            ggml_vk_dispatch_pipeline(ctx, subctx, result, { sv, ss, ggml_vk_tensor_subbuffer(ctx, dst), si }, pc_r, { D, queries, n });
++        }
++    }
++    ctx->prealloc_y_last_pipeline_used = nullptr;
++    ctx->prealloc_y_last_tensor_used = nullptr;
++    ctx->prealloc_y_need_sync = true;
++}
++
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -9571,6 +9787,10 @@
+             (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && v->type == k->type &&
+             neq2 == nek2 && neq2 == nev2 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+             ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(dst)) {
++            if (ctx->device->mali) {
++                ggml_vk_flash_attn_mali(ctx, subctx, q, k, v, dst, params[0]);
++                return;
++            }
+             const vk_flash_attn_mobile_push_constants pc = { N, KV, (uint32_t) neq2, params[0] };
+             vk_pipeline pipeline = mobile;
+             ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+@@ -11568,7 +11788,64 @@
+         }, pc, elements);
+ }
+ 
++// roar: elementwise operations and norms on Arm Valhall, see rowwise_mali.comp and norm_mali.comp. They return false when the operands
++// don't fit (F32, rows of a multiple of 4), and the general path runs.
++static bool ggml_vk_fits_mali(ggml_backend_vk_context * ctx, const ggml_tensor * t) {
++    const auto & lim = ctx->device->properties.limits;
++    return ctx->device->mali && t->type == GGML_TYPE_F32 && t->nb[0] == 4 && t->ne[0] % 4 == 0 && get_misalign_bytes(ctx, t) == 0 &&
++           (t->ne[1] == 1 || t->nb[1] % 16 == 0) && (t->ne[2] == 1 || t->nb[2] % 16 == 0) && (t->ne[3] == 1 || t->nb[3] % 16 == 0) &&
++           (uint64_t) t->ne[1] <= lim.maxComputeWorkGroupCount[1] && (uint64_t) (t->ne[2] * t->ne[3]) <= lim.maxComputeWorkGroupCount[2];
++}
++
++static uint32_t ggml_vk_step_mali(const ggml_tensor * t, int dim) {
++    return t->ne[dim] == 1 ? 0 : t->nb[dim] / 16;   // in vec4; 0 repeats a single row
++}
++
++static bool ggml_vk_rowwise_mali(ggml_backend_vk_context * ctx, vk_context& subctx, vk_rowwise_mali_op op, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, float f0 = 0, float f1 = 0) {
++    const bool halves = op == ROWWISE_SWIGLU && src1 == nullptr;   // both operands are in src0's rows
++    const ggml_tensor * b = src1 != nullptr ? src1 : src0;
++    if (!ggml_vk_fits_mali(ctx, src0) || !ggml_vk_fits_mali(ctx, dst) || !ggml_vk_fits_mali(ctx, b)) {
++        return false;
++    }
++    for (int i = 0; i < 4; i++) {
++        const int64_t ne = i == 0 && halves ? 2 * dst->ne[0] : dst->ne[i];
++        if (src0->ne[i] != ne || (b->ne[i] != ne && (i == 0 || b->ne[i] != 1))) {
++            return false;
++        }
++    }
++    const uint32_t row4 = dst->ne[0] / 4;
++    const vk_rowwise_mali_push_constants pc = {
++        row4, (uint32_t) dst->ne[2], ggml_vk_step_mali(src0, 1), ggml_vk_step_mali(src0, 2), ggml_vk_step_mali(src0, 3), ggml_vk_step_mali(b, 1), ggml_vk_step_mali(b, 2), ggml_vk_step_mali(b, 3),
++        ggml_vk_step_mali(dst, 1), ggml_vk_step_mali(dst, 2), ggml_vk_step_mali(dst, 3), halves ? row4 : 0, f0, f1,
++    };
++    vk_pipeline pipeline = ctx->device->pipeline_rowwise_mali[op];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, b), ggml_vk_tensor_subbuffer(ctx, dst) }, pc,
++                              { row4, (uint32_t) dst->ne[1], (uint32_t) (dst->ne[2] * dst->ne[3]) });
++    return true;
++}
++
++static bool ggml_vk_norm_mali(ggml_backend_vk_context * ctx, vk_context& subctx, bool center, const ggml_tensor * src0, const ggml_tensor * weight, const ggml_tensor * dst, float eps) {
++    if (!ggml_vk_fits_mali(ctx, src0) || !ggml_vk_fits_mali(ctx, dst) || !ggml_are_same_shape(src0, dst) ||
++        (weight != nullptr && (!ggml_vk_fits_mali(ctx, weight) || ggml_nrows(weight) != 1 || weight->ne[0] != dst->ne[0]))) {
++        return false;
++    }
++    const vk_norm_mali_push_constants pc = {
++        (uint32_t) (dst->ne[0] / 4), (uint32_t) dst->ne[2], ggml_vk_step_mali(src0, 1), ggml_vk_step_mali(src0, 2), ggml_vk_step_mali(src0, 3),
++        ggml_vk_step_mali(dst, 1), ggml_vk_step_mali(dst, 2), ggml_vk_step_mali(dst, 3), eps,
++    };
++    vk_pipeline pipeline = ctx->device->pipeline_norm_mali[center][weight != nullptr];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_subbuffer a = ggml_vk_tensor_subbuffer(ctx, src0);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, weight != nullptr ? ggml_vk_tensor_subbuffer(ctx, weight) : a, ggml_vk_tensor_subbuffer(ctx, dst) }, pc,
++                              { 1, (uint32_t) dst->ne[1], (uint32_t) (dst->ne[2] * dst->ne[3]) });
++    return true;
++}
++
+ void ggml_vk_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    if (!ctx->do_add_rms_partials && ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_ADD, src0, src1, dst)) {
++        return;
++    }
+     const uint32_t src0_type_size = ggml_type_size(src0->type);
+     const uint32_t src1_type_size = ggml_type_size(src1->type);
+     const uint32_t dst_type_size = ggml_type_size(dst->type);
+@@ -11617,6 +11894,9 @@
+ }
+ 
+ void ggml_vk_mul(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    if (ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_MUL, src0, src1, dst)) {
++        return;
++    }
+     const uint32_t src0_type_size = ggml_type_size(src0->type);
+     const uint32_t src1_type_size = ggml_type_size(src1->type);
+     const uint32_t dst_type_size = ggml_type_size(dst->type);
+@@ -12219,6 +12499,9 @@
+ }
+ 
+ void ggml_vk_scale(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
++    if (ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_SCALE, src0, nullptr, dst, ggml_get_op_params_f32(dst, 0), ggml_get_op_params_f32(dst, 1))) {
++        return;
++    }
+     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
+     p.param1 = ggml_get_op_params_f32(dst, 0);
+     p.param2 = ggml_get_op_params_f32(dst, 1);
+@@ -12429,6 +12712,9 @@
+ 
+ void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+     float * op_params = (float *)dst->op_params;
++    if (ggml_vk_norm_mali(ctx, subctx, true, src0, nullptr, dst, op_params[0])) {
++        return;
++    }
+     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
+     p.param1 = op_params[0];
+ 
+@@ -12696,7 +12982,11 @@
+             }, pc, elements);
+     } else {
+         GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
+-        ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
++        if (!ctx->do_add_rms_partials && ggml_vk_norm_mali(ctx, subctx, false, src0, ctx->fused_rms_norm_mode == RMS_NORM_MUL ? src1 : nullptr, dst, op_params[0])) {
++            ggml_vk_rms_norm_finish(ctx, src0);
++            return;
++        }
++    ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
+     }
+ 
+     ggml_vk_rms_norm_finish(ctx, src0);
+@@ -12715,6 +13005,16 @@
+ }
+ 
+ void ggml_vk_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
++    const ggml_unary_op op = ggml_get_unary_op(dst);
++    if ((op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_GELU_ERF) && ggml_vk_rowwise_mali(ctx, subctx, op == GGML_UNARY_OP_SILU ? ROWWISE_SILU : ROWWISE_GELU_ERF, src0, nullptr, dst)) {
++        return;
++    }
++    if (op == GGML_UNARY_OP_SIGMOID && ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_SIGMOID, src0, nullptr, dst)) {
++        return;
++    }
++    if (op == GGML_UNARY_OP_NEG && ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_SCALE, src0, nullptr, dst, -1.0f, 0.0f)) {
++        return;
++    }
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, vk_op_unary_push_constants_init(src0, dst));
+ }
+ 
+@@ -12732,6 +13032,9 @@
+     const float * op_params_f = (const float *)dst->op_params;
+ 
+     const bool swapped = (bool)dst->op_params[1];
++    if (ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU && (src1 != nullptr || !swapped) && ggml_vk_rowwise_mali(ctx, subctx, ROWWISE_SWIGLU, src0, src1, dst)) {
++        return;
++    }
+     const bool split = src1 != nullptr;
+     const float alpha = op_params_f[2];
+     const float limit = op_params_f[3];
+@@ -15038,7 +15341,9 @@
+             }
+         }
+ 
++        ggml_vk_transfer_barrier(ctx->device, cpy_ctx);
+         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
++        ggml_vk_transfer_barrier(ctx->device, cpy_ctx);
+ 
+         if (size == stride_data) {
+             deferred_memcpy(ctx->sync_staging->ptr, data, staging_size, &cpy_ctx->in_memcpys);
+@@ -15094,7 +15399,9 @@
+             }
+         }
+ 
++        ggml_vk_transfer_barrier(ctx->device, compute_ctx);
+         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
++        ggml_vk_transfer_barrier(ctx->device, compute_ctx);
+ 
+         if (size == stride_data) {
+             deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
+@@ -17433,6 +17740,9 @@
+             {
+                 ggml_type src0_type = op->src[0]->type;
+                 if (op->op == GGML_OP_MUL_MAT_ID) {
++                    if (device->mali) {
++                        return false;   // roar: uses the general matmul, see device->mali
++                    }
+                     if (!ggml_vk_use_mul_mat_vec_id(op)) {
+                         const ggml_tensor * ids = op->src[2];
+                         // Shaders store row IDs as uint16_t slot and token indices.
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -714,6 +714,32 @@
+     float    scale;
+ };
+ 
++// roar: see pack_mali.comp and mul_mm_mali.comp
++struct vk_pack_mali_push_constants {
++    uint32_t K, N, nb0, nb1, nb2, nb3, ne2, k4, offset;
++    float scale;
++};
++
++struct vk_mat_mat_mali_push_constants {
++    uint32_t M, N, k4, stride_a, stride_d, batch_stride_a, batch_stride_d, ne02, ne12, broadcast2, broadcast3, offset_d, base_a, base_b, K;
++};
++
++struct vk_mat_vec_mali_push_constants {
++    uint32_t M, k4, stride_a, batch_stride_a, batch_stride_b, batch_stride_d, ne02, ne12, broadcast2, broadcast3, biases;
++};
++
++struct vk_rowwise_mali_push_constants {
++    uint32_t row4, ne2, a1, a2, a3, b1, b2, b3, d1, d2, d3, offset_b;
++    float f0, f1;
++};
++
++struct vk_norm_mali_push_constants {
++    uint32_t row4, ne2, a1, a2, a3, d1, d2, d3;
++    float eps;
++};
++
++enum vk_rowwise_mali_op { ROWWISE_ADD, ROWWISE_MUL, ROWWISE_SILU, ROWWISE_GELU_ERF, ROWWISE_SCALE, ROWWISE_SIGMOID, ROWWISE_SWIGLU, ROWWISE_COUNT };   // as in rowwise_mali.comp
++
+ struct vk_device_struct {
+     std::recursive_mutex mutex;
+     std::mutex queue_submit_mutex;
+@@ -756,6 +782,7 @@
+     bool uma;
+     // roar: use the small-tile matmul shaders; and the most work put into one queue submit (0 = upstream's rule)
+     bool mobile_matmul {};
++    bool mali {};             // roar: Arm Valhall kernels
+     uint64_t submit_flops_cap {};
+     bool rebar;
+     bool prefer_host_memory;
+@@ -872,6 +899,13 @@
+     vk_pipeline pipeline_matmul_split_k_reduce;
+     // roar: phone matmul, [A: Q8_0, F16, F32][B: F32 with K % 4 == 0, F32, F16][F16 sums allowed]
+     vk_pipeline pipeline_matmul_mobile[3][3][2];
++    vk_pipeline pipeline_matmul_mali[4][2];         // roar: Arm Valhall, [A: Q8_0, F16, F32, F32 with any row length]
++    vk_pipeline pipeline_matvec_mali[3];         // [A: Q8_0, F16, F32]
++    vk_pipeline pipeline_rowwise_mali[ROWWISE_COUNT];
++    vk_pipeline pipeline_norm_mali[2][2];        // [NORM][with a multiply]
++    vk_pipeline pipeline_pack_mali[2];           // [B: F32, F16]
++    // attention: Q packed and scaled, V transposed, scores, softmax, result; [K and V: F32, F16]
++    vk_pipeline pipeline_fa_mali_q, pipeline_fa_mali_v[2], pipeline_fa_mali_scores[2], pipeline_fa_mali_softmax, pipeline_fa_mali_result;
+     vk_pipeline pipeline_flash_attn_mobile[2];   // [K and V: F32, F16]
+     vk_pipeline pipeline_matmul_stream_k_fixup;
+     vk_pipeline pipeline_quantize_q8_1_x4;
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_mali.comp
+@@ -0,0 +1,60 @@
++#version 450
++// roar: matrix times vector for Arm Valhall. One 16-wide subgroup computes 2 rows; 4 neighbouring invocations always read adjacent values
++// (one Q8_0 block, or 16 floats), because loads there are served per group of 4 and per cache line. No shared memory.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#define MR 2
++layout(local_size_x = 16) in;
++#if defined(A_Q8_0)
++struct Block { uint16_t d; u16vec4 q[4]; };
++layout(binding = 0, scalar) readonly buffer A { Block data_a[]; };
++#elif defined(A_F16)
++layout(binding = 0) readonly buffer A { f16vec4 data_a[]; };
++#else
++layout(binding = 0) readonly buffer A { vec4 data_a[]; };
++#endif
++layout(binding = 1) readonly buffer B { vec4 data_b[]; };
++layout(binding = 2) writeonly buffer D { float data_d[]; };
++layout(binding = 3) readonly buffer Bias0 { float data_e[]; };
++layout(binding = 4) readonly buffer Bias1 { float data_f[]; };
++layout(push_constant) uniform parameter {
++    uint M; uint k4; uint stride_a; uint batch_stride_a; uint batch_stride_b; uint batch_stride_d; uint ne02; uint ne12; uint broadcast2; uint broadcast3; uint biases;
++} p;   // A in blocks (Q8_0) or 4 values, B in 4 values
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * MR, batch = gl_WorkGroupID.y;
++    const uint base_a = ((batch / p.ne12 / p.broadcast3) * p.ne02 + (batch % p.ne12) / p.broadcast2) * p.batch_stride_a;
++    const uint base_b = batch * p.batch_stride_b;
++    uint pa[MR];
++    float t[MR];
++    [[unroll]] for (uint r = 0; r < MR; r++) { pa[r] = base_a + min(row + r, p.M - 1) * p.stride_a; t[r] = 0; }
++#ifdef A_Q8_0
++    const uint blocks = p.k4 / 8, j = lane & 3;
++    for (uint block = lane >> 2; block < blocks; block += 4) {
++        const vec4 b0 = data_b[base_b + block * 8 + j * 2], b1 = data_b[base_b + block * 8 + j * 2 + 1];
++        [[unroll]] for (uint r = 0; r < MR; r++) {
++            const u16vec4 q = data_a[pa[r] + block].q[j];
++            t[r] += (dot(vec4(unpack8(int(pack32(q.xy)))), b0) + dot(vec4(unpack8(int(pack32(q.zw)))), b1)) * unpackHalf2x16(uint(data_a[pa[r] + block].d)).x;
++        }
++    }
++#else
++    for (uint k = lane; k < p.k4; k += 16) {
++        const vec4 b = data_b[base_b + k];
++        [[unroll]] for (uint r = 0; r < MR; r++) t[r] += dot(vec4(data_a[pa[r] + k]), b);
++    }
++#endif
++    [[unroll]] for (uint r = 0; r < MR; r++) t[r] = subgroupAdd(t[r]);
++    if (lane < MR && row + lane < p.M) {
++        const uint at = batch * p.batch_stride_d + row + lane;
++        float v = t[lane];
++        if ((p.biases & 1) != 0) v += data_e[at];
++        if ((p.biases & 2) != 0) v += data_f[at];
++        data_d[at] = v;
++    }
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_mali.comp
+@@ -0,0 +1,115 @@
++#version 450
++// roar: matrix multiply for Arm Valhall GPUs (measured on Mali-G710: 476 GFLOPS for Q8_0, mul_mm_mobile.comp 83).
++// On these GPUs a load is served per 4 neighbouring invocations and per 64-byte cache line, and shared memory is ordinary cached
++// memory. So 4 neighbours work on the same 2 rows of A and on adjacent columns of a packed B (see pack_mali.comp), and nothing
++// goes through shared memory. Each invocation computes 2 rows x 4 columns; larger tiles spill registers and are 2-10x slower.
++// F16 products are summed in F16 over 32 values of K, then added to F32 totals.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_scalar_block_layout : require
++#define MR 2
++#define NR 4
++#define F2 f16vec2
++#define F4 f16vec4
++layout(local_size_x = 4, local_size_y = 8) in;
++layout(constant_id = 0) const bool COLUMNS_FIRST = false;   // the operand that is read again and again should be the smaller one, to stay in the cache
++#if defined(A_Q8_0)
++struct Block { uint16_t d; u16vec4 q[4]; };   // 34 bytes, so the values are only 2-byte aligned
++layout(binding = 0, scalar) readonly buffer A { Block data_a[]; };
++#elif defined(A_F16)
++layout(binding = 0) readonly buffer A { F4 data_a[]; };
++#elif defined(A_ANY)
++layout(binding = 0) readonly buffer A { float data_a[]; };       // K is not a multiple of 4
++#else
++layout(binding = 0) readonly buffer A { vec4 data_a[]; };
++#endif
++layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
++#ifdef SCORES
++layout(binding = 2) writeonly buffer D { uint data_d[]; };     // attention scores, packed as in pack_mali.comp for the second matmul
++#else
++layout(binding = 2) writeonly buffer D { float data_d[]; };
++#endif
++#ifdef SCALED
++layout(binding = 3) readonly buffer S { float data_s[]; };     // a factor for each column
++#endif
++layout(push_constant) uniform parameter {
++    uint M; uint N; uint k4; uint stride_a; uint stride_d; uint batch_stride_a; uint batch_stride_d;   // A in blocks (Q8_0) or 4 values
++    uint ne02; uint ne12; uint broadcast2; uint broadcast3; uint offset_d; uint base_a; uint base_b; uint K;   // base_a: first batch of A, base_b: first panel of B
++} p;
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint row = ((COLUMNS_FIRST ? gl_WorkGroupID.y : gl_WorkGroupID.x) * 8 + gl_LocalInvocationID.y) * MR, col0 = (COLUMNS_FIRST ? gl_WorkGroupID.x : gl_WorkGroupID.y) * 16;
++    if (row >= p.M) return;
++    const uint batch = gl_WorkGroupID.z, i13 = batch / p.ne12, i12 = batch % p.ne12;
++    const uint base_a = (p.base_a + (i13 / p.broadcast3) * p.ne02 + i12 / p.broadcast2) * p.batch_stride_a;
++    const uint panels = (p.N + 7) >> 3;
++    uint pa[MR], pb[NR / 2];
++    [[unroll]] for (uint r = 0; r < MR; r++) pa[r] = base_a + min(row + r, p.M - 1) * p.stride_a;
++    [[unroll]] for (uint c = 0; c < NR / 2; c++) pb[c] = (p.base_b + batch * panels + min((col0 >> 3) + c, panels - 1)) * p.k4 * 4 + lane;
++
++    float t[MR][NR];
++    [[unroll]] for (uint r = 0; r < MR; r++) [[unroll]] for (uint c = 0; c < NR; c++) t[r][c] = 0;
++    for (uint k = 0; k < p.k4; k += 8) {
++        F2 s[MR][NR];
++        [[unroll]] for (uint r = 0; r < MR; r++) [[unroll]] for (uint c = 0; c < NR; c++) s[r][c] = F2(0);
++#ifdef A_Q8_0
++        const uint block = k >> 3;
++        float16_t d[MR];
++        [[unroll]] for (uint r = 0; r < MR; r++) d[r] = uint16BitsToHalf(data_a[pa[r] + block].d);
++        [[dont_unroll]] for (uint j = 0; j < 4; j++) {
++            u16vec4 q[MR];
++            [[unroll]] for (uint r = 0; r < MR; r++) q[r] = data_a[pa[r] + block].q[j];
++            [[unroll]] for (uint h = 0; h < 2; h++) {
++                const uint i = k + 2 * j + h;
++                F4 a[MR];
++                [[unroll]] for (uint r = 0; r < MR; r++) a[r] = F4(unpack8(int(pack32(h == 0 ? q[r].xy : q[r].zw)))) * d[r];
++#else
++        [[dont_unroll]] for (uint i = k; i < min(k + 8, p.k4); i++) {
++            {
++                F4 a[MR];
++#ifdef A_ANY
++                const uint n = p.K - i * 4;
++                [[unroll]] for (uint r = 0; r < MR; r++) {
++                    const uint at = pa[r] + i * 4;
++                    a[r] = F4(data_a[at], n > 1 ? data_a[at + 1] : 0, n > 2 ? data_a[at + 2] : 0, n > 3 ? data_a[at + 3] : 0);
++                }
++#else
++                [[unroll]] for (uint r = 0; r < MR; r++) a[r] = F4(data_a[pa[r] + i]);
++#endif
++#endif
++                [[unroll]] for (uint c = 0; c < NR; c += 2) {
++                    const uvec4 b = data_b[pb[c / 2] + i * 4];
++                    const F2 b0 = unpackFloat2x16(b.x), b1 = unpackFloat2x16(b.y), b2 = unpackFloat2x16(b.z), b3 = unpackFloat2x16(b.w);
++                    [[unroll]] for (uint r = 0; r < MR; r++) { s[r][c] = fma(a[r].xy, b0, s[r][c]); s[r][c + 1] = fma(a[r].xy, b2, s[r][c + 1]); }
++                    [[unroll]] for (uint r = 0; r < MR; r++) { s[r][c] = fma(a[r].zw, b1, s[r][c]); s[r][c + 1] = fma(a[r].zw, b3, s[r][c + 1]); }
++                }
++            }
++        }
++        [[unroll]] for (uint r = 0; r < MR; r++) [[unroll]] for (uint c = 0; c < NR; c++) t[r][c] += float(s[r][c].x + s[r][c].y);
++    }
++
++#ifdef SCORES
++    const uint m4 = (p.M + 3) >> 2;
++    [[unroll]] for (uint c = 0; c < NR; c++) {
++        const uint col = col0 + (c & ~1u) * 4 + lane * 2 + (c & 1);
++        if (col < panels * 8) data_d[(((batch * panels + (col >> 3)) * m4 + (row >> 2)) * 8 + (col & 7)) * 2 + ((row >> 1) & 1)] = packHalf2x16(vec2(t[0][c], t[1][c]));
++    }
++#else
++    const uint base = p.offset_d + batch * p.batch_stride_d + row;
++    [[unroll]] for (uint c = 0; c < NR; c++) {
++        const uint col = col0 + (c & ~1u) * 4 + lane * 2 + (c & 1);
++        if (col < p.N) {
++#ifdef SCALED
++            const float f = data_s[(batch * panels) * 8 + col];
++            t[0][c] *= f; t[1][c] *= f;
++#endif
++            data_d[base + col * p.stride_d] = t[0][c];
++            if (row + 1 < p.M) data_d[base + col * p.stride_d + 1] = t[1][c];
++        }
++    }
++#endif
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/norm_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/norm_mali.comp
+@@ -0,0 +1,32 @@
++#version 450
++// roar: NORM and RMS_NORM (with an optional multiply) of F32 rows for Arm Valhall: one 16-wide subgroup per row, whole vec4 loads
++// from neighbouring addresses, no shared memory.
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++layout(constant_id = 0) const bool CENTER = false;     // NORM: subtract the mean first
++layout(constant_id = 1) const bool MULTIPLY = false;
++layout(local_size_x = 16, local_size_y = 1) in;
++layout(binding = 0) readonly buffer A { vec4 data_a[]; };
++layout(binding = 1) readonly buffer B { vec4 data_b[]; };   // one row
++layout(binding = 2) writeonly buffer D { vec4 data_d[]; };
++layout(push_constant) uniform parameter { uint row4; uint ne2; uint a1; uint a2; uint a3; uint d1; uint d2; uint d3; float eps; } p;   // strides in vec4
++
++void main() {
++    const uint i1 = gl_WorkGroupID.y, i2 = gl_WorkGroupID.z % p.ne2, i3 = gl_WorkGroupID.z / p.ne2;
++    const uint base = i1 * p.a1 + i2 * p.a2 + i3 * p.a3, base_d = i1 * p.d1 + i2 * p.d2 + i3 * p.d3, lane = gl_LocalInvocationID.x;
++    const float n = float(p.row4 * 4);
++    float mean = 0;
++    if (CENTER) {
++        vec4 s = vec4(0);
++        for (uint i = lane; i < p.row4; i += 16) s += data_a[base + i];
++        mean = subgroupAdd(s.x + s.y + s.z + s.w) / n;
++    }
++    float sq = 0;
++    for (uint i = lane; i < p.row4; i += 16) { const vec4 v = data_a[base + i] - mean; sq += dot(v, v); }
++    const float scale = inversesqrt(subgroupAdd(sq) / n + p.eps);
++    for (uint i = lane; i < p.row4; i += 16) {
++        vec4 v = (data_a[base + i] - mean) * scale;
++        if (MULTIPLY) v *= data_b[i];
++        data_d[base_d + i] = v;
++    }
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/pack_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/pack_mali.comp
+@@ -0,0 +1,31 @@
++#version 450
++// roar: rearranges a matmul's B operand for mul_mm_mali.comp: F16, in panels of 8 columns, [panel][k / 4][column] of 4 values.
++// Columns past N and values past K become zero. One invocation writes 2 columns x 4 values (16 bytes).
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++layout(local_size_x = 4, local_size_y = 16) in;
++layout(binding = 0) readonly buffer B { B_TYPE data_b[]; };
++layout(binding = 1) writeonly buffer P { uvec4 data_p[]; };
++#ifdef SCALE
++#define PSCALE p.scale
++#else
++#define PSCALE B_TYPE(1)
++#endif
++layout(push_constant) uniform parameter { uint K; uint N; uint nb0; uint nb1; uint nb2; uint nb3; uint ne2; uint k4; uint offset; float scale; } p;   // strides in elements
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x, k = gl_GlobalInvocationID.y * 4, panel = gl_WorkGroupID.x, batch = gl_WorkGroupID.z;
++    if (k >= p.K) return;
++    const uint base = p.offset + (batch % p.ne2) * p.nb2 + (batch / p.ne2) * p.nb3 + k * p.nb0;
++    f16vec4 v[2];
++    [[unroll]] for (uint c = 0; c < 2; c++) {
++        const uint col = panel * 8 + lane * 2 + c, at = base + col * p.nb1;
++        v[c] = f16vec4(0);
++        if (col < p.N) {
++            [[unroll]] for (uint i = 0; i < 4; i++) if (k + i < p.K) v[c][i] = float16_t(data_b[at + i * p.nb0] * PSCALE);
++        }
++    }
++    data_p[((batch * ((p.N + 7) / 8) + panel) * p.k4 + gl_GlobalInvocationID.y) * 4 + lane] =
++        uvec4(packFloat2x16(v[0].xy), packFloat2x16(v[0].zw), packFloat2x16(v[1].xy), packFloat2x16(v[1].zw));
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rowwise_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rowwise_mali.comp
+@@ -0,0 +1,33 @@
++#version 450
++// roar: elementwise operations on F32 rows for Arm Valhall. Whole vec4 loads from neighbouring addresses and no index divisions:
++// 5-10x faster there than the general shaders. The row length is a multiple of 4.
++layout(constant_id = 0) const uint OP = 0;
++layout(local_size_x = 16, local_size_y = 1) in;
++layout(binding = 0) readonly buffer A { vec4 data_a[]; };
++layout(binding = 1) readonly buffer B { vec4 data_b[]; };
++layout(binding = 2) writeonly buffer D { vec4 data_d[]; };
++layout(push_constant) uniform parameter { uint row4; uint ne2; uint a1; uint a2; uint a3; uint b1; uint b2; uint b3; uint d1; uint d2; uint d3; uint offset_b; float f0; float f1; } p;   // strides in vec4, 0: broadcast
++
++vec4 gelu_erf(vec4 a) {   // as op_gelu_erf in unary.comp
++    const vec4 x = abs(a * 0.70710678118654752440), t = 1.0 / (1.0 + 0.3275911 * x);
++    const vec4 y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
++    return 0.5 * a * (1.0 + mix(y, -y, lessThan(a, vec4(0))));
++}
++
++void main() {
++    const uint x = gl_GlobalInvocationID.x, i1 = gl_GlobalInvocationID.y, i2 = gl_GlobalInvocationID.z % p.ne2, i3 = gl_GlobalInvocationID.z / p.ne2;
++    if (x >= p.row4) return;
++    const vec4 a = data_a[i1 * p.a1 + i2 * p.a2 + i3 * p.a3 + x];
++    const uint ib = i1 * p.b1 + i2 * p.b2 + i3 * p.b3 + p.offset_b + x;
++    vec4 r;
++    switch (OP) {
++        case 0: r = a + data_b[ib]; break;
++        case 1: r = a * data_b[ib]; break;
++        case 2: r = a / (1.0 + exp(-a)); break;                                            // SILU
++        case 3: r = gelu_erf(a); break;
++        case 4: r = a * p.f0 + p.f1; break;
++        case 5: r = 1.0 / (1.0 + exp(-a)); break;                                          // SIGMOID
++        default: r = a / (1.0 + exp(-a)) * data_b[ib]; break;                                 // SWIGLU
++    }
++    data_d[i1 * p.d1 + i2 * p.d2 + i3 * p.d3 + x] = r;
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/softmax_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/softmax_mali.comp
+@@ -0,0 +1,36 @@
++#version 450
++// roar: softmax step of attention on Arm Valhall, in place on scores packed as in pack_mali.comp: [panel of 8 queries][column / 4][query].
++// Leaves exp(score - highest score) in the panels and 1 / sum for each query in binding 1.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++layout(local_size_x = 4, local_size_y = 4) in;
++layout(binding = 0) buffer S { uvec4 data_s[]; };
++layout(binding = 1) writeonly buffer I { float data_i[]; };
++layout(push_constant) uniform parameter { uint KV; uint panels; } p;
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x, panel = gl_GlobalInvocationID.y;
++    if (panel >= p.panels) return;
++    const uint kv4 = (p.KV + 3) >> 2, at = (gl_WorkGroupID.z * p.panels + panel) * kv4 * 4 + lane;
++    const uint tail = p.KV & 3;   // columns used in the last group of 4; 0: all
++    const bvec4 unused = tail == 0 ? bvec4(false) : greaterThanEqual(uvec4(0, 1, 2, 3), uvec4(tail));
++    vec4 m0 = vec4(-1e30), m1 = vec4(-1e30);
++    for (uint i = 0; i < kv4; i++) {
++        const uvec4 s = data_s[at + i * 4];
++        vec4 a = vec4(unpackHalf2x16(s.x), unpackHalf2x16(s.y)), b = vec4(unpackHalf2x16(s.z), unpackHalf2x16(s.w));
++        if (i + 1 == kv4) { a = mix(a, vec4(-1e30), unused); b = mix(b, vec4(-1e30), unused); }
++        m0 = max(m0, a); m1 = max(m1, b);
++    }
++    const float top0 = max(max(m0.x, m0.y), max(m0.z, m0.w)), top1 = max(max(m1.x, m1.y), max(m1.z, m1.w));
++    vec4 t0 = vec4(0), t1 = vec4(0);
++    for (uint i = 0; i < kv4; i++) {
++        const uvec4 s = data_s[at + i * 4];
++        vec4 a = exp(vec4(unpackHalf2x16(s.x), unpackHalf2x16(s.y)) - top0), b = exp(vec4(unpackHalf2x16(s.z), unpackHalf2x16(s.w)) - top1);
++        if (i + 1 == kv4) { a = mix(a, vec4(0), unused); b = mix(b, vec4(0), unused); }
++        t0 += a; t1 += b;
++        data_s[at + i * 4] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
++    }
++    const uint q = (gl_WorkGroupID.z * p.panels + panel) * 8 + lane * 2;
++    data_i[q] = 1.0 / (t0.x + t0.y + t0.z + t0.w);
++    data_i[q + 1] = 1.0 / (t1.x + t1.y + t1.z + t1.w);
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/transpose_mali.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/transpose_mali.comp
+@@ -0,0 +1,19 @@
++#version 450
++// roar: attention's V as rows for mul_mm_mali.comp on Arm Valhall: [head][part of the head][column / 4] of 4 F16 values
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++layout(local_size_x = 4, local_size_y = 16) in;
++layout(binding = 0) readonly buffer V { V4_TYPE data_v[]; };
++layout(binding = 1) writeonly buffer T { f16vec4 data_t[]; };
++layout(push_constant) uniform parameter { uint KV; uint D; } p;
++
++void main() {
++    // one invocation turns a 4 x 4 block
++    const uint d4 = p.D >> 2, kv4 = (p.KV + 3) >> 2, d = gl_GlobalInvocationID.x, c = gl_GlobalInvocationID.y, head = gl_WorkGroupID.z;
++    if (d >= d4 || c >= kv4) return;
++    f16mat4x4 m;
++    [[unroll]] for (uint i = 0; i < 4; i++) m[i] = c * 4 + i < p.KV ? f16vec4(data_v[(head * p.KV + c * 4 + i) * d4 + d]) : f16vec4(0);
++    const f16mat4x4 t = transpose(m);
++    [[unroll]] for (uint i = 0; i < 4; i++) data_t[(head * p.D + d * 4 + i) * kv4 + c] = t[i];
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -441,7 +441,8 @@
+     (void)source;
+     return true;
+ #else
+-    if (string_starts_with(name, "matmul_mobile_") || string_starts_with(name, "flash_attn_mobile_")) {
++    if (string_starts_with(name, "matmul_mobile_") || string_starts_with(name, "flash_attn_mobile_") ||
++        name.find("_mali") != std::string::npos) {
+         return true;
+     }
+ 
+@@ -838,6 +839,26 @@
+         string_to_spv("flash_attn_mobile_f16", "flash_attn_mobile.comp", merge_maps(d, {{"KV_F16", "1"}}), fp16);
+     }
+ 
++    // roar: matmul for Arm Valhall GPUs; F16 math only
++    string_to_spv("pack_mali_f32", "pack_mali.comp", {{"B_TYPE", "float"}}, true);
++    string_to_spv("pack_mali_f16", "pack_mali.comp", {{"B_TYPE", "float16_t"}}, true);
++    string_to_spv("pack_mali_f32_scaled", "pack_mali.comp", {{"B_TYPE", "float"}, {"SCALE", "1"}}, true);
++    string_to_spv("rowwise_mali", "rowwise_mali.comp", {}, true);
++    string_to_spv("norm_mali", "norm_mali.comp", {}, true);
++    string_to_spv("matmul_mali_f32_any", "mul_mm_mali.comp", {{"A_ANY", "1"}}, true);
++    string_to_spv("matvec_mali_q8_0", "mul_mat_vec_mali.comp", {{"A_Q8_0", "1"}}, true);
++    string_to_spv("matvec_mali_f16", "mul_mat_vec_mali.comp", {{"A_F16", "1"}}, true);
++    string_to_spv("matvec_mali_f32", "mul_mat_vec_mali.comp", {{"A_F32", "1"}}, true);
++    string_to_spv("softmax_mali", "softmax_mali.comp", {}, true);
++    string_to_spv("transpose_mali_f32", "transpose_mali.comp", {{"V4_TYPE", "vec4"}}, true);
++    string_to_spv("transpose_mali_f16", "transpose_mali.comp", {{"V4_TYPE", "f16vec4"}}, true);
++    string_to_spv("scores_mali_f32", "mul_mm_mali.comp", {{"A_F32", "1"}, {"SCORES", "1"}}, true);
++    string_to_spv("scores_mali_f16", "mul_mm_mali.comp", {{"A_F16", "1"}, {"SCORES", "1"}}, true);
++    string_to_spv("matmul_mali_f16_scaled", "mul_mm_mali.comp", {{"A_F16", "1"}, {"SCALED", "1"}}, true);
++    for (const std::string a : {"q8_0", "f16", "f32"}) {
++        string_to_spv("matmul_mali_" + a, "mul_mm_mali.comp", {{a == "q8_0" ? "A_Q8_0" : a == "f16" ? "A_F16" : "A_F32", "1"}}, true);
++    }
++
+     // roar: small-tile matmul for phone GPUs
+     for (const std::string a : {"q8_0", "f16", "f32"}) {
+         for (const std::string b : {"f32v", "f32", "f16"}) {

@@ -5,11 +5,12 @@ project(roar_core LANGUAGES C CXX)
 #   roar_audio  chunking, WAV, text merging, thread count, model catalog: plain C++17, no dependencies
 #   roar_core   the above plus the speech engine (transcribe.cpp): everything in include/roar.h
 #   roar        the same as a shared library that exports only the C ABI
-# Android builds its three shared libraries in android-core/src/main/cpp: libroar.so exports JNI plus the roar_*
-# C ABI, while libroar_opencl.so and libroar_hexagon.so link roar_audio hidden and export JNI entry points only.
+# Android builds its native libraries in android-core/src/main/cpp: libroar.so, libroar_vulkan.so, and
+# libroar_hexagon.so export JNI plus the roar_* C ABI; libroar_opencl.so links roar_audio hidden (JNI only).
 option(ROAR_BUILD_ENGINE "Build transcribe.cpp and roar_core" ${PROJECT_IS_TOP_LEVEL})
 option(ROAR_BUILD_TESTS "Build the C++ tests" ${PROJECT_IS_TOP_LEVEL})
 option(ROAR_BUILD_JVM "Build the JNI bridge for this computer, for the Kotlin tests" OFF)
+option(ROAR_VULKAN "Build host engine libraries with Vulkan GPU support" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)

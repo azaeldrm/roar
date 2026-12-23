@@ -1,6 +1,10 @@
-import { getNative, requireNative, type Heard, type ModelId, type VoiceErrorCode } from "./native";
+import { VOICE_LINES, VoiceError, toVoiceError } from "./errors";
+import { getNative, requireNative, type AnyModelId, type Heard, type ModelId, type VoiceErrorCode } from "./native";
 import { modelState } from "./models";
+import { getRegisteredModel } from "./registry";
 import { fixSpelling } from "./spelling";
+
+export { VOICE_LINES, VoiceError, toVoiceError };
 
 type ReactNativeModule = {
   Linking?: { openSettings(): Promise<void> };
@@ -39,44 +43,6 @@ export function insertSaid(
   return { text: head + after, cursor: before.length + lead.length + said.length };
 }
 
-/** Structured error thrown by `createRecorder`. */
-export class VoiceError extends Error {
-  constructor(readonly code: VoiceErrorCode, message: string) {
-    super(message);
-    this.name = "VoiceError";
-  }
-}
-
-/** Default user-facing error copy for each `VoiceErrorCode`. */
-export const VOICE_LINES: Record<VoiceErrorCode, string> = {
-  permission: "Microphone permission is required.",
-  noModel: "The speech model isn't on this phone yet.",
-  mic: "The microphone is unavailable. Try again.",
-  silent: "Nothing heard.",
-  muted: "The phone muted the microphone.",
-  memory: "Not enough memory for the speech model. Close other apps and try again.",
-  load: "The speech model couldn't load. Delete it in Settings and download it again.",
-  failed: "Transcription failed. Try again.",
-  file: "Transcription failed. Try again.",
-  noContext: "Voice input isn't ready yet. Try again.",
-};
-
-/** Maps a native rejection into a typed `VoiceError`, preserving diagnostic details while honoring custom `errorLines`. */
-export function toVoiceError(e: unknown, lines?: Partial<Record<VoiceErrorCode, string>>): VoiceError {
-  if (e instanceof VoiceError) return e;
-  const rawCode = (e as { code?: unknown })?.code;
-  const code = typeof rawCode === "string" ? (rawCode as VoiceErrorCode) : undefined;
-  const message = String((e as Error)?.message ?? e ?? "").replace(/\s+/g, " ").trim();
-  const table = lines ? { ...VOICE_LINES, ...lines } : VOICE_LINES;
-  if (!code || !Object.hasOwn(VOICE_LINES, code)) {
-    return new VoiceError("failed", `Transcription failed (${code ?? "no code"}: ${message.slice(-160) || "no message"}). Try again.`);
-  }
-  if (code !== "failed" && code !== "file") return new VoiceError(code, table[code]);
-  if (lines && Object.hasOwn(lines, code) && lines[code]) return new VoiceError(code, lines[code]!);
-  const why = /Transcription failed \((.+)\)/.exec(message)?.[1] ?? (message.slice(-160) || undefined);
-  return new VoiceError(code, why ? `Transcription failed (${why}). Try again.` : table[code]);
-}
-
 /** High-level dictation controller for a UI composer or voice button. */
 export type Recording = {
   start(): Promise<void>;
@@ -87,13 +53,13 @@ export type Recording = {
   onLevel(fn: (level: number, ms: number) => void): () => void;
 };
 
-export type RecordingOptions = {
+export type RecordingOptions<M extends AnyModelId = ModelId> = {
   /** Called with raw timing & processor metadata whenever a non-empty transcription finishes (never logged). */
-  onHeard?: (heard: Heard) => void;
+  onHeard?: (heard: Heard<M>) => void;
   /** Custom user-facing error line overrides per `VoiceErrorCode`. */
   errorLines?: Partial<Record<VoiceErrorCode, string>>;
-  /** Custom transcript post-processor (defaults to applying `fixSpelling` for Cohere Nano & Cohere 2B). */
-  postProcess?: (said: string, hints: string, heard: Heard) => string;
+  /** Custom transcript post-processor (defaults to applying `fixSpelling` for Cohere models). */
+  postProcess?: (said: string, hints: string, heard: Heard<M>) => string;
   /** Custom microphone permission check/requester (defaults to Android `RECORD_AUDIO` prompt). */
   requestMicrophone?: () => Promise<boolean>;
 };
@@ -113,10 +79,14 @@ export async function openAppSettings(): Promise<void> {
   await loadReactNative()?.Linking?.openSettings();
 }
 
-/** Default spelling post-processing: applies `fixSpelling` for Cohere Nano & Cohere 2B (which benefit from hint-guided
- * spelling repair), leaving Whisper output as decoded. */
-export function defaultPostProcess(said: string, hints: string, heard: Heard): string {
-  return heard.model === "nano" || heard.model === "cohere2b" ? fixSpelling(said, hints) : said;
+/** Default spelling post-processing: applies `fixSpelling` for Cohere models (Cohere Nano, Cohere 2B, and registered
+ * custom `cohere` models, which benefit from hint-guided spelling repair), leaving Whisper output as decoded. */
+export function defaultPostProcess(said: string, hints: string, heard: Heard<AnyModelId>): string {
+  const isCohere =
+    heard.model === "nano" ||
+    heard.model === "cohere2b" ||
+    getRegisteredModel(heard.model)?.family === "cohere";
+  return isCohere ? fixSpelling(said, hints) : said;
 }
 
 /**
@@ -126,10 +96,10 @@ export function defaultPostProcess(said: string, hints: string, heard: Heard): s
  * `hints()` is read at `start()` (for background streaming pieces) and again at `stop()` (for the final piece and
  * spelling fixes, in case conversation context changed while speaking).
  */
-export function createRecorder(
-  model: () => ModelId,
+export function createRecorder<M extends AnyModelId = ModelId>(
+  model: () => M,
   hints: () => string = () => "",
-  options: RecordingOptions = {},
+  options: RecordingOptions<M> = {},
 ): Recording {
   const lines = options.errorLines ? { ...VOICE_LINES, ...options.errorLines } : VOICE_LINES;
   const askMic = options.requestMicrophone ?? requestMicrophonePermission;
@@ -190,9 +160,9 @@ export function createRecorder(
       const stopOp = ++op;
       nativeOwner = stopOp;
       const expected = hints();
-      let heard: Heard | null;
+      let heard: Heard<M> | null;
       try {
-        heard = await requireNative().stop(expected || null);
+        heard = (await requireNative().stop(expected || null)) as Heard<M> | null;
       } catch (e) {
         throw toVoiceError(e, options.errorLines);
       } finally {

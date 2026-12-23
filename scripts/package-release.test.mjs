@@ -189,7 +189,7 @@ function parseRoarHeaderFuncs() {
   const funcs = new Set();
   for (const stmt of text.split(";")) {
     if (/\btypedef\b/.test(stmt)) continue;
-    const m = /\b(roar_[A-Za-z0-9_]+)\s*\(/.exec(stmt.replace(/\{[^{}]*\}/g, ""));
+    const m = /\b(roar_[A-Za-z0-9_]+)\s*\)?\s*\(/.exec(stmt.replace(/\{[^{}]*\}/g, ""));
     if (m) funcs.add(m[1]);
   }
   return [...funcs];
@@ -224,12 +224,24 @@ function makeSyntheticAar({ valid = true } = {}) {
     },
     { name: "jni/arm64-v8a/libroar.so", data: makeElf64({ eMachine: 183, exportedSyms: roarSyms }) },
     {
+      name: "jni/arm64-v8a/libroar_vulkan.so",
+      data: makeElf64({
+        eMachine: 183,
+        dtNeeded: ["libvulkan.so", "liblog.so"],
+        exportedSyms: [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_SpeechVulkan_load"],
+      }),
+    },
+    {
       name: "jni/arm64-v8a/libroar_opencl.so",
-      data: makeElf64({ eMachine: 183, dtNeeded: ["libOpenCL.so"], exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load"] }),
+      data: makeElf64({ eMachine: 183, dtNeeded: ["libOpenCL.so", "liblog.so"], exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load"] }),
     },
     {
       name: "jni/arm64-v8a/libroar_hexagon.so",
-      data: makeElf64({ eMachine: 183, dtNeeded: ["libOpenCL.so", "libcdsprpc.so"], exportedSyms: ["Java_dev_azaeldrm_roar_SpeechHexagon_load"] }),
+      data: makeElf64({
+        eMachine: 183,
+        dtNeeded: ["libvulkan.so", "libcdsprpc.so", "liblog.so"],
+        exportedSyms: [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_SpeechHexagon_load"],
+      }),
     },
     { name: "jni/x86_64/libroar.so", data: makeElf64({ eMachine: 62, exportedSyms: roarSyms }) },
     { name: "assets/dsp/libggml-htp-v75.so", data: dsp },
@@ -241,6 +253,7 @@ function makeSyntheticAar({ valid = true } = {}) {
       data: [
         "-keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }",
+        "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }",
       ].join("\n") + "\n",
@@ -356,6 +369,7 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
       "lib/arm64-v8a/libroar.so",
       "lib/arm64-v8a/libroar_hexagon.so",
       "lib/arm64-v8a/libroar_opencl.so",
+      "lib/arm64-v8a/libroar_vulkan.so",
       "lib/x86_64/libroar.so",
     ]);
     assert.deepEqual(readTarMember(nativeTgz, "dsp/libggml-htp-v75.so"), dspBuf);
@@ -364,6 +378,13 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
     assert.match(readmeNative, /IMPORTED/);
     assert.match(readmeNative, /minSdk 31/);
     assert.match(readmeNative, /libroar\.so/);
+    assert.match(readmeNative, /libroar_vulkan\.so/);
+    assert.match(readmeNative, /libroar_hexagon\.so/);
+    assert.match(readmeNative, /EXACTLY ONE/);
+    assert.match(readmeNative, /ROAR_BACKEND_VULKAN/);
+    assert.match(readmeNative, /ROAR_BACKEND_HEXAGON/);
+    assert.match(readmeNative, /pipeline_cache_dir/);
+    assert.match(readmeNative, /dsp_lib_dir/);
     assert.match(readmeNative, /-ProarPrebuiltDir/);
     assert.match(readmeNative, /LICENSES\.md/);
 
@@ -374,6 +395,7 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
     assert.ok(npmFileSet.has("package/dist/index.js"));
     assert.ok(npmFileSet.has("package/dist/index.d.ts"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar.so"));
+    assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_vulkan.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_opencl.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_hexagon.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/x86_64/libroar.so"));

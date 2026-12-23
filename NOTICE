@@ -2,7 +2,7 @@ roar: on-device mobile speech-to-text engine (Whisper, Whisper Small, Cohere Nan
 transcribe.cpp).
 The full licence texts are in LICENSES.md beside this file.
 
-Built into libroar.so (fetched at build time, not stored in this repository):
+Built into libroar.so, libroar_vulkan.so, libroar_opencl.so, and libroar_hexagon.so (fetched at build time, not stored in this repository):
 
   transcribe.cpp   https://github.com/handy-computer/transcribe.cpp, commit fcdf11ce393741db1bf7a84c9d3b6d74c6684866 (0.6.0)
                    MIT, Copyright (c) 2026 The transcribe.cpp authors. Patched for roar:
@@ -12,7 +12,9 @@ Built into libroar.so (fetched at build time, not stored in this repository):
                    core/patches/transcribe-cohere-hints.patch adds vocabulary phrase boosting (boost 5, first-token 0) to Cohere Transcribe 2;
                    core/patches/transcribe-decoder-device.patch lets the encoder and decoder run on different ggml backends (Hexagon + CPU/GPU);
                    core/patches/transcribe-whisper-hexagon.patch casts Whisper encoder attention K/V to F16 on HTP so ggml-hexagon runs flash attention on-DSP;
-                   core/patches/transcribe-whisper-fallback.patch fixes Whisper temperature-fallback logprob scaling, adds a prompt-free greedy retry, and selects the best non-repeating tier instead of unconditional T=1.0 acceptance.
+                   core/patches/transcribe-whisper-fallback.patch fixes Whisper temperature-fallback logprob scaling, adds a prompt-free greedy retry, and selects the best non-repeating tier instead of unconditional T=1.0 acceptance;
+                   core/patches/ggml-vulkan-mobile.patch adds mobile matrix-multiply and flash-attention shaders, GPU submit caps, on-disk VkPipelineCache, Q8_0/F16/F32 shader pruning, and optional low GPU priority to ggml-vulkan;
+                   core/patches/ggml-vulkan-mali.patch adds matrix-multiply, attention, and elementwise shaders for Arm Mali GPUs to ggml-vulkan.
   ggml             vendored in transcribe.cpp (ggml-org/ggml 2ca32666e16586ff4e8008b8c92f2e534b8e4f51)
                    MIT, Copyright (c) 2023-2026 The ggml authors
   miniz            vendored in transcribe.cpp (richgel999/miniz 3.1.1), MIT, Copyright 2013-2014 RAD Game Tools and
@@ -20,8 +22,25 @@ Built into libroar.so (fetched at build time, not stored in this repository):
   Silero VAD       vendored in transcribe.cpp, MIT, Copyright (c) 2020-present Silero Team
   LLVM libc++      the Android NDK's C++ library, linked statically: Apache License 2.0 with LLVM Exceptions
 
-Built into libroar_opencl.so (dictation on the GPU, android-core/src/main/cpp/CMakeLists.txt), fetched at build time at
-a pinned commit:
+Built into libroar_vulkan.so and libroar_hexagon.so (Vulkan GPU backend and Hexagon+Vulkan decoder; also desktop
+libroar.so when built with -DROAR_VULKAN=ON), fetched at build time at pinned commits:
+
+  Vulkan-Headers   https://github.com/KhronosGroup/Vulkan-Headers, tag vulkan-sdk-1.4.370.0,
+                   commit ca4ece43971296ea761ab4d80425b2bdc142db71: Apache-2.0 OR MIT,
+                   Copyright 2015-2026 The Khronos Group Inc. Header-only C/C++ Vulkan definitions (vulkan.h, vulkan.hpp)
+                   used at build time to compile ggml-vulkan; inline C++ wrapper definitions and constants from these
+                   headers are compiled into libroar_vulkan.so and libroar_hexagon.so. The Vulkan compute shaders are
+                   ggml's own (MIT) plus core/patches/ggml-vulkan-mobile.patch and ggml-vulkan-mali.patch (MIT), compiled to SPIR-V at build time
+                   with the Android NDK's bundled glslc (or a system glslc on desktop) and embedded in those libraries.
+                   At run time the system's libvulkan.so is used; libvulkan.so is never packaged.
+  SPIRV-Headers    https://github.com/KhronosGroup/SPIRV-Headers, tag vulkan-sdk-1.4.370.0,
+                   commit fb1379425b16e58dcbdda7be0f8604a7f5cdce78: MIT,
+                   Copyright (c) 2014-2024 The Khronos Group Inc. Header-only SPIR-V enumeration/token definitions used
+                   at build time for ggml-vulkan; only referenced constant values end up in the compiled binaries and no
+                   separate library is linked or shipped.
+
+Built into libroar_opencl.so (Adreno OpenCL GPU fallback for Whisper large-v3-turbo, android-core/src/main/cpp/CMakeLists.txt),
+fetched at build time at a pinned commit:
 
   OpenCL-Headers   https://github.com/KhronosGroup/OpenCL-Headers, commit 8a97ebc88daa3495d6f57ec10bb515224400186f
                    (v2025.07.22): Apache License 2.0, Copyright (c) 2008-2020 The Khronos Group Inc.
@@ -30,8 +49,8 @@ a pinned commit:
   Apache License 2.0) is built only to link libroar_opencl.so against and is not shipped: the phone's own
   libOpenCL.so is used at run time.
 
-Built into libroar_hexagon.so and assets/dsp/libggml-htp-v75.so (zero-SDK Hexagon HTP engine, enabled by default on
-arm64-v8a, opt out with -ProarHexagon=false; no proprietary Qualcomm SDK or runtime):
+Built into libroar_hexagon.so and assets/dsp/libggml-htp-v75.so (zero-SDK Hexagon HTP encoder + Vulkan GPU decoder,
+enabled by default on arm64-v8a, opt out with -ProarHexagon=false; no OpenCL, no proprietary Qualcomm SDK or runtime):
 
   llama.cpp        https://github.com/ggml-org/llama.cpp, commit ddf699022c3ad086134cb41aa1d6f0cea66c8996
   (ggml-hexagon)   MIT, Copyright (c) 2023-2026 The ggml authors. Only ggml/src/ggml-hexagon is taken, patched via
@@ -74,25 +93,39 @@ Built into the package's JavaScript:
 
 Downloaded by the person, at their request, not shipped in the package:
 
-  Whisper large-v3-turbo, Q8_0 GGUF   https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf
-                   revision 18ada752005f5fddef499256f9a458d0b37a203a, whisper-large-v3-turbo-Q8_0.gguf,
+  All four built-in Q8_0 GGUF files are downloaded from the Hugging Face mirror
+  https://huggingface.co/azaeldrm/roar-models at commit d63bbb4b7907fc82cd7d5c988d92ea622b5785b5
+  (unmodified copies, verified by exact byte size and SHA-256). Each file is originally from its
+  handy-computer GGUF repository at the revision listed below and keeps its original license:
+
+  Whisper large-v3-turbo, Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-large-v3-turbo-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf
+                   at revision 18ada752005f5fddef499256f9a458d0b37a203a (whisper-large-v3-turbo-Q8_0.gguf),
                    886381728 bytes, SHA-256 257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220
-                   MIT, Copyright (c) 2022 OpenAI (the weights); converted to GGUF by handy-computer (see its NOTICE
-                   in LICENSES.md).
+                   MIT, Copyright (c) 2022 OpenAI (weights: https://huggingface.co/openai/whisper-large-v3-turbo);
+                   converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).
 
-  Whisper small, Q8_0 GGUF   https://huggingface.co/handy-computer/whisper-small-gguf
-                   revision 4afdc7942ecf1997f359deae48a63506b062eac4, whisper-small-Q8_0.gguf,
+  Whisper small, Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-small-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/whisper-small-gguf
+                   at revision 4afdc7942ecf1997f359deae48a63506b062eac4 (whisper-small-Q8_0.gguf),
                    269751136 bytes, SHA-256 9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860
-                   MIT, Copyright (c) 2022 OpenAI (the weights); converted to GGUF by handy-computer.
+                   Apache License 2.0, by OpenAI (weights: https://huggingface.co/openai/whisper-small);
+                   converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).
 
-  Cohere Transcribe 2.0-nano, Q8_0 GGUF   https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
-                   revision e964315c3683c5c767418452ccce0819f455ac11, cohere-transcribe-2.0-nano-Q8_0.gguf,
+  Cohere Transcribe 2.0-nano, Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-nano-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
+                   at revision e964315c3683c5c767418452ccce0819f455ac11 (cohere-transcribe-2.0-nano-Q8_0.gguf),
                    527797280 bytes, SHA-256 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
-                   Apache License 2.0, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano); converted
-                   to GGUF and quantized by handy-computer.
+                   Apache License 2.0, by Cohere (weights: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano);
+                   converted to GGUF and quantized to Q8_0 by handy-computer.
 
-  Cohere Transcribe 2.0 (2B), Q8_0 GGUF   https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf
-                   revision c5ee570b152bafdede71a08da15a10526d889209, cohere-transcribe-2.0-Q8_0.gguf,
+  Cohere Transcribe 2.0 (2B), Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf
+                   at revision c5ee570b152bafdede71a08da15a10526d889209 (cohere-transcribe-2.0-Q8_0.gguf),
                    2352361856 bytes, SHA-256 5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca
-                   Apache License 2.0, by Cohere (https://huggingface.co/CohereLabs/cohere-transcribe-2.0); converted
-                   to GGUF and quantized by handy-computer.
+                   Apache License 2.0, by Cohere (weights: https://huggingface.co/CohereLabs/cohere-transcribe-2.0);
+                   converted to GGUF and quantized to Q8_0 by handy-computer.

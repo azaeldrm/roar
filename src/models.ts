@@ -1,7 +1,27 @@
 import { MODEL_IDS, MODEL_NAMES as CATALOG_NAMES } from "./catalog";
-import { getNative, requireNative, type Heard, type ModelId, type ModelState } from "./native";
+import { VOICE_LINES, VoiceError, toVoiceError } from "./errors";
+import {
+  getNative,
+  requireNative,
+  type AnyModelId,
+  type CustomModel,
+  type CustomModelId,
+  type DownloadOptions,
+  type Heard,
+  type ModelId,
+  type ModelState,
+} from "./native";
+import {
+  deleteRegisteredModel,
+  getRegisteredModel,
+  listRegisteredModels,
+  setRegisteredModel,
+  type RegisteredModel,
+} from "./registry";
 
-/** Human-readable display names for each model. */
+export type { RegisteredModel };
+
+/** Human-readable display names for each built-in catalog model. */
 export const MODEL_NAMES: Record<ModelId, string> = { ...CATALOG_NAMES };
 
 export const MODELS: ModelId[] = [...MODEL_IDS];
@@ -11,10 +31,16 @@ export function npuSupported(): boolean {
   try { return Boolean(getNative()?.npuSupported()); } catch { return false; }
 }
 
-/** Whether Whisper can run on this phone's GPU (ggml's Adreno or Intel kernels); false on a Mali phone or a build
- * without the native module. */
+/** Whether the OpenCL GPU engine is usable on this phone (used by Whisper large-v3-turbo when no NPU is available);
+ * false without the native module. */
 export function gpuSupported(): boolean {
   try { return Boolean(getNative()?.gpuSupported()); } catch { return false; }
+}
+
+/** Whether the Vulkan GPU engine is usable on this phone (used for the NPU decoder on all models, and without an NPU
+ * for Nano, Cohere 2B, and Whisper small, plus Whisper large-v3-turbo on a supported Arm Mali); false without the native module. */
+export function vulkanSupported(): boolean {
+  try { return Boolean(getNative()?.vulkanSupported()); } catch { return false; }
 }
 
 /** The models offered on this device: all models, with `cohere2b` offered only when NPU support is available. */
@@ -53,12 +79,12 @@ export function fallbackEngineAfterDelete(
   return available.find((m) => !deleted.includes(m) && states[m].status === "ready") ?? null;
 }
 
-/** A speech model's state, or null on a build without the native module. */
-export function modelState(model: ModelId): ModelState | null {
-  try { return getNative()?.modelState(model) ?? null; } catch { return null; }
+/** A speech model's state (built-in or registered custom model), or null on a build without the native module. */
+export function modelState<M extends AnyModelId = ModelId>(model: M): ModelState<M> | null {
+  try { return (getNative()?.modelState(model) as ModelState<M> | undefined) ?? null; } catch { return null; }
 }
 
-/** Snapshot of every model's current state, or null when the native module is absent. */
+/** Snapshot of every built-in catalog model's current state, or null when the native module is absent. */
 export function allModelStates(): Record<ModelId, ModelState> | null {
   const entries = MODELS.map((m) => [m, modelState(m)] as const);
   return entries.every(([, s]) => s !== null) ? (Object.fromEntries(entries) as Record<ModelId, ModelState>) : null;
@@ -78,9 +104,111 @@ export function chooseEngine(o: {
   return effectiveEngine(o.prefer, npu);
 }
 
-/** Starts or resumes a model's download (Wi-Fi first unless `mobileData` is true or app-wide mobile data is enabled). */
-export function downloadModel(model: ModelId, mobileData = false): void {
-  try { getNative()?.downloadModel(model, mobileData); } catch { /* no module */ }
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as T;
+}
+
+function normalizeCustomModel<M extends CustomModelId>(model: CustomModel<M>): RegisteredModel<M> {
+  const base = {
+    id: model.id,
+    family: model.family,
+    name: model.name?.trim() ? model.name : model.id,
+    hints: model.hints ?? true,
+    strict: model.strict ?? (model.family === "cohere"),
+    npu: model.npu ?? true,
+    gpu: model.gpu ?? "vulkan",
+  };
+  if ("path" in model && model.path !== undefined) {
+    return {
+      ...base,
+      path: model.path,
+      ...(model.sha256 !== undefined ? { sha256: model.sha256 } : {}),
+    } as RegisteredModel<M>;
+  }
+  return {
+    ...base,
+    url: model.url,
+    sha256: model.sha256,
+    ...(model.size !== undefined ? { size: model.size } : {}),
+  } as RegisteredModel<M>;
+}
+
+/**
+ * Registers a custom speech model in memory for the life of this Roar instance and returns its current state.
+ * Throws `VoiceError` (`noContext`, `badModel`, `duplicateModel`, or `badUrl`).
+ */
+export function registerModel<M extends CustomModelId>(model: CustomModel<M>): ModelState<M> {
+  const mod = getNative();
+  if (!mod) throw new VoiceError("noContext", VOICE_LINES.noContext);
+  let state: ModelState<AnyModelId>;
+  try {
+    state = mod.registerModel(stripUndefined(model as unknown as Record<string, unknown>) as unknown as CustomModel);
+  } catch (e) {
+    throw toVoiceError(e);
+  }
+  setRegisteredModel(normalizeCustomModel(model));
+  return state as ModelState<M>;
+}
+
+/**
+ * Stops work using a registered custom model, unloads it, and deletes any file Roar downloaded for it (never deletes a
+ * caller-owned `path` file). Throws `VoiceError` on native errors or when the native module is absent.
+ */
+export async function unregisterModel(id: CustomModelId): Promise<void> {
+  const mod = getNative();
+  if (!mod) throw new VoiceError("noContext", VOICE_LINES.noContext);
+  try {
+    await mod.unregisterModel(id);
+  } catch (e) {
+    throw toVoiceError(e);
+  }
+  deleteRegisteredModel(id);
+}
+
+/** Returns the custom models currently registered with the active Roar instance. */
+export function registeredModels(): RegisteredModel[] {
+  return listRegisteredModels();
+}
+
+/**
+ * Sets or clears (`null`) a persistent HTTPS mirror URL for a built-in or registered model.
+ * Throws `VoiceError` (`noContext`, `badModel`, or `badUrl`).
+ */
+export function setModelMirror(id: AnyModelId, url: string | null): void {
+  const mod = getNative();
+  if (!mod) throw new VoiceError("noContext", VOICE_LINES.noContext);
+  try {
+    mod.setModelMirror(id, url);
+  } catch (e) {
+    throw toVoiceError(e);
+  }
+}
+
+/**
+ * Starts or resumes a model's download (Wi-Fi first unless `mobileData` is true or app-wide mobile data is enabled).
+ * Passing an options object (`{ mobileData?, url?, sha256? }`) propagates native validation errors as `VoiceError`.
+ */
+export function downloadModel(model: AnyModelId, options?: boolean | DownloadOptions): void {
+  if (options === undefined || typeof options === "boolean") {
+    try { getNative()?.downloadModel(model, options ?? false); } catch { /* no module */ }
+    return;
+  }
+  const mod = getNative();
+  if (!mod) throw new VoiceError("noContext", VOICE_LINES.noContext);
+  try {
+    mod.downloadModel(
+      model,
+      options.mobileData ?? false,
+      options.url ?? null,
+      options.sha256 ?? null,
+    );
+  } catch (e) {
+    throw toVoiceError(e);
+  }
 }
 
 /** Updates the native mobile-data download preference (turning it on resumes waiting downloads). */
@@ -88,19 +216,27 @@ export function setMobileDataDownloads(allow: boolean): void {
   try { getNative()?.setMobileDataDownloads(allow); } catch { /* no module */ }
 }
 
-/** Deletes a model's file or partial download from the device. */
-export async function deleteModel(model: ModelId): Promise<void> {
-  await requireNative().deleteModel(model);
+/** Deletes a model's file or partial download from the device (rejects with `VoiceError("badModel")` for caller-owned `path` models). */
+export async function deleteModel(model: AnyModelId): Promise<void> {
+  const mod = requireNative();
+  try {
+    await mod.deleteModel(model);
+  } catch (e) {
+    throw toVoiceError(e);
+  }
 }
 
 /** Timing & processor metadata from the last completed dictation (never stores spoken text). */
-export type LastDictation = Omit<Heard, "text" | "fellBack"> & { fellBack?: boolean };
+export type LastDictation<M extends AnyModelId = ModelId> = Omit<Heard<M>, "text" | "fellBack"> & { fellBack?: boolean };
 
 /** Formats a summary line for the last dictation, e.g. `"Whisper on NPU: 11 s of speech in 1.1 s"`. */
-export function dictationLine(d: LastDictation): string {
+export function dictationLine(d: LastDictation<AnyModelId>): string {
   const s = (ms: number) => (ms / 1000).toFixed(1);
   const speech = d.audioMs < 9_950 ? s(d.audioMs) : Math.round(d.audioMs / 1000);
-  const name = MODEL_NAMES[d.model];
+  const name =
+    (Object.hasOwn(MODEL_NAMES, d.model) ? MODEL_NAMES[d.model as ModelId] : undefined) ??
+    getRegisteredModel(d.model)?.name ??
+    d.model;
   const processor = d.processor ?? "CPU";
   const who = d.fellBack ? `${name} (NPU fell back) on ${processor}` : `${name} on ${processor}`;
   return `${who}: ${speech} s of speech in ${s(d.ms)} s${d.waitMs >= 100 ? `, after ${s(d.waitMs)} s loading the model` : ""}`;
@@ -114,7 +250,7 @@ export function sizeLabel(bytes: number): string {
 }
 
 /** One-line human-readable status for a speech model in settings UI. */
-export function modelLine(m: ModelState): string {
+export function modelLine(m: ModelState<AnyModelId>): string {
   const of = `${sizeLabel(m.bytes)} of ${sizeLabel(m.size)}`;
   switch (m.status) {
     case "ready": return `Ready · ${sizeLabel(m.bytes)}`;

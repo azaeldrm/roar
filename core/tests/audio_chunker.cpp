@@ -336,6 +336,26 @@ TEST(capture_detects_muted_microphone_and_computes_level) {
   CHECK_EQ(c2.total_samples(), roar::kRate * 2);
 }
 
+TEST(offline_split_gives_no_empty_piece_and_pads_short_ones) {
+  CHECK_EQ(roar::split_offline(nullptr, 0).size(), 0);
+
+  // Under 1.1 s: padded with zeros, while start and end stay those of the recording.
+  const std::vector<float> blip(1600, 0.25f);
+  auto padded = roar::split_offline(blip.data(), blip.size());
+  CHECK_EQ(padded.size(), 1);
+  CHECK_EQ(padded.at(0).piece.start, 0);
+  CHECK_EQ(padded.at(0).piece.end, 1600);
+  CHECK_EQ(padded.at(0).count, static_cast<size_t>(roar::kMinPadSamples));
+  CHECK(padded.at(0).pcm[1599] == 0.25f);
+  bool zeros = true;
+  for (size_t i = blip.size(); i < padded.at(0).count; ++i) zeros = zeros && padded.at(0).pcm[i] == 0.0f;
+  CHECK(zeros);
+
+  // Exactly 1.1 s is long enough: not copied.
+  const std::vector<float> enough(static_cast<size_t>(roar::kMinPadSamples), 0.25f);
+  CHECK(roar::split_offline(enough.data(), enough.size()).at(0).pcm == enough.data());
+}
+
 TEST(offline_split_keeps_short_audio_single_and_cuts_long_audio) {
   // <= 30 s stays 1 exact unmodified piece pointing directly into input
   std::vector<float> short_pcm(roar::kRate * 25);

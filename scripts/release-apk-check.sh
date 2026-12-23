@@ -1,12 +1,13 @@
 #!/bin/bash
 # Verifies that a consuming Android app's release APK packages Roar properly:
-#   - Required arm64-v8a libraries: libroar.so, libroar_opencl.so, and (unless --no-hexagon) libroar_hexagon.so
+#   - Required arm64-v8a libraries: libroar.so, libroar_vulkan.so, libroar_opencl.so,
+#     and (unless --no-hexagon) libroar_hexagon.so
 #   - Hexagon DSP asset assets/dsp/libggml-htp-v75.so matches assets/dsp/libggml-htp-v75.so.sha256 and has ELF e_machine=164
 #     (with --no-hexagon, all Hexagon files must be absent)
 #   - Every lib/**/*.so entry is compressed (expo.useLegacyPackaging=true)
 #   - Every 64-bit Roar library (lib/arm64-v8a/libroar*.so, lib/x86_64/libroar*.so) has PT_LOAD alignment >= 16384
 #   - No forbidden proprietary/legacy files anywhere in the APK (libQnn*.so, libonnxruntime*.so, libroar_npu.so, or their notices)
-#   - No leaked vendor driver stubs or DSP binaries under lib/ (libOpenCL.so, libcdsprpc.so, libggml-htp*.so)
+#   - No leaked driver stubs or DSP binaries under lib/ (libvulkan.so, libOpenCL.so, libcdsprpc.so, libggml-htp*.so)
 #   - APK stays under MAX_MB (default 100 MB, override via MAX_MB=...)
 #
 # Usage: scripts/release-apk-check.sh [--no-hexagon] <path/to/app-release.apk>
@@ -203,9 +204,9 @@ if [ -n "${FORBIDDEN}" ]; then
   exit 1
 fi
 
-# Forbid vendor driver stubs and DSP binaries under lib/ (jniLibs) in both modes: libOpenCL.so / libcdsprpc.so
-# would shadow /vendor/lib64/ device drivers, and libggml-htp*.so belongs under assets/dsp/, not jniLibs.
-LEAKED_LIBS="$(grep -E '^lib/[^/]+/(libOpenCL\.so|libcdsprpc\.so|libggml-htp[^/]*\.so)$' "${ENTRIES}" || true)"
+# Forbid vendor/system driver stubs and DSP binaries under lib/ (jniLibs) in both modes:
+# libvulkan.so / libOpenCL.so / libcdsprpc.so would shadow device drivers, and libggml-htp*.so belongs under assets/dsp/.
+LEAKED_LIBS="$(grep -E '^lib/[^/]+/(libvulkan\.so|libOpenCL\.so|libcdsprpc\.so|libggml-htp[^/]*\.so)$' "${ENTRIES}" || true)"
 if [ -n "${LEAKED_LIBS}" ]; then
   echo "release APK packages forbidden stub or DSP libraries under lib/:" >&2
   echo "${LEAKED_LIBS}" | head -5 >&2
@@ -222,7 +223,7 @@ if [ -n "${STORED}" ]; then
 fi
 
 # 3. Required arm64-v8a libraries and Hexagon DSP asset checks.
-for req in lib/arm64-v8a/libroar.so lib/arm64-v8a/libroar_opencl.so; do
+for req in lib/arm64-v8a/libroar.so lib/arm64-v8a/libroar_vulkan.so lib/arm64-v8a/libroar_opencl.so; do
   has_entry "${req}" || { echo "release APK is missing ${req}" >&2; exit 1; }
 done
 
@@ -273,6 +274,6 @@ if [ "${SIZE_BYTES}" -gt "${MAX_BYTES}" ]; then
   exit 1
 fi
 
-MODE_DESC="Hexagon NPU + OpenCL GPU + CPU"
-[ "${HEXAGON}" -eq 0 ] && MODE_DESC="OpenCL GPU + CPU (--no-hexagon)"
+MODE_DESC="Hexagon NPU + Vulkan/OpenCL GPU + CPU"
+[ "${HEXAGON}" -eq 0 ] && MODE_DESC="Vulkan/OpenCL GPU + CPU (--no-hexagon)"
 echo "roar release APK check passed: ${MODE_DESC}, 16 KB aligned, native libraries compressed (${SIZE_MB} MB)"

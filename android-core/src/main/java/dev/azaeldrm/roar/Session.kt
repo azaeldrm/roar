@@ -5,11 +5,21 @@ import java.nio.FloatBuffer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
-/** An engine library's JNI functions (src/main/cpp/engine_jni.cpp): [SpeechHexagon] on the NPU, [SpeechOpencl] on the
- * GPU, and [SpeechCpu] on the CPU, each its own library answering for its own class. */
+/** Normalizes a caller-supplied BCP-47 short language code: trimmed, lowercased ([Locale.ROOT]), blank -> null. */
+internal fun normalizeLanguage(language: String?): String? =
+  language?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
+/** An engine library's JNI functions (src/main/cpp/engine_jni.cpp): [SpeechHexagon] on the NPU, [SpeechVulkan] or
+ * [SpeechOpencl] on the GPU, and [SpeechCpu] on the CPU, each its own library answering for its own class. */
 internal interface SpeechLib {
-  /** Where it runs, for the log: "NPU", "GPU" or "CPU". */
+  /** Where it runs, for public results: "NPU", "GPU" or "CPU". */
   val processor: String
+  /** Detailed route name for logs and results (e.g. "NPU+Vulkan", "NPU+CPU", "GPU+Vulkan", "GPU+OpenCL", "CPU"). */
+  val routeName: String get() = processor
+  /** Whether this route uses the Vulkan backend (Hexagon+Vulkan decoder or standalone Vulkan GPU). */
+  val usesVulkan: Boolean get() = false
+  /** Whether a fresh load on this route should run a silent warm-up clip (NPU and Vulkan routes). */
+  val needsWarmUp: Boolean get() = processor == "NPU" || usesVulkan
   /** A session, or 0 when it failed ([outOfMemory] says whether memory was why). */
   fun load(file: String, threads: Int): Long
   fun outOfMemory(): Boolean
@@ -33,43 +43,81 @@ internal interface SpeechLib {
 /** Why a transcription gave no text. */
 internal class EngineError(val code: String, message: String) : Exception(message)
 
-/** One transcribed piece with engine timings, optional detected language (never logged as words), and where it ran. */
-internal class PieceResult(val text: String, val encMs: Double, val decMs: Double, val language: String?, val processor: String)
+/** One transcribed piece with engine timings, optional detected language (never logged as words), and route metadata. */
+internal class PieceResult(
+  val text: String,
+  val encMs: Double,
+  val decMs: Double,
+  val language: String?,
+  val processor: String,
+  val route: String = processor,
+  val fallbackReason: String? = null,
+)
 
 /**
- * The model in an engine: loaded on the first of its [engines] that takes it (NPU, then GPU, then CPU) and kept for
- * the next dictation. Only one is in memory: asking for another frees it first. A transcription that fails on GPU/CPU
- * frees it, so the next dictation loads it afresh instead of failing the same way until the app restarts.
+ * The model in an engine: walks a model's ordered [engines] list (e.g. NPU+Vulkan -> NPU+CPU -> GPU -> CPU) and keeps
+ * one loaded handle in memory at a time.
  *
- * On an NPU route:
- * - A load failure falls back at once to GPU/CPU for the same model and stays on fallback until reloaded.
- * - After a fresh NPU load, [warmUp] runs one short silent buffer (1.1 s of zeros) so the first real clip runs at
- *   steady speed; a genuine warm-up failure (not an abort) falls back the same way a failed load does.
- * - A transcription failure retries the same audio on GPU/CPU, stays on fallback for the rest of that dictation, and
- *   tries the NPU again on the next dictation.
+ * Route-walking rules:
+ * - A route that fails to load, warm up, or transcribe moves to the next allowed route and runs the SAME audio again
+ *   (including GPU -> CPU). Only when the last allowed route fails does the caller get an error.
+ * - After a Vulkan load, warm-up, or transcribe failure (not out of memory, not a cancel), [vulkanDisabled] becomes
+ *   true (remembering the failure reason) and every Vulkan route is skipped for the rest of the process; Hexagon+CPU
+ *   stays allowed.
+ * - Other fallbacks stay on the fallback for the rest of the current dictation and retry the first allowed route at
+ *   the next dictation. A load (or warm-up) failure stays on the fallback until reload.
+ * - [fellBack] is true when an NPU route was the model's first route and the result came from GPU or CPU.
+ * - [currentFallbackReason] is `"load"` or `"transcribe"` whenever the loaded route is not the model's first
+ *   startup-eligible route (including when a Vulkan first route was skipped because Vulkan failed earlier in this
+ *   process), or null when on the first eligible route.
+ * - [warmUp] runs one silent clip ([MIN_PAD_SAMPLES]) on NPU and Vulkan routes so shader compilation / DSP setup
+ *   happens before real speech arrives.
  *
- * Used from one thread (Engine's worker), apart from [abort], [abortWarmUp], [loadMs], [loaded], and [fellBack].
+ * Used from one thread (Engine's worker), apart from [abort], [abortWarmUp], [loadMs], [loaded], [fellBack],
+ * [vulkanDisabled], [processor], and [routeName].
  */
 internal class Session(
   private val engines: (ModelPin) -> List<SpeechLib>,
   private val threads: () -> Int,
   private val log: (String) -> Unit,
+  private val vulkanGuard: () -> VulkanCrashGuard?,
 ) {
-  /** Why the loaded session fell back from the NPU (or [NONE] when running normally). */
-  private enum class NpuFallback { NONE, LOAD, TRANSCRIBE }
+  constructor(
+    engines: (ModelPin) -> List<SpeechLib>,
+    threads: () -> Int,
+    log: (String) -> Unit,
+  ) : this(engines, threads, log, { null })
+
+  /** Why the currently loaded route is past the first allowed route. */
+  private enum class FallbackKind(val label: String?) {
+    NONE(null),
+    LOAD("load"),
+    TRANSCRIBE("transcribe"),
+  }
 
   private var handle = 0L
   @Volatile private var lib: SpeechLib? = null
+  private var loadedRouteIndex = -1
+  private var npuWasFirst = false
+  private var isOnInitialFirstRoute = true
+  private var firstRouteUsesVulkan = false
   @Volatile var loadMs = 0L
+    private set
+  @Volatile var lastWarmUpMs = 0L
     private set
 
   /** The model in memory, if any. */
   @Volatile var loaded: ModelPin? = null
     private set
-  private var npuFallback = NpuFallback.NONE
+  private var fallbackKind = FallbackKind.NONE
   private var warmedUp = false
 
-  /** Whether the last transcription fell back from the NPU to GPU or CPU. */
+  /** True for the rest of the process after a non-OOM Vulkan load, warm-up, or transcribe failure. */
+  @Volatile var vulkanDisabled = false
+    private set
+  @Volatile private var vulkanDisabledReason: FallbackKind? = null
+
+  /** Whether the last transcription ran on GPU or CPU when NPU was the model's first route. */
   @Volatile var fellBack = false
     private set
 
@@ -83,45 +131,124 @@ internal class Session(
   /** Where the model in memory runs: "NPU", "GPU" or "CPU" ("CPU" before any model loads). */
   val processor: String get() = lib?.processor ?: "CPU"
 
-  /** Loads [pin]'s model from [file] when it isn't the one loaded. A model that fell back after a failed NPU
-   * transcription loads on the NPU again unless [allowNpu] is false (staying on fallback for the rest of one streaming
-   * dictation). */
-  fun ensure(pin: ModelPin, file: () -> File?, allowNpu: Boolean = true): SpeechLib {
+  /** Detailed route name of the model in memory (e.g. "NPU+Vulkan", "GPU+OpenCL", "CPU"). */
+  val routeName: String get() = lib?.routeName ?: "CPU"
+
+  /** Whether the currently loaded handle is on GPU/CPU when NPU was the first startup-eligible route. */
+  val currentFellBack: Boolean get() = handle != 0L && npuWasFirst && lib?.processor != "NPU"
+
+  /** Why the currently loaded route is not the model's first startup-eligible route: `"load"`, `"transcribe"`, or null. */
+  val currentFallbackReason: String?
+    get() {
+      if (handle == 0L || lib == null || isOnInitialFirstRoute) return null
+      // The failure that took the first route away wins over a later one on the way down.
+      if (firstRouteUsesVulkan) vulkanDisabledReason?.let { return it.label }
+      return when (fallbackKind) {
+        FallbackKind.TRANSCRIBE -> "transcribe"
+        FallbackKind.LOAD -> "load"
+        FallbackKind.NONE -> vulkanDisabledReason?.label
+      }
+    }
+
+  private fun isVulkanBlocked(): Boolean = vulkanDisabled || vulkanGuard()?.isDisabled() == true
+  private fun isRouteAllowed(engine: SpeechLib): Boolean = !engine.usesVulkan || !isVulkanBlocked()
+
+  private fun disableVulkan(reason: FallbackKind) {
+    vulkanDisabled = true
+    if (vulkanDisabledReason == null) {
+      vulkanDisabledReason = reason
+    }
+  }
+
+  /** Whether [pin] is already loaded on an allowed route and [ensure] will reuse it without reloading. */
+  fun isLoadedAndReusable(pin: ModelPin, sameDictation: Boolean = false): Boolean {
+    val cur = lib ?: return false
+    return handle != 0L && loaded == pin && isRouteAllowed(cur) && (sameDictation || fallbackKind != FallbackKind.TRANSCRIBE)
+  }
+
+  /** Whether [pin]'s currently loaded handle still requires a warm-up clip. */
+  fun needsWarmUpNow(pin: ModelPin): Boolean {
+    val cur = lib ?: return false
+    return handle != 0L && loaded == pin && cur.needsWarmUp && !warmedUp
+  }
+
+  /**
+   * Loads [pin]'s model from [file] when it isn't the one loaded. A model on a transcribe fallback reloads from the
+   * first allowed route at the start of a new dictation ([sameDictation] == false), while staying on the fallback for
+   * remaining pieces of the same dictation ([sameDictation] == true). A load fallback stays until reload.
+   */
+  fun ensure(pin: ModelPin, file: () -> File?, sameDictation: Boolean = false): SpeechLib {
     lib?.let { cur ->
-      if (handle != 0L && loaded == pin) {
-        val reuseAllowed = (allowNpu || cur.processor != "NPU") && (!allowNpu || npuFallback != NpuFallback.TRANSCRIBE)
+      if (handle != 0L && loaded == pin && isRouteAllowed(cur)) {
+        val reuseAllowed = sameDictation || fallbackKind != FallbackKind.TRANSCRIBE
         if (reuseAllowed) return cur
       }
     }
     val model = file() ?: throw EngineError("noModel", "The speech model isn't on this phone")
     free()
-    return loadPlain(pin, model, System.nanoTime(), allowNpu = allowNpu)
+    val routes = engines(pin)
+    return loadFrom(pin, model, routes, startIndex = 0, started = System.nanoTime())!!
   }
 
-  private fun loadPlain(
+  private fun loadFrom(
     pin: ModelPin,
     model: File,
+    routes: List<SpeechLib>,
+    startIndex: Int,
     started: Long,
-    allowNpu: Boolean = true,
-    fallbackState: NpuFallback? = null,
-  ): SpeechLib {
+    priorFallback: FallbackKind? = null,
+    isCancelled: () -> Boolean = { false },
+  ): SpeechLib? {
+    val guardDisabledAtStart = vulkanGuard()?.isDisabled() == true
+    val firstEligibleIdx = routes.indexOfFirst { !(it.usesVulkan && guardDisabledAtStart) }
     var tried: SpeechLib? = null
-    var npuLoadFailed = false
-    for (engine in engines(pin)) {
-      if (!allowNpu && engine.processor == "NPU") continue
-      tried = engine
-      handle = engine.load(model.path, threads())
-      if (handle != 0L) {
-        npuFallback = fallbackState ?: if (npuLoadFailed) NpuFallback.LOAD else NpuFallback.NONE
-        warmedUp = false
-        return loadedOn(engine, pin, started, fellBackFromNpu = npuFallback != NpuFallback.NONE)
+    var loadFailedEarlierAllowed = false
+    for (idx in startIndex until routes.size) {
+      if (isCancelled()) return null
+      val engine = routes[idx]
+      if (!isRouteAllowed(engine)) continue
+      if (engine.usesVulkan) {
+        val guard = vulkanGuard()
+        if (guard != null && !guard.beforeVulkanTry()) {
+          // Disabled from startup crash guard (not a runtime failure in this process): leave vulkanDisabledReason null.
+          vulkanDisabled = true
+          continue
+        }
       }
-      if (engine.processor == "NPU") {
-        npuLoadFailed = true
-        log("${pin.id}: Hexagon NPU couldn't load; falling back")
+      tried = engine
+      val h = engine.load(model.path, threads())
+      if (h != 0L) {
+        handle = h
+        loadedRouteIndex = idx
+        npuWasFirst = firstEligibleIdx >= 0 && routes[firstEligibleIdx].processor == "NPU"
+        isOnInitialFirstRoute = (idx == firstEligibleIdx)
+        firstRouteUsesVulkan = firstEligibleIdx >= 0 && routes[firstEligibleIdx].usesVulkan
+        fallbackKind = when {
+          priorFallback != null -> priorFallback
+          loadFailedEarlierAllowed -> FallbackKind.LOAD
+          else -> FallbackKind.NONE
+        }
+        warmedUp = false
+        val isFallback = fallbackKind != FallbackKind.NONE || (npuWasFirst && engine.processor != "NPU")
+        return loadedOn(engine, pin, started, isFallback)
+      }
+      val oom = runCatching { engine.outOfMemory() }.getOrDefault(false)
+      if (engine.usesVulkan) {
+        vulkanGuard()?.onVulkanCleanFailure()
+        if (!oom) {
+          disableVulkan(FallbackKind.LOAD)
+          log("${pin.id}: ${engine.routeName} couldn't load; disabling Vulkan and falling back")
+        } else {
+          loadFailedEarlierAllowed = true
+          log("${pin.id}: ${engine.routeName} couldn't load (out of memory); falling back")
+        }
+      } else {
+        loadFailedEarlierAllowed = true
+        log("${pin.id}: ${engine.routeName} couldn't load; falling back")
       }
     }
-    val oom = tried?.outOfMemory() == true
+    if (isCancelled()) return null
+    val oom = tried?.let { runCatching { it.outOfMemory() }.getOrDefault(false) } == true
     throw EngineError(if (oom) "memory" else "load", if (oom) "Not enough memory for the speech model" else "The speech model couldn't load")
   }
 
@@ -129,25 +256,27 @@ internal class Session(
     engine: SpeechLib,
     pin: ModelPin,
     started: Long,
-    fellBackFromNpu: Boolean,
+    isFallback: Boolean,
   ): SpeechLib {
     lib = engine
     loaded = pin
     loadMs = (System.nanoTime() - started) / 1_000_000
     log(
-      if (fellBackFromNpu) "${pin.id} fell back to the ${engine.processor}"
-      else "${pin.id} on the ${engine.processor}"
+      if (isFallback) "${pin.id} fell back to the ${engine.routeName}"
+      else "${pin.id} on the ${engine.routeName}"
     )
     return engine
   }
 
   /**
-   * Runs one short silent buffer ([MIN_PAD_SAMPLES], 1.1 s of zeros) through a freshly loaded NPU handle so the first
-   * real clip runs at steady speed.
-   * - No-op on CPU/GPU routes, if this load is already warm, or if [workWaiting] is true.
-   * - Uses its own job ID; never touches [fellBack], detected language, or results, and throws away any output text.
-   * - A genuine failure (not an abort) counts as an NPU load failure and falls back to GPU/CPU immediately.
-   * Returns true if the warm-up completed successfully.
+   * Runs one short silent buffer ([MIN_PAD_SAMPLES], 1.1 s of zeros) through a freshly loaded NPU or Vulkan handle so
+   * shader compilation and DSP setup happen before the first real clip.
+   * - No-op on CPU/OpenCL routes, if this load is already warm, or if [workWaiting] is true.
+   * - Uses its own negative job ID; never touches [fellBack], detected language, or results, and discards output text.
+   * - A genuine failure (not an abort) moves to the next allowed route (and marks Vulkan broken if it was a Vulkan
+   *   route), continuing to warm up if the fallback route also needs warm-up and no real work is waiting.
+   * - Updates [lastWarmUpMs] with the time spent inside warm-up runs (excluding fallback loads; 0 if none ran).
+   * Returns true if a warm-up completed successfully.
    */
   fun warmUp(
     pin: ModelPin,
@@ -155,50 +284,91 @@ internal class Session(
     workWaiting: () -> Boolean = { false },
     clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
   ): Boolean {
-    val engine = lib ?: return false
-    val activeHandle = handle
-    if (activeHandle == 0L || loaded != pin || engine.processor != "NPU" || warmedUp) return false
+    lastWarmUpMs = 0L
+    var totalWarmUpMs = 0L
+    while (true) {
+      val engine = lib ?: return false
+      val activeHandle = handle
+      if (activeHandle == 0L || loaded != pin || !engine.needsWarmUp || warmedUp) return false
 
-    val warmUpJob: Long
-    synchronized(abortLock) {
-      if (workWaiting()) return false
-      warmUpJob = warmUpJobs.decrementAndGet()
-      activeWarmUpJob = warmUpJob
-      warmUpAborted = false
-    }
-
-    val t0 = clockMs()
-    val pcm = directFloats(MIN_PAD_SAMPLES)
-    var aborted = false
-    val bytes = try {
-      engine.transcribe(activeHandle, pcm, MIN_PAD_SAMPLES, hints = null, job = warmUpJob, language = null)
-    } finally {
+      val warmUpJob: Long
       synchronized(abortLock) {
-        aborted = warmUpAborted
-        activeWarmUpJob = 0L
+        if (workWaiting()) return false
+        warmUpJob = warmUpJobs.decrementAndGet()
+        activeWarmUpJob = warmUpJob
         warmUpAborted = false
       }
-    }
-    val ms = maxOf(0L, clockMs() - t0)
 
-    if (bytes != null) {
-      warmedUp = true
-      log("warm-up: model=${pin.id} ms=$ms status=ok")
-      return true
+      val t0 = clockMs()
+      val pcm = directFloats(MIN_PAD_SAMPLES)
+      if (engine.usesVulkan) {
+        val guard = vulkanGuard()
+        if (guard != null && !guard.beforeVulkanTry()) {
+          synchronized(abortLock) {
+            activeWarmUpJob = 0L
+            warmUpAborted = false
+          }
+          return false
+        }
+      }
+      var aborted = false
+      val bytes = try {
+        engine.transcribe(activeHandle, pcm, MIN_PAD_SAMPLES, hints = null, job = warmUpJob, language = null)
+      } finally {
+        synchronized(abortLock) {
+          aborted = warmUpAborted
+          activeWarmUpJob = 0L
+          warmUpAborted = false
+        }
+      }
+      val ms = maxOf(0L, clockMs() - t0)
+      totalWarmUpMs += ms
+      lastWarmUpMs = totalWarmUpMs
+
+      if (bytes != null) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanSuccess()
+        warmedUp = true
+        log("warm-up: model=${pin.id} ms=$ms status=ok")
+        return true
+      }
+      if (aborted) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+        log("warm-up: model=${pin.id} ms=$ms status=aborted")
+        return false
+      }
+      val status = runCatching { engine.lastStatus() }.getOrDefault("failed")
+      log("warm-up: model=${pin.id} ms=$ms status=$status")
+      val failedIdx = loadedRouteIndex
+      val wasVulkan = engine.usesVulkan
+      if (wasVulkan) {
+        vulkanGuard()?.onVulkanCleanFailure()
+        disableVulkan(FallbackKind.LOAD)
+      }
+      free()
+      val routes = engines(pin)
+      val nextStart = failedIdx + 1
+      val hasNext = (nextStart until routes.size).any { isRouteAllowed(routes[it]) }
+      if (!hasNext) return false
+      val model = file() ?: return false
+      val nextEngine = runCatching {
+        loadFrom(
+          pin = pin,
+          model = model,
+          routes = routes,
+          startIndex = nextStart,
+          started = System.nanoTime(),
+          priorFallback = if (wasVulkan) null else FallbackKind.LOAD,
+        )
+      }.getOrNull() ?: return false
+      if (!nextEngine.needsWarmUp || workWaiting()) return false
     }
-    if (aborted) {
-      log("warm-up: model=${pin.id} ms=$ms status=aborted")
-      return false
-    }
-    val status = engine.lastStatus()
-    log("warm-up: model=${pin.id} ms=$ms status=$status")
-    free()
-    val model = file() ?: return false
-    runCatching { loadPlain(pin, model, System.nanoTime(), allowNpu = false, fallbackState = NpuFallback.LOAD) }
-    return false
   }
 
-  /** One piece's text, timings and detected language, or null when [job] stopped being [current] (cancelled or replaced). */
+  /**
+   * One piece's text, timings, detected language, and route metadata, or null when [job] stopped being [current]
+   * (cancelled or replaced). Walks remaining allowed routes on failure and runs the SAME audio again; throws only
+   * when the last allowed route fails.
+   */
   fun transcribePiece(
     pin: ModelPin,
     file: () -> File?,
@@ -207,38 +377,84 @@ internal class Session(
     language: String?,
     job: Long,
     current: () -> Long,
-    allowNpu: Boolean = true,
+    sameDictation: Boolean = false,
   ): PieceResult? {
     fellBack = false
-    var engine = ensure(pin, file, allowNpu)
-    if (current() != job) return null // cancelled while the model loaded
-    var bytes = engine.transcribe(handle, pcm, pcm.capacity(), if (pin.prompt) hints?.toByteArray(Charsets.UTF_8) else null, job, language)
-    if (current() != job) return null
-    if (bytes == null && engine.processor == "NPU") {
-      // Hexagon NPU failed during transcription: retry the same piece on GPU/CPU so the user never loses text,
-      // stay on fallback for the rest of this dictation, and try the NPU again on the next dictation.
-      log("${pin.id}: transcription failed on the NPU (${engine.lastStatus()}); falling back for this recording")
+    var engine = ensure(pin, file, sameDictation)
+    if (current() != job) {
+      if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+      return null // cancelled while the model loaded
+    }
+    val routes = engines(pin)
+    var currentIdx = loadedRouteIndex
+    var nonVulkanTranscribeFailed = (fallbackKind == FallbackKind.TRANSCRIBE)
+    val hintBytes = if (pin.prompt) hints?.toByteArray(Charsets.UTF_8) else null
+
+    while (true) {
+      if (engine.usesVulkan) {
+        vulkanGuard()?.beforeVulkanTry()
+      }
+      val bytes = engine.transcribe(handle, pcm, pcm.capacity(), hintBytes, job, language)
+      if (current() != job) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+        return null
+      }
+      if (bytes != null) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanSuccess()
+        if (engine.needsWarmUp) warmedUp = true
+        fellBack = currentFellBack
+        return PieceResult(
+          text = bytes.toString(Charsets.UTF_8),
+          encMs = engine.lastEncMs(),
+          decMs = engine.lastDecMs(),
+          language = engine.lastDetectedLanguage(),
+          processor = engine.processor,
+          route = engine.routeName,
+          fallbackReason = currentFallbackReason,
+        )
+      }
+
+      val status = runCatching { engine.lastStatus() }.getOrDefault("failed")
+      if (engine.usesVulkan) {
+        vulkanGuard()?.onVulkanCleanFailure()
+        disableVulkan(FallbackKind.TRANSCRIBE)
+      } else {
+        nonVulkanTranscribeFailed = true
+      }
+
+      val nextStart = currentIdx + 1
+      val hasNext = (nextStart until routes.size).any { isRouteAllowed(routes[it]) }
+      if (!hasNext) {
+        free()
+        log("transcription failed on the ${engine.routeName} ($status); the model loads again next time")
+        throw EngineError("failed", "Transcription failed ($status)")
+      }
+
+      log("${pin.id}: transcription failed on the ${engine.routeName} ($status); falling back")
       free()
+      if (current() != job) return null
       val model = file() ?: throw EngineError("noModel", "The speech model isn't on this phone")
-      engine = loadPlain(pin, model, System.nanoTime(), allowNpu = false, fallbackState = NpuFallback.TRANSCRIBE)
-      if (current() != job) return null
-      bytes = engine.transcribe(handle, pcm, pcm.capacity(), if (pin.prompt) hints?.toByteArray(Charsets.UTF_8) else null, job, language)
-      if (current() != job) return null
+      val nextEngine = loadFrom(
+        pin = pin,
+        model = model,
+        routes = routes,
+        startIndex = nextStart,
+        started = System.nanoTime(),
+        priorFallback = if (nonVulkanTranscribeFailed) FallbackKind.TRANSCRIBE else null,
+        isCancelled = { current() != job },
+      ) ?: return null
+      if (current() != job) {
+        if (nextEngine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+        return null
+      }
+      engine = nextEngine
+      currentIdx = loadedRouteIndex
     }
-    fellBack = npuFallback != NpuFallback.NONE
-    if (bytes != null) {
-      if (engine.processor == "NPU") warmedUp = true
-      return PieceResult(bytes.toString(Charsets.UTF_8), engine.lastEncMs(), engine.lastDecMs(), engine.lastDetectedLanguage(), processor)
-    }
-    val status = engine.lastStatus()
-    free()
-    log("transcription failed on the ${engine.processor} ($status); the model loads again next time")
-    throw EngineError("failed", "Transcription failed ($status)")
   }
 
   /** The text heard in [pcm], or null when [job] stopped being [current] (cancelled or replaced). */
   fun transcribe(pin: ModelPin, file: () -> File?, pcm: FloatBuffer, hints: String?, job: Long, current: () -> Long): String? =
-    transcribePiece(pin, file, pcm, hints, language = null, job = job, current = current, allowNpu = true)?.text
+    transcribePiece(pin, file, pcm, hints, language = null, job = job, current = current, sameDictation = false)?.text
 
   /** Aborts a running warm-up without touching the native canceller when no warm-up is executing. */
   fun abortWarmUp() {
@@ -246,7 +462,7 @@ internal class Session(
       val warm = activeWarmUpJob
       if (warm != 0L) {
         warmUpAborted = true
-        lib?.abort(warm)
+        runCatching { lib?.abort(warm) }
       }
     }
   }
@@ -257,9 +473,9 @@ internal class Session(
       val warm = activeWarmUpJob
       if (warm != 0L) {
         warmUpAborted = true
-        lib?.abort(warm)
+        runCatching { lib?.abort(warm) }
       } else if (job != 0L) {
-        lib?.abort(job)
+        runCatching { lib?.abort(job) }
       }
     }
   }
@@ -267,28 +483,38 @@ internal class Session(
   /** Frees the model, if one is loaded. */
   fun free() {
     val engine = lib
-    if (engine != null && handle != 0L) engine.free(handle)
+    if (engine != null && handle != 0L) {
+      engine.free(handle)
+      if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+    }
     handle = 0L
     lib = null
     loaded = null
-    npuFallback = NpuFallback.NONE
+    loadedRouteIndex = -1
+    npuWasFirst = false
+    isOnInitialFirstRoute = true
+    fallbackKind = FallbackKind.NONE
     warmedUp = false
   }
 }
 
-/** Assembled output of one streaming (or single-piece) dictation. */
+/** Assembled output of one streaming (or single-piece) dictation, with route metadata captured on the worker thread. */
 internal class StreamSummary(
   val text: String,
   val pieces: Int,
   val totalMs: Long,
   val fellBack: Boolean,
+  val processor: String,
+  val route: String,
+  val fallbackReason: String?,
 )
 
 /**
  * Coordinates pieces of one dictation on [session]'s single worker thread: carries detected language from piece 0 to
- * later pieces where the engine reports one (Whisper), keeps hints on every piece, merges pieces across pauses and
- * overlap cuts, keeps an NPU fallback sticky for the rest of the dictation without losing or duplicating pieces,
- * and logs per-piece and per-dictation timings to [log] (never spoken words).
+ * later pieces where the engine reports one (Whisper), or applies an explicit [initialLanguage] to every piece, keeps
+ * hints on every piece, merges pieces across pauses and overlap cuts, keeps any mid-dictation fallback sticky for the
+ * rest of the dictation without losing or duplicating pieces, and logs per-piece and per-dictation timings to [log]
+ * (never spoken words).
  */
 internal class StreamRunner(
   private val session: Session,
@@ -300,12 +526,17 @@ internal class StreamRunner(
   private val clockMs: () -> Long,
   private val log: (String) -> Unit,
   private val pathLabel: String = "stream",
+  initialLanguage: String? = null,
 ) {
   private var assembled = ""
-  private var lockedLanguage: String? = null
+  private var lockedLanguage: String? = normalizeLanguage(initialLanguage)
   private var pieces = 0
   private var totalComputeMs = 0L
+  private var startedRun = false
   private var fellBackInRun = false
+  private var lastProcessor: String? = null
+  private var lastRoute: String? = null
+  private var lastFallbackReason: String? = null
   private var failed: Throwable? = null
 
   /** Transcribes one piece; returns false when cancelled or after a prior failure. */
@@ -320,8 +551,10 @@ internal class StreamRunner(
     }
     val t0 = clockMs()
     val queuedMs = if (queuedAtMs >= 0) maxOf(0L, t0 - queuedAtMs) else -1L
+    val sameDictation = startedRun
+    startedRun = true
     val result = try {
-      session.transcribePiece(pin, file, piece.pcm, hints, lockedLanguage, job, current, allowNpu = !fellBackInRun)
+      session.transcribePiece(pin, file, piece.pcm, hints, lockedLanguage, job, current, sameDictation = sameDictation)
     } catch (e: Throwable) {
       failed = e
       log("piece ${piece.index} failed: ${e.message}; later pieces of this dictation are skipped")
@@ -332,6 +565,9 @@ internal class StreamRunner(
     }
     val wallMs = clockMs() - t0
     if (session.fellBack) fellBackInRun = true
+    lastProcessor = result.processor
+    lastRoute = result.route
+    lastFallbackReason = result.fallbackReason
     if (lockedLanguage == null && !result.language.isNullOrBlank()) {
       lockedLanguage = result.language
     }
@@ -376,6 +612,9 @@ internal class StreamRunner(
     val waitMs = waitAfterStopMs()
     val audioS = String.format(Locale.US, "%.2f", audioMs / 1000.0)
     log("dictation: model=${pin.id} path=$pathLabel audio=${audioS}s pieces=$pieces wait_after_stop_ms=$waitMs total_ms=$totalComputeMs load_wait_ms=$loadWaitMs fell_back=$fellBackInRun")
-    return StreamSummary(assembled, pieces, totalComputeMs, fellBackInRun)
+    val proc = lastProcessor ?: session.processor
+    val route = lastRoute ?: session.routeName
+    val reason = if (lastRoute != null) lastFallbackReason else session.currentFallbackReason
+    return StreamSummary(assembled, pieces, totalComputeMs, fellBackInRun, proc, route, reason)
   }
 }

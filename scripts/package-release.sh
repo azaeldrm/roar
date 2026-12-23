@@ -25,7 +25,7 @@ Packages prebuilt Roar release artifacts (no native compilation), validates all
 archives by re-reading them after packing, and writes SHA256SUMS.txt.
 
 Required options:
-  --version <ver>       Release version label (e.g. v0.1.0 or 0.1.0; valid semver
+  --version <ver>       Release version label (e.g. v0.2.0 or 0.2.0; valid semver
                         after stripping at most one leading 'v')
   --aar <path>          Path to prebuilt Android release AAR
   --maven-zip <path>    Path to prebuilt local Maven repository zip
@@ -235,6 +235,7 @@ import zipfile
 aar_path, out_root = sys.argv[1], sys.argv[2]
 mapping = [
     ("jni/arm64-v8a/libroar.so", "lib/arm64-v8a/libroar.so", 0o755),
+    ("jni/arm64-v8a/libroar_vulkan.so", "lib/arm64-v8a/libroar_vulkan.so", 0o755),
     ("jni/arm64-v8a/libroar_opencl.so", "lib/arm64-v8a/libroar_opencl.so", 0o755),
     ("jni/arm64-v8a/libroar_hexagon.so", "lib/arm64-v8a/libroar_hexagon.so", 0o755),
     ("jni/x86_64/libroar.so", "lib/x86_64/libroar.so", 0o755),
@@ -276,8 +277,9 @@ Minimum Android API level: minSdk 31 (Android 12)
 Contents
 --------
   lib/arm64-v8a/libroar.so          ELF64 AArch64 C ABI CPU engine + JNI (Core, SpeechCpu)
-  lib/arm64-v8a/libroar_opencl.so   ELF64 AArch64 JNI library for Adreno OpenCL GPU (SpeechOpencl)
-  lib/arm64-v8a/libroar_hexagon.so  ELF64 AArch64 JNI library for Hexagon HTP NPU (SpeechHexagon)
+  lib/arm64-v8a/libroar_vulkan.so   ELF64 AArch64 C ABI Vulkan GPU + CPU engine + JNI (SpeechVulkan)
+  lib/arm64-v8a/libroar_opencl.so   ELF64 AArch64 JNI-only library for Adreno OpenCL GPU (SpeechOpencl)
+  lib/arm64-v8a/libroar_hexagon.so  ELF64 AArch64 C ABI Hexagon v75 NPU + Vulkan GPU + CPU engine + JNI (SpeechHexagon)
   lib/x86_64/libroar.so             ELF64 x86-64 C ABI CPU engine + JNI (Android emulators)
   dsp/libggml-htp-v75.so            ELF32 Hexagon v75 DSP library (assets/dsp/, never jniLibs)
   dsp/libggml-htp-v75.so.sha256     SHA-256 checksum for dsp/libggml-htp-v75.so
@@ -287,28 +289,98 @@ Contents
   LICENSES.md                       Full third-party license texts
   README-native.txt                 This file
 
-Library Roles
--------------
-  - libroar.so exports every roar_* function declared in include/roar.h and carries
-    the CPU speech-to-text engine for C/C++ callers (along with JNI entry points).
-  - libroar_opencl.so and libroar_hexagon.so export only JNI entry points for Roar's
-    Kotlin/Android API (SpeechOpencl / SpeechHexagon). For OpenCL GPU or Hexagon NPU
-    acceleration on Android, use the Kotlin/Maven AAR or the Expo package.
+Which Library to Link (Link Exactly ONE)
+----------------------------------------
+Three libraries export the full roar_* C ABI declared in include/roar.h (with
+internal symbol binding via -Bsymbolic). Link EXACTLY ONE of them into your
+binary — do not link two roar_* libraries together:
+
+  1. lib/<abi>/libroar.so (arm64-v8a, x86_64) — CPU engine.
+     Needs: only standard Android NDK libraries (libandroid.so, liblog.so,
+     libm.so, libdl.so, libc.so).
+
+  2. lib/arm64-v8a/libroar_vulkan.so — Vulkan GPU + CPU engine.
+     Needs: Android's system libvulkan.so (public NDK library; no
+     <uses-native-library> needed, and NEVER package libvulkan.so). Set
+     ep.pipeline_cache_dir to a writable app cache folder so warm loads reuse
+     compiled Vulkan pipelines.
+
+  3. lib/arm64-v8a/libroar_hexagon.so — Hexagon v75 NPU + Vulkan GPU + CPU
+     engine (no OpenCL).
+     Needs:
+       - Android's system libvulkan.so (never packaged)
+       - The device's libcdsprpc.so: declare
+         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+         in AndroidManifest.xml (never package libcdsprpc.so)
+       - dsp/libggml-htp-v75.so extracted to an app-private directory (never in
+         jniLibs/, verified against dsp/libggml-htp-v75.so.sha256) and passed
+         in ep.dsp_lib_dir
+       - ep.pipeline_cache_dir set to a writable app cache folder
+
+  Note: lib/arm64-v8a/libroar_opencl.so exports only JNI symbols (SpeechOpencl)
+  for Roar's Kotlin/Android API and cannot be linked from C/C++.
 
 Linking from C / C++ (CMake)
 ----------------------------
-Extract this archive into a directory of your choice (for example ROAR_NATIVE_DIR)
-and import libroar.so in CMake:
+Extract this archive into a directory (for example ROAR_NATIVE_DIR) and import
+EXACTLY ONE library (for example libroar_vulkan.so or libroar_hexagon.so on
+arm64-v8a, and libroar.so on x86_64):
+
+  if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(ROAR_LIB "\${ROAR_NATIVE_DIR}/lib/arm64-v8a/libroar_vulkan.so")
+    # Or libroar_hexagon.so (NPU + Vulkan + CPU) or libroar.so (CPU only).
+  else()
+    set(ROAR_LIB "\${ROAR_NATIVE_DIR}/lib/\${ANDROID_ABI}/libroar.so")
+  endif()
 
   add_library(roar SHARED IMPORTED)
   set_target_properties(roar PROPERTIES
-    IMPORTED_LOCATION "\${ROAR_NATIVE_DIR}/lib/\${ANDROID_ABI}/libroar.so"
+    IMPORTED_LOCATION "\${ROAR_LIB}"
     INTERFACE_INCLUDE_DIRECTORIES "\${ROAR_NATIVE_DIR}/include"
   )
   target_link_libraries(your_target PRIVATE roar)
 
-Package lib/\${ANDROID_ABI}/libroar.so in your APK's jniLibs/\${ANDROID_ABI}/ and
-require minSdk 31 or higher. Do NOT place dsp/libggml-htp-v75.so inside jniLibs/.
+Package that single chosen library in your APK's jniLibs/\${ANDROID_ABI}/ and
+require minSdk 31 or higher. Do NOT place dsp/libggml-htp-v75.so inside jniLibs/
+and do NOT package libvulkan.so, libOpenCL.so, or libcdsprpc.so.
+
+C Example (Vulkan and Hexagon)
+------------------------------
+  #include "roar.h"
+  #include <stdio.h>
+
+  int transcribe_pcm(const char *model_path, const char *cache_dir,
+                     const char *dsp_dir, const float *samples, size_t count) {
+    roar_engine_params ep;
+    roar_engine_params_init(&ep);
+    ep.model_path = model_path;
+    ep.threads = 4;
+    ep.pipeline_cache_dir = cache_dir; /* persistent VkPipelineCache dir */
+
+    /* Vulkan GPU (link libroar_vulkan.so): */
+    ep.backend = ROAR_BACKEND_VULKAN;
+
+    /* Or Hexagon v75 NPU encoder + Vulkan GPU decoder (link libroar_hexagon.so): */
+    /* ep.backend = ROAR_BACKEND_HEXAGON;                                         */
+    /* ep.decoder_backend = ROAR_BACKEND_VULKAN;                                  */
+    /* ep.dsp_lib_dir = dsp_dir;                                                  */
+    /* Or use ep.backend = ROAR_BACKEND_AUTO to try Hexagon -> GPU -> CPU.        */
+
+    roar_engine *engine = NULL;
+    const char *detail = NULL;
+    if (roar_engine_load(&ep, &engine, &detail) != ROAR_OK) {
+      fprintf(stderr, "roar load failed: %s\n", detail ? detail : "unknown");
+      return 1;
+    }
+
+    roar_result *result = NULL;
+    if (roar_transcribe_long(engine, samples, count, 1, NULL, &result) == ROAR_OK) {
+      puts(roar_result_text(result));
+    }
+    roar_result_free(result);
+    roar_engine_free(engine);
+    return 0;
+  }
 
 Using with a Local Roar Android/Expo Checkout (-ProarPrebuiltDir)
 -----------------------------------------------------------------
@@ -501,6 +573,7 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"(^|/)[^/]*snpe[^/]*$", re.IGNORECASE),
     re.compile(r"(^|/)[^/]*litert[^/]*$", re.IGNORECASE),
     re.compile(r"hexagon[-_]?sdk", re.IGNORECASE),
+    re.compile(r"(^|/)libvulkan\.so$", re.IGNORECASE),
     re.compile(r"(^|/)libOpenCL\.so$", re.IGNORECASE),
     re.compile(r"(^|/)lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE),
     re.compile(r"(^|/)libc\+\+_shared\.so$", re.IGNORECASE),
@@ -559,6 +632,7 @@ def check_no_build_paths(label: str, data: bytes):
 # Validate native tarball.
 expected_native_files = {
     "lib/arm64-v8a/libroar.so",
+    "lib/arm64-v8a/libroar_vulkan.so",
     "lib/arm64-v8a/libroar_opencl.so",
     "lib/arm64-v8a/libroar_hexagon.so",
     "lib/x86_64/libroar.so",
@@ -596,6 +670,7 @@ if extra_native:
 if not missing_native:
     for lib, mach in (
         ("lib/arm64-v8a/libroar.so", 183),
+        ("lib/arm64-v8a/libroar_vulkan.so", 183),
         ("lib/arm64-v8a/libroar_opencl.so", 183),
         ("lib/arm64-v8a/libroar_hexagon.so", 183),
         ("lib/x86_64/libroar.so", 62),
@@ -668,6 +743,7 @@ if "package/package.json" in npm_files:
 # Check prebuilt files in npm tarball match the AAR's extracted files byte-for-byte.
 prebuilt_rels = [
     "lib/arm64-v8a/libroar.so",
+    "lib/arm64-v8a/libroar_vulkan.so",
     "lib/arm64-v8a/libroar_opencl.so",
     "lib/arm64-v8a/libroar_hexagon.so",
     "lib/x86_64/libroar.so",

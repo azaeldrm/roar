@@ -18,7 +18,7 @@ import javax.net.ssl.HttpsURLConnection
  * One speech model on this phone: thin Android adapter over [ModelDownload] wiring `noBackupFilesDir`,
  * `SharedPreferences`, `ConnectivityManager`, `ActivityLifecycleCallbacks`, and `HttpsURLConnection`.
  */
-internal class ModelStore(private val pin: ModelPin, context: Context) {
+internal class ModelStore(private val pin: ModelPin, context: Context) : ManagedModelStore {
   private val app = context.applicationContext
   /** The person's choice to download on mobile data, kept until the file is installed or deleted, so a download that
    * resumes later doesn't wait for Wi-Fi again. */
@@ -26,19 +26,21 @@ internal class ModelStore(private val pin: ModelPin, context: Context) {
 
   private val core = ModelDownload(pin, AndroidDownloadHost())
 
-  val state: DownloadState get() = core.state
-  var onChange: ((DownloadState) -> Unit)?
+  override val state: DownloadState get() = core.state
+  override var onChange: ((DownloadState) -> Unit)?
     get() = core.onChange
     set(value) { core.onChange = value }
 
-  fun installed(): File? = core.installed()
-  fun bytes(): Long = core.bytes()
-  fun verified(): File? = core.verified()
-  fun delete() = core.delete()
-  fun refresh() = core.refresh()
-  fun download(mobileData: Boolean = false) = core.download(mobileData)
-  fun resumeIfWaiting() = core.resumeIfWaiting()
-  fun close() = core.close()
+  override fun installed(): File? = core.installed()
+  override fun bytes(): Long = core.bytes()
+  override fun size(): Long = core.size()
+  override fun verified(): File? = core.verified()
+  override fun delete() = core.delete()
+  override fun refresh() = core.refresh()
+  override fun setMirror(url: String?) = core.setMirror(url)
+  override fun download(mobileData: Boolean, url: String?) = core.download(mobileData, url)
+  override fun resumeIfWaiting() = core.resumeIfWaiting()
+  override fun close() = core.close()
 
   private fun choices() = app.getSharedPreferences("roar-voice", Context.MODE_PRIVATE)
 

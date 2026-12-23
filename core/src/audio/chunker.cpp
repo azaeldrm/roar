@@ -521,9 +521,10 @@ std::string Chunker::describe() const {
 
 SplitPieces split_offline(const float *samples, size_t count, bool strict) {
   SplitPieces out;
+  if (count == 0) return out;  // nothing to transcribe
   if (count <= static_cast<size_t>(kMaxPieceSamples)) {
-    roar_piece p{0, 0, static_cast<int32_t>(count), 0, ROAR_CUT_STOP};
-    out.push({p, samples, count});
+    const int32_t end = static_cast<int32_t>(count);
+    add_float_slice(out, roar_piece{0, 0, end, 0, ROAR_CUT_STOP}, samples, count, 0, end);
     return out;
   }
 

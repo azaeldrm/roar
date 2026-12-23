@@ -30,9 +30,11 @@
 extern "C" {
 #endif
 
+/* Breaking ABI revision count. Backward-compatible additions (new enum values, appended struct fields behind
+ * struct_size, and new functions) do not increment ROAR_ABI_VERSION. */
 #define ROAR_ABI_VERSION 2
 #define ROAR_SAMPLE_RATE 16000
-/* Shortest buffer given to a model (1.1 s): shorter pieces are padded with zeros after the speech. */
+/* Shortest piece (1.1 s): roar_split and roar_piece_samples pad shorter ones with zeros after the speech. */
 #define ROAR_MIN_PIECE_SAMPLES 17600
 /* Longest single piece (30 s): longer recordings are split, or Whisper drops sentences. */
 #define ROAR_MAX_PIECE_SAMPLES 480000
@@ -74,12 +76,18 @@ typedef struct roar_model_info {
     int32_t strict;         /* needs a stretch of speech: it makes words up on silence */
     int32_t npu;            /* encoder runs on Hexagon where there is one */
     int32_t npu_decoder;    /* roar_backend of the decoder when running on Hexagon */
+    int32_t gpu_backend;    /* roar_backend used on GPU without NPU (ROAR_BACKEND_OPENCL or ROAR_BACKEND_VULKAN) */
 } roar_model_info;
 /* The catalog's GGUF files, in models.json order. */
 ROAR_API int32_t roar_model_count(void);
 ROAR_API roar_status roar_model_at(int32_t index, roar_model_info *out);
 ROAR_API roar_status roar_model_find(const char *id, roar_model_info *out);
+/* The unsized roar_model_info_init symbol initializes only the v0.1.0 struct prefix so binaries compiled against
+ * v0.1.0 never overflow. C/C++ callers get the full struct through the macro below; FFI callers targeting v0.2+
+ * should call roar_model_info_init_sized(info, sizeof(roar_model_info)) directly. */
 ROAR_API void roar_model_info_init(roar_model_info *info);
+ROAR_API void roar_model_info_init_sized(roar_model_info *info, size_t struct_size);
+#define roar_model_info_init(p) roar_model_info_init_sized((p), sizeof(roar_model_info))
 
 /* ---- WAV ---- */
 /* Samples in a 16 kHz mono WAV (16-bit PCM or 32-bit float), or -1 with the reason in error (may be NULL). */
@@ -164,7 +172,8 @@ ROAR_API roar_status roar_pcm16_to_float(const int16_t *pcm, int32_t start, int3
 
 /* ---- Splitting a finished recording ---- */
 typedef struct roar_pieces roar_pieces;
-/* Pieces of at most 30 s: one when the recording is that short, else cut as live audio is. A piece's audio may point into
+/* Pieces of at most 30 s: none for an empty recording, one when it is that short, else cut as live audio is. A piece under
+ * ROAR_MIN_PIECE_SAMPLES is padded with zeros, so its audio can be longer than end - start. A piece's audio may point into
  * samples, so keep samples until roar_pieces_free. */
 ROAR_API roar_status roar_split(const float *samples, size_t count, int32_t strict, roar_pieces **out);
 ROAR_API int32_t roar_pieces_count(const roar_pieces *pieces);
@@ -189,24 +198,37 @@ ROAR_API void roar_canceller_free(roar_canceller *canceller);
 /* ---- Engine ---- */
 typedef enum roar_backend {
     ROAR_BACKEND_CPU = 0,
-    ROAR_BACKEND_GPU = 1,
-    ROAR_BACKEND_HEXAGON = 2
+    ROAR_BACKEND_GPU = 1,     /* first hardware GPU found */
+    ROAR_BACKEND_HEXAGON = 2,
+    ROAR_BACKEND_OPENCL = 3,
+    ROAR_BACKEND_VULKAN = 4,
+    ROAR_BACKEND_AUTO = 5     /* tries Hexagon+GPU decoder, Hexagon+CPU decoder, GPU, then CPU */
 } roar_backend;
 
 typedef struct roar_engine_params {
     size_t struct_size;
     const char *model_path;
-    int32_t backend;         /* ROAR_BACKEND_GPU/HEXAGON fail with ROAR_ERR_BACKEND when that device isn't there */
-    int32_t threads;         /* 1 to 8 */
-    int32_t decoder_backend; /* ROAR_BACKEND_CPU or ROAR_BACKEND_GPU when backend is ROAR_BACKEND_HEXAGON */
-    const char *dsp_lib_dir; /* directory holding libggml-htp-v*.so; NULL falls back to env */
+    int32_t backend;                /* ROAR_BACKEND_GPU/HEXAGON/OPENCL/VULKAN fail with ROAR_ERR_BACKEND if absent */
+    int32_t threads;                /* 1 to 8 */
+    int32_t decoder_backend;        /* CPU, GPU, VULKAN, OPENCL, or AUTO (GPU if present, else CPU) for HEXAGON */
+    const char *dsp_lib_dir;        /* directory holding libggml-htp-v*.so; NULL falls back to env */
+    const char *pipeline_cache_dir; /* directory for Vulkan pipeline cache; NULL uses env; first Vulkan load in process only */
+    int32_t low_priority;           /* non-zero requests low Vulkan GPU queue priority; first Vulkan load in process only */
 } roar_engine_params;
+/* The unsized roar_engine_params_init symbol initializes only the v0.1.0 struct prefix so binaries compiled against
+ * v0.1.0 never overflow. C/C++ callers get the full struct through the macro below; FFI callers targeting v0.2+
+ * should call roar_engine_params_init_sized(params, sizeof(roar_engine_params)) directly. */
 ROAR_API void roar_engine_params_init(roar_engine_params *params);
+ROAR_API void roar_engine_params_init_sized(roar_engine_params *params, size_t struct_size);
+#define roar_engine_params_init(p) roar_engine_params_init_sized((p), sizeof(roar_engine_params))
 
 typedef struct roar_engine roar_engine;
 /* detail (may be NULL) receives the engine's own name for what happened; it lives as long as the library. */
 ROAR_API roar_status roar_engine_load(const roar_engine_params *params, roar_engine **out, const char **detail);
 ROAR_API void roar_engine_free(roar_engine *engine);
+/* Backend actually loaded for the engine's encoder and decoder (ROAR_BACKEND_CPU when engine is NULL). */
+ROAR_API roar_backend roar_engine_backend(const roar_engine *engine);
+ROAR_API roar_backend roar_engine_decoder_backend(const roar_engine *engine);
 
 typedef struct roar_run_params {
     size_t struct_size;
@@ -228,7 +250,8 @@ ROAR_API roar_status roar_transcribe_long(roar_engine *engine, const float *samp
 
 /* These live as long as the result. */
 ROAR_API const char *roar_result_text(const roar_result *result);     /* NULL when it failed or was cancelled */
-ROAR_API const char *roar_result_language(const roar_result *result); /* NULL when the model reports none */
+/* The language detected, or the one passed in roar_run_params when the model used it; NULL when neither. */
+ROAR_API const char *roar_result_language(const roar_result *result);
 ROAR_API const char *roar_result_detail(const roar_result *result);   /* how it ended, by the engine's name for it */
 ROAR_API roar_timings roar_result_timings(const roar_result *result);
 ROAR_API void roar_result_free(roar_result *result);

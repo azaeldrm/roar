@@ -139,6 +139,7 @@ function defaultEntries() {
   const dsp = makeHexagonElf(164);
   return [
     { name: "lib/arm64-v8a/libroar.so", data: makeElf64() },
+    { name: "lib/arm64-v8a/libroar_vulkan.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libroar_opencl.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libroar_hexagon.so", data: makeElf64() },
     { name: "lib/x86_64/libroar.so", data: makeElf64({ eMachine: 62 }) },
@@ -178,7 +179,12 @@ test("passes on a valid --no-hexagon APK", () => {
 });
 
 test("fails when a required arm64 library is missing", () => {
-  for (const missing of ["lib/arm64-v8a/libroar.so", "lib/arm64-v8a/libroar_opencl.so", "lib/arm64-v8a/libroar_hexagon.so"]) {
+  for (const missing of [
+    "lib/arm64-v8a/libroar.so",
+    "lib/arm64-v8a/libroar_vulkan.so",
+    "lib/arm64-v8a/libroar_opencl.so",
+    "lib/arm64-v8a/libroar_hexagon.so",
+  ]) {
     const entries = defaultEntries().filter((e) => e.name !== missing);
     const r = runCheck(entries);
     assert.notEqual(r.status, 0, `expected failure when ${missing} is missing`);
@@ -217,7 +223,7 @@ test("fails when any native .so library is stored uncompressed", () => {
 });
 
 test("fails when any 64-bit Roar .so has PT_LOAD alignment < 16384", () => {
-  for (const target of ["lib/arm64-v8a/libroar.so", "lib/x86_64/libroar.so"]) {
+  for (const target of ["lib/arm64-v8a/libroar.so", "lib/arm64-v8a/libroar_vulkan.so", "lib/x86_64/libroar.so"]) {
     const entries = defaultEntries().map((e) =>
       e.name === target ? { ...e, data: makeElf64({ loadAligns: [16384, 4096] }) } : e,
     );
@@ -245,6 +251,7 @@ test("fails when forbidden QNN, ONNX Runtime, libroar_npu.so, or notice files ar
 
 test("fails when vendor stubs or DSP libraries leak into lib/ in both default and --no-hexagon modes", () => {
   const leaked = [
+    { name: "lib/arm64-v8a/libvulkan.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libOpenCL.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libcdsprpc.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libggml-htp-v75.so", data: makeHexagonElf(164) },

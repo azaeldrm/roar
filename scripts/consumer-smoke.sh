@@ -23,7 +23,7 @@ Usage: $(basename "$0") --version VERSION --release-dir DIR [options]
 Builds consumer apps from packaged Roar release files and validates every APK.
 
 Required:
-  --version VERSION       Release version as named in artifact files (e.g. v0.1.0 or 0.1.0).
+  --version VERSION       Release version as named in artifact files (e.g. v0.2.0 or 0.2.0).
   --release-dir DIR       Directory containing the packaged release files.
 
 Options:
@@ -311,6 +311,11 @@ assert_apk_and_build() {
     return 1
   fi
 
+  if grep -Fxq "lib/x86_64/libroar_vulkan.so" "$entries"; then
+    echo "error [$case_name]: APK unexpectedly contains lib/x86_64/libroar_vulkan.so" >&2
+    return 1
+  fi
+
   if ! grep -Fxq "META-INF/roar/NOTICE" "$entries"; then
     echo "error [$case_name]: APK is missing META-INF/roar/NOTICE" >&2
     return 1
@@ -487,6 +492,7 @@ import android.app.Activity
 import android.os.Bundle
 import android.widget.TextView
 import dev.azaeldrm.roar.Heard
+import dev.azaeldrm.roar.LoadResult
 import dev.azaeldrm.roar.ModelState
 import dev.azaeldrm.roar.Roar
 import dev.azaeldrm.roar.RoarException
@@ -496,19 +502,42 @@ class SmokeActivity : Activity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    val engine = Roar(this)
-    roar = engine
-    engine.listener = object : Roar.Listener {
+    val engine = Roar(this, listener = object : Roar.Listener {
       override fun onModelChange(state: ModelState) {}
-    }
+    }, lowGpuPriority = true)
+    roar = engine
     val first = engine.models.first()
     val state = engine.modelState(first)
+    val info = StringBuilder()
+    engine.load(first, object : Roar.LoadCallback {
+      override fun onLoaded(result: LoadResult?) {
+        result?.let {
+          info.append("${it.model}:${it.loadMs}:${it.warmUpMs}:${it.alreadyLoaded}:${it.processor}:${it.route}:${it.fellBack}:${it.fallbackReason}")
+        }
+      }
+      override fun onError(error: RoarException) {}
+    })
+    engine.transcribe(first, FloatArray(0), object : Roar.Callback {
+      override fun onResult(heard: Heard?) {
+        heard?.let { info.append("${it.route}:${it.fallbackReason}:${it.loadMs}") }
+      }
+      override fun onError(error: RoarException) {}
+    })
+    engine.transcribe(first, FloatArray(0), null, "en", object : Roar.Callback {
+      override fun onResult(heard: Heard?) {}
+      override fun onError(error: RoarException) {}
+    })
+    engine.unload(object : Roar.UnloadCallback {
+      override fun onUnloaded(unloaded: Boolean) {
+        info.append(":unloaded=$unloaded")
+      }
+    })
     engine.stop(object : Roar.Callback {
       override fun onResult(heard: Heard?) {}
       override fun onError(error: RoarException) {}
     })
     val view = TextView(this)
-    view.text = "${engine.models.size}:${state.status}:npu=${engine.npuSupported}:gpu=${engine.gpuSupported}"
+    view.text = "${engine.models.size}:${state.status}:npu=${engine.npuSupported}:gpu=${engine.gpuSupported}:vk=${engine.vulkanSupported}:$info"
     setContentView(view)
   }
 
@@ -586,6 +615,7 @@ import {
   npuSupported,
   recommendedModel,
   useModelStates,
+  vulkanSupported,
 } from "roar";
 
 export default function App() {
@@ -594,7 +624,7 @@ export default function App() {
   const count = states ? Object.keys(states).length : 0;
   return (
     <View>
-      <Text>{`${MODELS.length}:${model}:${count}`}</Text>
+      <Text>{`${MODELS.length}:${model}:${count}:${vulkanSupported()}`}</Text>
     </View>
   );
 }

@@ -3,8 +3,9 @@ project(roar LANGUAGES C CXX)
 
 # Android native libraries built over core/:
 #   libroar.so          engine_jni.cpp (SpeechCpu) + core_jni.cpp (Core) + core (exports JNI + roar_* C ABI)
+#   libroar_vulkan.so   engine_jni.cpp (SpeechVulkan) + core + ggml-vulkan (arm64 only, exports JNI + roar_* C ABI)
 #   libroar_opencl.so   engine_jni.cpp (SpeechOpencl) + core + ggml-opencl (arm64 only, exports JNI only)
-#   libroar_hexagon.so  engine_jni.cpp (SpeechHexagon) + core + ggml-opencl + ggml-hexagon (arm64, default ON, exports JNI only)
+#   libroar_hexagon.so  engine_jni.cpp (SpeechHexagon) + core + ggml-vulkan + ggml-hexagon (arm64, default ON, exports JNI + roar_* C ABI)
 # Every upstream URL and SHA-256 hash is read from core/models.json by core/cmake/transcribe.cmake.
 get_filename_component(ROAR_CORE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../core" ABSOLUTE)
 include("${ROAR_CORE_DIR}/cmake/transcribe.cmake")
@@ -31,6 +32,48 @@ roar_engine(roar SpeechCpu CPU ${ROAR_ARM_ARCH}
     ARGS -DTRANSCRIBE_VULKAN=OFF)
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
+    # ─── Dictation on the GPU: Vulkan (libroar_vulkan.so, arm64) ───
+    # Uses the NDK's bundled shader-tools glslc and sysroot libvulkan.so with pinned Vulkan-Headers + SPIRV-Headers.
+    roar_prepare_vulkan_deps()
+
+    set(_roar_ndk_root "${ANDROID_NDK}")
+    if(NOT _roar_ndk_root AND CMAKE_TOOLCHAIN_FILE)
+        get_filename_component(_roar_tc_dir "${CMAKE_TOOLCHAIN_FILE}" DIRECTORY)
+        get_filename_component(_roar_ndk_root "${_roar_tc_dir}/../.." ABSOLUTE)
+    endif()
+    set(ROAR_ANDROID_GLSLC "")
+    if(_roar_ndk_root AND ANDROID_HOST_TAG)
+        set(_cand "${_roar_ndk_root}/shader-tools/${ANDROID_HOST_TAG}/glslc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+        if(EXISTS "${_cand}")
+            set(ROAR_ANDROID_GLSLC "${_cand}")
+        endif()
+    endif()
+    if(NOT ROAR_ANDROID_GLSLC AND _roar_ndk_root)
+        file(GLOB _glslc_cands "${_roar_ndk_root}/shader-tools/*/glslc${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+        if(_glslc_cands)
+            list(GET _glslc_cands 0 ROAR_ANDROID_GLSLC)
+        endif()
+    endif()
+    if(NOT ROAR_ANDROID_GLSLC)
+        message(FATAL_ERROR "roar: could not find NDK glslc under '${_roar_ndk_root}/shader-tools'")
+    endif()
+
+    find_library(ROAR_ANDROID_VULKAN_LIB NAMES vulkan REQUIRED)
+
+    roar_engine(roar_vulkan SpeechVulkan CPU ${ROAR_ARM_ARCH}
+        EXPORT_C_API
+        NINJA_ON_PATH
+        BACKEND ggml-vulkan
+        DEPENDS vulkan_headers spirv_headers
+        ARGS -DTRANSCRIBE_VULKAN=ON
+            -DVulkan_GLSLC_EXECUTABLE=${ROAR_ANDROID_GLSLC}
+            -DVulkan_INCLUDE_DIR=${ROAR_VULKAN_INCLUDE_DIR}
+            -DVulkan_LIBRARY=${ROAR_ANDROID_VULKAN_LIB}
+            -DSPIRV-Headers_DIR=${ROAR_SPIRV_HEADERS_DIR}
+        # Pass bare 'vulkan' (-lvulkan), not a file path, so Android Gradle never packages libvulkan.so.
+        LINK vulkan)
+    target_compile_definitions(roar_vulkan PRIVATE ROAR_JNI_VULKAN=1)
+
     # ─── Dictation on the GPU: OpenCL (libroar_opencl.so, arm64) ───
     set(ROAR_OPENCL_HEADERS_LOCAL "" CACHE STRING "Override URL or archive path for OpenCL-Headers (verified by SHA-256)")
     set(ROAR_OPENCL_ICD_LOCAL "" CACHE STRING "Override URL or archive path for OpenCL-ICD-Loader (verified by SHA-256)")
@@ -89,7 +132,7 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
         LINK_OPTIONS -L${OPENCL_STUB_DIR} -lOpenCL)
     target_compile_definitions(roar_opencl PRIVATE ROAR_JNI_GPU=1)
 
-    # ─── Dictation on Hexagon HTP + OpenCL + CPU (libroar_hexagon.so + libggml-htp-v75.so, arm64) ───
+    # ─── Dictation on Hexagon HTP + Vulkan + CPU (libroar_hexagon.so + libggml-htp-v75.so, arm64) ───
     # Enabled by default on arm64-v8a; opt out with -DROAR_HEXAGON=OFF (Gradle: -ProarHexagon=false).
     # libggml-htp-v75.so is written to ROAR_HEXAGON_DSP_OUT_DIR (never TARGET_FILE_DIR / jniLibs) so Gradle
     # packages it under assets/dsp/libggml-htp-v75.so instead of jniLibs.
@@ -140,20 +183,23 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
         endif()
 
         roar_engine(roar_hexagon SpeechHexagon CPU ${ROAR_ARM_ARCH}
+            EXPORT_C_API
+            NINJA_ON_PATH
             SOURCE_DIR "${TRANSCRIBE_HEXAGON_SOURCE}"
             SOURCE_TARGET transcribe_hexagon_src
-            BACKEND ggml-opencl ggml-hexagon
-            DEPENDS opencl_headers opencl_icd_loader fastrpc_src
+            BACKEND ggml-vulkan ggml-hexagon
+            DEPENDS vulkan_headers spirv_headers fastrpc_src
             EXTRA_BYPRODUCTS "<BINARY_DIR>/ggml/src/ggml-hexagon/cdsprpc-stub/libcdsprpc.so"
-            ARGS -DTRANSCRIBE_VULKAN=OFF
-                -DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON
-                -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF
-                -DOpenCL_INCLUDE_DIR=${OPENCL_HEADERS} -DOpenCL_LIBRARY=${OPENCL_STUB}
+            ARGS -DTRANSCRIBE_VULKAN=ON
+                -DVulkan_GLSLC_EXECUTABLE=${ROAR_ANDROID_GLSLC}
+                -DVulkan_INCLUDE_DIR=${ROAR_VULKAN_INCLUDE_DIR}
+                -DVulkan_LIBRARY=${ROAR_ANDROID_VULKAN_LIB}
+                -DSPIRV-Headers_DIR=${ROAR_SPIRV_HEADERS_DIR}
                 -DGGML_HEXAGON=ON
                 -DROAR_HEXAGON_HOST_DIR=${ROAR_CORE_DIR}/hexagon/host
                 -DROAR_HEXAGON_IFACE_DIR=${_roar_hex_iface_dir}
                 -DROAR_FASTRPC_INC_DIR=${ROAR_FASTRPC_INC_DIR}
-            LINK_OPTIONS -L${OPENCL_STUB_DIR} -lOpenCL)
+            LINK vulkan)
         ExternalProject_Get_Property(roar_hexagon_tc BINARY_DIR)
         target_link_options(roar_hexagon PRIVATE -L${BINARY_DIR}/ggml/src/ggml-hexagon/cdsprpc-stub -lcdsprpc)
         target_compile_definitions(roar_hexagon PRIVATE ROAR_JNI_HEXAGON=1 ROAR_HAS_HEXAGON=1)

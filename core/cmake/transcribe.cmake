@@ -16,6 +16,10 @@ string(JSON ROAR_OPENCL_HEADERS_URL GET "${_roar_models_json}" openclHeaders url
 string(JSON ROAR_OPENCL_HEADERS_SHA256 GET "${_roar_models_json}" openclHeaders sha256)
 string(JSON ROAR_OPENCL_ICD_URL GET "${_roar_models_json}" openclIcdLoader url)
 string(JSON ROAR_OPENCL_ICD_SHA256 GET "${_roar_models_json}" openclIcdLoader sha256)
+string(JSON ROAR_VULKAN_HEADERS_URL GET "${_roar_models_json}" vulkanHeaders url)
+string(JSON ROAR_VULKAN_HEADERS_SHA256 GET "${_roar_models_json}" vulkanHeaders sha256)
+string(JSON ROAR_SPIRV_HEADERS_URL GET "${_roar_models_json}" spirvHeaders url)
+string(JSON ROAR_SPIRV_HEADERS_SHA256 GET "${_roar_models_json}" spirvHeaders sha256)
 string(JSON ROAR_LLAMA_CPP_URL GET "${_roar_models_json}" llamaCpp url)
 string(JSON ROAR_LLAMA_CPP_SHA256 GET "${_roar_models_json}" llamaCpp sha256)
 string(JSON ROAR_FASTRPC_URL GET "${_roar_models_json}" fastrpc url)
@@ -42,6 +46,8 @@ ExternalProject_Add(transcribe_src
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-decoder-device.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-whisper-hexagon.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-whisper-fallback.patch
+        COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-vulkan-mobile.patch
+        COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-vulkan-mali.patch
     CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "")
 ExternalProject_Get_Property(transcribe_src SOURCE_DIR)
 set(TRANSCRIBE_SOURCE "${SOURCE_DIR}")
@@ -145,6 +151,68 @@ function(roar_prepare_hexagon_sources)
     set(ROAR_GGML_HEXAGON_DIR "${SOURCE_DIR}/ggml/src/ggml-hexagon" PARENT_SCOPE)
 endfunction()
 
+# Fetches pinned Vulkan-Headers and SPIRV-Headers from core/models.json (never invoked when Vulkan is off).
+function(roar_prepare_vulkan_deps)
+    set(ROAR_VULKAN_HEADERS_LOCAL "" CACHE STRING "Override URL or archive path for Vulkan-Headers (verified by SHA-256)")
+    set(ROAR_SPIRV_HEADERS_LOCAL "" CACHE STRING "Override URL or archive path for SPIRV-Headers (verified by SHA-256)")
+
+    if(NOT TARGET vulkan_headers)
+        if(ROAR_VULKAN_HEADERS_LOCAL)
+            set(_vk_hdr_url "${ROAR_VULKAN_HEADERS_LOCAL}")
+        else()
+            set(_vk_hdr_url "${ROAR_VULKAN_HEADERS_URL}")
+        endif()
+        ExternalProject_Add(vulkan_headers
+            URL "${_vk_hdr_url}"
+            URL_HASH "SHA256=${ROAR_VULKAN_HEADERS_SHA256}"
+            TLS_VERIFY ON
+            CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "")
+    endif()
+    ExternalProject_Get_Property(vulkan_headers SOURCE_DIR)
+    set(ROAR_VULKAN_INCLUDE_DIR "${SOURCE_DIR}/include" PARENT_SCOPE)
+
+    if(NOT TARGET spirv_headers)
+        if(ROAR_SPIRV_HEADERS_LOCAL)
+            set(_spv_hdr_url "${ROAR_SPIRV_HEADERS_LOCAL}")
+        else()
+            set(_spv_hdr_url "${ROAR_SPIRV_HEADERS_URL}")
+        endif()
+        set(_spv_cmake_args
+            -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_DATADIR=share
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DSPIRV_HEADERS_ENABLE_TESTS=OFF
+            -DSPIRV_HEADERS_ENABLE_INSTALL=ON)
+        if(ANDROID)
+            list(APPEND _spv_cmake_args
+                -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+                -DANDROID_ABI=${ANDROID_ABI}
+                -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+                -DANDROID_STL=${ANDROID_STL})
+        else()
+            if(CMAKE_C_COMPILER)
+                list(APPEND _spv_cmake_args -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
+            endif()
+            if(CMAKE_CXX_COMPILER)
+                list(APPEND _spv_cmake_args -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+            endif()
+        endif()
+        if(CMAKE_MAKE_PROGRAM)
+            list(APPEND _spv_cmake_args -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM})
+        endif()
+        ExternalProject_Add(spirv_headers
+            URL "${_spv_hdr_url}"
+            URL_HASH "SHA256=${ROAR_SPIRV_HEADERS_SHA256}"
+            TLS_VERIFY ON
+            CMAKE_ARGS ${_spv_cmake_args}
+            BUILD_COMMAND ""
+            INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR>
+            BUILD_BYPRODUCTS <INSTALL_DIR>/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake)
+    endif()
+    ExternalProject_Get_Property(spirv_headers INSTALL_DIR)
+    set(ROAR_SPIRV_HEADERS_DIR "${INSTALL_DIR}/share/cmake/SPIRV-Headers" PARENT_SCOPE)
+endfunction()
+
 # roar_add_transcribe(<target> [BACKEND <ggml backend>...] [FLAGS <extra C/C++ flags>]
 #                     [SOURCE_DIR <dir>] [SOURCE_TARGET <target>] [EXTRA_BYPRODUCTS <files>...]
 #                     [ARGS <cmake args>...] [DEPENDS <targets>...] [NINJA_ON_PATH] [OUT_LIBS <var>])
@@ -159,10 +227,15 @@ function(roar_add_transcribe TARGET_NAME)
     endif()
 
     set(build_cmd "")
-    if(T_NINJA_ON_PATH)
-        # a nested CMake build (ggml's host tools) looks for Ninja on the PATH
+    if(T_NINJA_ON_PATH AND CMAKE_MAKE_PROGRAM)
+        # a nested CMake build (ggml's host tools, e.g. vulkan-shaders-gen) looks for Ninja on the PATH
         get_filename_component(ninja_dir "${CMAKE_MAKE_PROGRAM}" DIRECTORY)
-        set(build_cmd BUILD_COMMAND ${CMAKE_COMMAND} -E env "PATH=${ninja_dir}:$ENV{PATH}" ${CMAKE_COMMAND} --build <BINARY_DIR>)
+        if(CMAKE_HOST_WIN32)
+            set(_path_sep ";")
+        else()
+            set(_path_sep ":")
+        endif()
+        set(build_cmd BUILD_COMMAND ${CMAKE_COMMAND} -E env "PATH=${ninja_dir}${_path_sep}$ENV{PATH}" ${CMAKE_COMMAND} --build <BINARY_DIR>)
     endif()
 
     set(byproducts
@@ -200,6 +273,10 @@ function(roar_add_transcribe TARGET_NAME)
 
     set(c_flags "${ROAR_HIDDEN_FLAGS}")
     set(cxx_flags "${ROAR_HIDDEN_FLAGS} ${ROAR_CXX_FLAGS}")
+    if(MSVC)
+        set(c_flags "")
+        set(cxx_flags "")
+    endif()
     if(T_FLAGS)
         set(c_flags "${c_flags} ${T_FLAGS}")
         set(cxx_flags "${cxx_flags} ${T_FLAGS}")
@@ -327,6 +404,10 @@ function(roar_engine NAME CLASS)
         ${tc_include})
     target_link_libraries(${NAME} PRIVATE ${_audio_link} -Wl,--start-group ${libs} -Wl,--end-group ${E_LINK} android log)
     target_link_options(${NAME} PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL ${E_LINK_OPTIONS})
+    if(E_EXPORT_C_API)
+        # Bind internal calls to this library's own roar_* symbols so two C-ABI libraries in one process never mix.
+        target_link_options(${NAME} PRIVATE -Wl,-Bsymbolic)
+    endif()
     # Verify the library does not import process/dlopen calls and exports only JNI entry points (plus every roar_*
     # C ABI function declared in core/include/roar.h when EXPORT_C_API is enabled).
     set(_check_imports_args -DNM=${CMAKE_NM} -DLIB=$<TARGET_FILE:${NAME}>)

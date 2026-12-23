@@ -3,6 +3,8 @@
 #include "transcribe.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -16,6 +18,14 @@ struct DeviceSpec {
     transcribe_device_type type;
     std::string name;
     std::string desc;
+    std::string kind = "";
+};
+
+struct LoadCall {
+    transcribe_backend_request backend = TRANSCRIBE_BACKEND_CPU;
+    transcribe_device_t device = nullptr;
+    transcribe_backend_request decoder_backend = TRANSCRIBE_BACKEND_AUTO;
+    transcribe_device_t decoder_device = nullptr;
 };
 
 struct RunCall {
@@ -46,11 +56,17 @@ struct State {
     std::vector<DeviceSpec> devices;
     transcribe_status load_status = TRANSCRIBE_OK;
     transcribe_status session_status = TRANSCRIBE_OK;
+    std::deque<transcribe_status> load_plans;
+    std::deque<transcribe_status> session_plans;
     bool model_supports_vocab = false;
     bool model_is_whisper = false;
     bool out_of_memory_on_load = false; // finding a device or keeping the DSP folder allocates
+    bool throw_on_load = false;
+    bool throw_on_session_free = false;
+    bool throw_on_model_free = false;
 
     int load_calls = 0;
+    std::vector<LoadCall> load_history;
     std::string last_load_path;
     transcribe_backend_request last_load_backend = TRANSCRIBE_BACKEND_CPU;
     transcribe_device_t last_load_device = nullptr;
@@ -59,9 +75,13 @@ struct State {
     int dsp_dir_set_calls = 0;
     std::string last_dsp_dir;
     bool last_dsp_dir_was_null = false;
+    std::string env_vk_cache_at_discover;
+    std::string env_vk_priority_at_discover;
     int last_n_threads = 0;
     int models_alive = 0;
     int sessions_alive = 0;
+    int session_free_calls = 0;
+    int model_free_calls = 0;
 
     std::deque<RunPlan> run_plans;
     std::vector<RunCall> run_calls;
@@ -117,11 +137,14 @@ std::vector<float> make_speech(size_t samples) {
 TEST(null_and_struct_size_handling) {
     fake_tc::reset();
     roar_engine_params_init(nullptr);
+    roar_engine_params_init_sized(nullptr, sizeof(roar_engine_params));
     roar_run_params_init(nullptr);
     roar_engine_free(nullptr);
     roar_canceller_free(nullptr);
     roar_cancel(nullptr, 1);
     roar_result_free(nullptr);
+    CHECK_EQ(roar_engine_backend(nullptr), ROAR_BACKEND_CPU);
+    CHECK_EQ(roar_engine_decoder_backend(nullptr), ROAR_BACKEND_CPU);
     CHECK(roar_result_text(nullptr) == nullptr);
     CHECK(roar_result_language(nullptr) == nullptr);
     CHECK(roar_result_detail(nullptr) == nullptr);
@@ -139,13 +162,44 @@ TEST(null_and_struct_size_handling) {
 
     roar_engine_params p;
     roar_engine_params_init(&p);
+    CHECK_EQ(p.struct_size, sizeof(roar_engine_params));
     p.model_path = "/tmp/m.gguf";
     CHECK_EQ(roar_engine_load(&p, nullptr, &detail), ROAR_ERR_INVALID_ARG);
 
     p.struct_size = 0;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
-    p.struct_size = sizeof(roar_engine_params) - 1;
+    p.struct_size = sizeof(size_t) - 1;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+    p.struct_size = sizeof(size_t); // omits model_path
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+
+    // v0.1.0-layout roar_engine_params followed by canary/poison bytes:
+    // legacy unsized roar_engine_params_init must not overflow into canary, and roar_engine_load must not read past struct_size.
+    struct V010EngineParams {
+        size_t struct_size;
+        const char *model_path;
+        int32_t backend;
+        int32_t threads;
+        int32_t decoder_backend;
+        const char *dsp_lib_dir;
+    };
+    struct V010WithCanary {
+        V010EngineParams params;
+        uint8_t canary[32];
+    } legacy{};
+    std::memset(legacy.canary, 0xCC, sizeof(legacy.canary));
+    (roar_engine_params_init)(reinterpret_cast<roar_engine_params *>(&legacy.params));
+    CHECK_EQ(legacy.params.struct_size, sizeof(V010EngineParams));
+    CHECK_EQ(legacy.params.backend, ROAR_BACKEND_CPU);
+    CHECK_EQ(legacy.params.threads, 4);
+    CHECK_EQ(legacy.params.decoder_backend, ROAR_BACKEND_CPU);
+    for (uint8_t b : legacy.canary) CHECK_EQ(b, 0xCC);
+    legacy.params.model_path = "/tmp/m.gguf";
+    CHECK_EQ(roar_engine_load(reinterpret_cast<const roar_engine_params *>(&legacy.params), &eng, &detail), ROAR_OK);
+    CHECK(eng != nullptr);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_CPU);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_CPU);
+    roar_engine_free(eng);
 
     // Larger struct_size (newer caller) is accepted.
     struct LargerEngineParams {
@@ -158,9 +212,25 @@ TEST(null_and_struct_size_handling) {
     CHECK_EQ(roar_engine_load(&larger.base, &eng, &detail), ROAR_OK);
     CHECK(eng != nullptr);
 
-    // Bad transcribe arguments
+    // Partial roar_run_params: accepts smaller struct_size and ignores garbage fields past struct_size.
     float buf[4] = {0.1f, 0.2f, 0.3f, 0.4f};
     roar_result *res = nullptr;
+    roar_run_params partial_rp{};
+    partial_rp.struct_size = offsetof(roar_run_params, language);
+    partial_rp.hints = "Roar";
+    // Poison fields past struct_size; must never be dereferenced.
+    partial_rp.language = reinterpret_cast<const char *>(static_cast<uintptr_t>(0x1));
+    partial_rp.canceller = reinterpret_cast<roar_canceller *>(static_cast<uintptr_t>(0x1));
+    partial_rp.job = 999;
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_OK, true, "ok", "en"));
+    CHECK_EQ(roar_transcribe(eng, buf, 4, &partial_rp, &res), ROAR_OK);
+    CHECK_STREQ(roar_result_text(res), "ok");
+    CHECK_EQ(fake_tc::state().run_calls.size(), 1u);
+    CHECK_STREQ(fake_tc::state().run_calls[0].prompt.c_str(), "Roar.");
+    CHECK(!fake_tc::state().run_calls[0].has_language);
+    roar_result_free(res);
+
+    // Bad transcribe arguments
     CHECK_EQ(roar_transcribe(nullptr, buf, 4, nullptr, &res), ROAR_ERR_INVALID_ARG);
     CHECK_EQ(roar_transcribe(eng, nullptr, 4, nullptr, &res), ROAR_ERR_INVALID_ARG);
     CHECK_EQ(roar_transcribe(eng, buf, 0, nullptr, &res), ROAR_ERR_INVALID_ARG);
@@ -629,6 +699,38 @@ TEST(cancelling_before_during_other_job_and_between_pieces) {
     roar_engine_free(eng);
 }
 
+TEST(result_language_is_the_one_used) {
+    fake_tc::reset();
+    roar_engine *eng = must_load(/*vocab=*/false);
+    float audio[160] = {};
+    roar_run_params rp;
+    roar_run_params_init(&rp);
+    rp.language = "es";
+    roar_result *res = nullptr;
+
+    // Passed and used: the engine detects nothing, so the caller's comes back.
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_OK, true, "hola", ""));
+    CHECK_EQ(roar_transcribe(eng, audio, 160, &rp, &res), ROAR_OK);
+    CHECK_STREQ(roar_result_language(res), "es");
+    roar_result_free(res);
+
+    // Refused by the model and nothing detected: not reported as used.
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE, false, "", ""));
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_OK, true, "hello", ""));
+    CHECK_EQ(roar_transcribe(eng, audio, 160, &rp, &res), ROAR_OK);
+    CHECK(roar_result_language(res) == nullptr);
+    roar_result_free(res);
+
+    // A long recording reports it too.
+    std::vector<float> speech = make_speech(45 * 16000);
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_OK, true, "uno", ""));
+    fake_tc::state().run_plans.push_back(make_plan(TRANSCRIBE_OK, true, "dos", ""));
+    CHECK_EQ(roar_transcribe_long(eng, speech.data(), speech.size(), 0, &rp, &res), ROAR_OK);
+    CHECK_STREQ(roar_result_language(res), "es");
+    roar_result_free(res);
+    roar_engine_free(eng);
+}
+
 TEST(long_recording_pieces_language_carried_and_merged) {
     fake_tc::reset();
     roar_engine *eng = must_load(/*vocab=*/false);
@@ -664,6 +766,196 @@ TEST(long_recording_pieces_language_carried_and_merged) {
     roar_result_free(res);
 
     roar_engine_free(eng);
+}
+
+TEST(vulkan_opencl_hexagon_classification_and_decoder_backends) {
+    fake_tc::reset();
+    // Software Vulkan (CPU device type) must NOT count as a GPU or Vulkan GPU.
+    fake_tc::state().devices = {
+        {TRANSCRIBE_DEVICE_TYPE_CPU, "CPU", "CPU", "cpu"},
+        {TRANSCRIBE_DEVICE_TYPE_CPU, "Vulkan0", "llvmpipe", "vulkan"},
+    };
+    roar_engine_params p;
+    roar_engine_params_init(&p);
+    p.model_path = "/tmp/m.gguf";
+    roar_engine *eng = nullptr;
+    const char *detail = nullptr;
+
+    p.backend = ROAR_BACKEND_VULKAN;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
+    p.backend = ROAR_BACKEND_GPU;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
+
+    // Add Hexagon, OpenCL, and hardware Vulkan devices (all GPU type; distinguished by backend/registry name).
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "HTP0", "Hexagon", "gpu"});
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "GPUOpenCL", "QUALCOMM Adreno(TM)", "gpu"});
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan1", "Adreno 750", "vulkan"});
+
+    p.backend = ROAR_BACKEND_VULKAN;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_load_device == transcribe_device_get(4));
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_VULKAN);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
+    roar_engine_free(eng);
+
+    p.backend = ROAR_BACKEND_OPENCL;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_load_device == transcribe_device_get(3));
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_OPENCL);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
+    roar_engine_free(eng);
+
+    // Hexagon with explicit Vulkan, OpenCL, and AUTO decoders.
+    p.backend = ROAR_BACKEND_HEXAGON;
+    p.decoder_backend = ROAR_BACKEND_VULKAN;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_load_device == transcribe_device_get(2));
+    CHECK(fake_tc::state().last_decoder_device == transcribe_device_get(4));
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
+    roar_engine_free(eng);
+
+    p.decoder_backend = ROAR_BACKEND_OPENCL;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_decoder_device == transcribe_device_get(3));
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
+    roar_engine_free(eng);
+
+    // AUTO decoder picks first hardware GPU when present.
+    p.decoder_backend = ROAR_BACKEND_AUTO;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_decoder_device == transcribe_device_get(3));
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
+    roar_engine_free(eng);
+
+    // AUTO decoder falls back to CPU when no hardware GPU is present (even if software Vulkan exists).
+    fake_tc::state().devices = {
+        {TRANSCRIBE_DEVICE_TYPE_CPU, "CPU", "CPU", "cpu"},
+        {TRANSCRIBE_DEVICE_TYPE_CPU, "Vulkan0", "llvmpipe", "vulkan"},
+        {TRANSCRIBE_DEVICE_TYPE_GPU, "HTP0", "Hexagon", "gpu"},
+    };
+    p.backend = ROAR_BACKEND_HEXAGON;
+    p.decoder_backend = ROAR_BACKEND_AUTO;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(fake_tc::state().last_decoder_device == nullptr);
+    CHECK_EQ(fake_tc::state().last_decoder_backend, TRANSCRIBE_BACKEND_CPU);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_CPU);
+    roar_engine_free(eng);
+
+    // Invalid backend and decoder_backend values rejected.
+    p.backend = -1;
+    p.decoder_backend = ROAR_BACKEND_CPU;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+    p.backend = 6;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+    p.backend = ROAR_BACKEND_CPU;
+    p.decoder_backend = ROAR_BACKEND_HEXAGON;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+    p.decoder_backend = -1;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
+}
+
+TEST(auto_backend_tries_hexagon_gpu_then_hexagon_cpu_then_gpu_then_cpu) {
+    fake_tc::reset();
+    fake_tc::state().devices = {
+        {TRANSCRIBE_DEVICE_TYPE_CPU, "CPU", "CPU", "cpu"},
+        {TRANSCRIBE_DEVICE_TYPE_GPU, "HTP0", "Hexagon", "gpu"},
+        {TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan0", "Adreno 750", "vulkan"},
+    };
+    roar_engine_params p;
+    roar_engine_params_init(&p);
+    p.model_path = "/tmp/m.gguf";
+    p.backend = ROAR_BACKEND_AUTO;
+    roar_engine *eng = nullptr;
+    const char *detail = nullptr;
+
+    // 1. All succeed -> Hexagon + Vulkan GPU decoder on attempt 1.
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK_EQ(fake_tc::state().load_history.size(), 1u);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
+    roar_engine_free(eng);
+
+    // 2. First fails -> Hexagon + CPU decoder on attempt 2.
+    fake_tc::state().load_history.clear();
+    fake_tc::state().load_plans = {TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_OK};
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK_EQ(fake_tc::state().load_history.size(), 2u);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_CPU);
+    roar_engine_free(eng);
+
+    // 3. First two fail -> Vulkan GPU on attempt 3.
+    fake_tc::state().load_history.clear();
+    fake_tc::state().load_plans = {TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_OK};
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK_EQ(fake_tc::state().load_history.size(), 3u);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_VULKAN);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
+    roar_engine_free(eng);
+
+    // 4. First three fail -> CPU on attempt 4.
+    fake_tc::state().load_history.clear();
+    fake_tc::state().load_plans = {
+        TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_OK};
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK_EQ(fake_tc::state().load_history.size(), 4u);
+    CHECK(fake_tc::state().load_history[0].device == transcribe_device_get(1));
+    CHECK(fake_tc::state().load_history[0].decoder_device == transcribe_device_get(2));
+    CHECK(fake_tc::state().load_history[1].device == transcribe_device_get(1));
+    CHECK(fake_tc::state().load_history[1].decoder_device == nullptr);
+    CHECK(fake_tc::state().load_history[2].device == transcribe_device_get(2));
+    CHECK(fake_tc::state().load_history[3].backend == TRANSCRIBE_BACKEND_CPU);
+    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_CPU);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_CPU);
+    roar_engine_free(eng);
+
+    // 5. Missing file fails fast on attempt 1 (no pointless retries).
+    fake_tc::state().load_history.clear();
+    fake_tc::state().load_plans = {TRANSCRIBE_ERR_FILE_NOT_FOUND};
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_LOAD);
+    CHECK_EQ(fake_tc::state().load_history.size(), 1u);
+}
+
+TEST(vulkan_env_forwarding_and_noexcept_teardown) {
+    fake_tc::reset();
+#if !defined(_WIN32)
+    ::unsetenv("GGML_VK_PIPELINE_CACHE_DIR");
+    ::unsetenv("GGML_VK_PRIORITY");
+#endif
+    fake_tc::state().devices = {
+        {TRANSCRIBE_DEVICE_TYPE_GPU, "Vulkan0", "TestGPU", "vulkan"},
+    };
+    roar_engine_params p;
+    roar_engine_params_init(&p);
+    p.model_path = "/tmp/m.gguf";
+    p.backend = ROAR_BACKEND_VULKAN;
+    p.pipeline_cache_dir = "/tmp/roar-vk-cache-test";
+    p.low_priority = 1;
+    roar_engine *eng = nullptr;
+    const char *detail = nullptr;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
+    CHECK(eng != nullptr);
+    CHECK_STREQ(fake_tc::state().env_vk_cache_at_discover.c_str(), "/tmp/roar-vk-cache-test");
+    CHECK_STREQ(fake_tc::state().env_vk_priority_at_discover.c_str(), "low");
+
+    // Simulate vk::SystemError thrown from both session and model free after a lost GPU device:
+    // roar_engine_free must never terminate and must still attempt model cleanup after session cleanup throws.
+    fake_tc::state().throw_on_session_free = true;
+    fake_tc::state().throw_on_model_free = true;
+    roar_engine_free(eng);
+    CHECK_EQ(fake_tc::state().session_free_calls, 1);
+    CHECK_EQ(fake_tc::state().model_free_calls, 1);
+    CHECK_EQ(fake_tc::state().models_alive, 0);
+    CHECK_EQ(fake_tc::state().sessions_alive, 0);
+
+#if !defined(_WIN32)
+    ::unsetenv("GGML_VK_PIPELINE_CACHE_DIR");
+    ::unsetenv("GGML_VK_PRIORITY");
+#endif
 }
 
 ROAR_TEST_MAIN()

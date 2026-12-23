@@ -86,6 +86,7 @@ function makeElf64({
   loadAligns = [16384],
   dtNeeded = ["liblog.so", "libc.so"],
   exportedSyms = ["JNI_OnLoad"],
+  importedSyms = [],
   extraBytes = Buffer.alloc(0),
   stripSections = false,
 } = {}) {
@@ -102,9 +103,10 @@ function makeElf64({
   };
   for (const dep of dtNeeded) intern(dep);
   for (const sym of exportedSyms) intern(sym);
+  for (const sym of importedSyms) intern(sym);
   const dynstrBuf = Buffer.concat(strParts);
 
-  const symCount = 1 + exportedSyms.length;
+  const symCount = 1 + exportedSyms.length + importedSyms.length;
   const dynsymBuf = Buffer.alloc(symCount * 24);
   exportedSyms.forEach((sym, idx) => {
     const off = (idx + 1) * 24;
@@ -114,6 +116,15 @@ function makeElf64({
     dynsymBuf.writeUInt16LE(1, off + 6); // st_shndx (defined)
     dynsymBuf.writeBigUInt64LE(0x1000n, off + 8);
     dynsymBuf.writeBigUInt64LE(4n, off + 16);
+  });
+  importedSyms.forEach((sym, idx) => {
+    const off = (1 + exportedSyms.length + idx) * 24;
+    dynsymBuf.writeUInt32LE(intern(sym), off); // st_name
+    dynsymBuf[off + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+    dynsymBuf[off + 5] = 0; // STV_DEFAULT
+    dynsymBuf.writeUInt16LE(0, off + 6); // st_shndx = SHN_UNDEF (imported)
+    dynsymBuf.writeBigUInt64LE(0n, off + 8);
+    dynsymBuf.writeBigUInt64LE(0n, off + 16);
   });
 
   // SysV DT_HASH: nbucket=1, nchain=symCount, buckets[1], chains[symCount]
@@ -237,7 +248,7 @@ function parseRoarHeaderFuncs() {
   const funcs = new Set();
   for (const stmt of text.split(";")) {
     if (/\btypedef\b/.test(stmt)) continue;
-    const m = /\b(roar_[A-Za-z0-9_]+)\s*\(/.exec(stmt.replace(/\{[^{}]*\}/g, ""));
+    const m = /\b(roar_[A-Za-z0-9_]+)\s*\)?\s*\(/.exec(stmt.replace(/\{[^{}]*\}/g, ""));
     if (m) funcs.add(m[1]);
   }
   return [...funcs];
@@ -258,6 +269,7 @@ const VALID_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 const VALID_PROGUARD = `
 -keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }
+-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }
 `;
@@ -274,8 +286,17 @@ function makeClassesJar(extra = []) {
 
 function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
   const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion", "Java_dev_azaeldrm_roar_SpeechCpu_load"];
+  const vulkanSyms = [
+    ...ROAR_FUNCS,
+    "Java_dev_azaeldrm_roar_SpeechVulkan_load",
+    "Java_dev_azaeldrm_roar_SpeechVulkan_free",
+  ];
   const openclSyms = ["Java_dev_azaeldrm_roar_SpeechOpencl_load"];
-  const hexSyms = ["Java_dev_azaeldrm_roar_SpeechHexagon_load"];
+  const hexSyms = [
+    ...ROAR_FUNCS,
+    "Java_dev_azaeldrm_roar_SpeechHexagon_load",
+    "Java_dev_azaeldrm_roar_SpeechHexagon_free",
+  ];
   // Include a legitimate Android /data/local/tmp/ string to verify it does not false-positive as /tmp/.
   const benignDevicePath = Buffer.from("\0/data/local/tmp/roar-dsp\0", "utf8");
   const dsp = makeHexagonElf(164, benignDevicePath);
@@ -287,6 +308,10 @@ function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
     {
       name: "jni/arm64-v8a/libroar.so",
       data: makeElf64({ eMachine: 183, exportedSyms: roarSyms, extraBytes: benignDevicePath, stripSections }),
+    },
+    {
+      name: "jni/arm64-v8a/libroar_vulkan.so",
+      data: makeElf64({ eMachine: 183, dtNeeded: ["libvulkan.so", "liblog.so"], exportedSyms: vulkanSyms, stripSections }),
     },
     {
       name: "jni/arm64-v8a/libroar_opencl.so",
@@ -304,7 +329,7 @@ function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
         name: "jni/arm64-v8a/libroar_hexagon.so",
         data: makeElf64({
           eMachine: 183,
-          dtNeeded: ["libOpenCL.so", "libcdsprpc.so", "liblog.so"],
+          dtNeeded: ["libvulkan.so", "libcdsprpc.so", "liblog.so"],
           exportedSyms: hexSyms,
           stripSections,
         }),
@@ -409,6 +434,7 @@ test("rejects forbidden proprietary/legacy entries in AAR and in classes.jar", (
 
 test("rejects leaked driver stubs, DSP binaries, and libc++_shared.so under jni/", () => {
   for (const leaked of [
+    "jni/arm64-v8a/libvulkan.so",
     "jni/arm64-v8a/libOpenCL.so",
     "jni/arm64-v8a/libcdsprpc.so",
     "jni/arm64-v8a/libggml-htp-v75.so",
@@ -418,6 +444,9 @@ test("rejects leaked driver stubs, DSP binaries, and libc++_shared.so under jni/
     assert.notEqual(r.status, 0, `expected failure for ${leaked}`);
     assert.match(r.stderr, /Leaked driver stub or DSP\/STL library under jni\//);
   }
+  const rVulkanAnywhere = runVerify([...defaultAarEntries(), { name: "assets/libvulkan.so", data: makeElf64() }]);
+  assert.notEqual(rVulkanAnywhere.status, 0);
+  assert.match(rVulkanAnywhere.stderr, /Leaked driver stub library in AAR: assets\/libvulkan\.so/);
 });
 
 test("rejects unsupported ABIs, ELF32 binaries under jni/, and wrong e_machine", () => {
@@ -546,6 +575,7 @@ test("rejects manifest, proguard, and attribution violations", () => {
   );
   assert.notEqual(rPg.status, 0);
   assert.match(rPg.stderr, /SpeechCpu/);
+  assert.match(rPg.stderr, /SpeechVulkan/);
   assert.match(rPg.stderr, /SpeechOpencl/);
   assert.match(rPg.stderr, /SpeechHexagon/);
 
@@ -567,8 +597,8 @@ test("rejects manifest, proguard, and attribution violations", () => {
   assert.match(rEmptyNotice.stderr, /Empty attribution file in classes\.jar: META-INF\/roar\/NOTICE/);
 });
 
-test("enforces exact export rules for libroar.so, libroar_opencl.so, libroar_hexagon.so, and non-empty header", () => {
-  // Missing one roar_* symbol from libroar.so
+test("enforces exact export rules for libroar.so, libroar_vulkan.so, libroar_hexagon.so, libroar_opencl.so, and non-empty header", () => {
+  // Missing one roar_* symbol from libroar.so, libroar_vulkan.so, and libroar_hexagon.so
   const missingSyms = [...ROAR_FUNCS.slice(1), "Java_dev_azaeldrm_roar_Core_abiVersion"];
   const rMissing = runVerify(
     defaultAarEntries().map((e) =>
@@ -578,7 +608,34 @@ test("enforces exact export rules for libroar.so, libroar_opencl.so, libroar_hex
   assert.notEqual(rMissing.status, 0);
   assert.match(rMissing.stderr, /missing exported roar_\* C ABI symbols/);
 
-  // Unexpected extra symbol in libroar.so
+  const rMissingVk = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_vulkan.so"
+        ? { ...e, data: makeElf64({ eMachine: 183, dtNeeded: ["libvulkan.so", "liblog.so"], exportedSyms: missingSyms }) }
+        : e,
+    ),
+  );
+  assert.notEqual(rMissingVk.status, 0);
+  assert.match(rMissingVk.stderr, /libroar_vulkan\.so: missing exported roar_\* C ABI symbols/);
+
+  const rMissingHex = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_hexagon.so"
+        ? {
+            ...e,
+            data: makeElf64({
+              eMachine: 183,
+              dtNeeded: ["libvulkan.so", "libcdsprpc.so", "liblog.so"],
+              exportedSyms: missingSyms,
+            }),
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rMissingHex.status, 0);
+  assert.match(rMissingHex.stderr, /libroar_hexagon\.so: missing exported roar_\* C ABI symbols/);
+
+  // Unexpected extra symbol in libroar.so, libroar_vulkan.so, and libroar_hexagon.so
   const extraSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion", "ggml_internal_leak"];
   const rExtra = runVerify(
     defaultAarEntries().map((e) =>
@@ -588,11 +645,45 @@ test("enforces exact export rules for libroar.so, libroar_opencl.so, libroar_hex
   assert.notEqual(rExtra.status, 0);
   assert.match(rExtra.stderr, /exports unexpected dynamic symbols.*ggml_internal_leak/);
 
-  // Non-JNI symbol (even roar_abi_version) in libroar_opencl.so or libroar_hexagon.so is rejected
+  const rExtraVk = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_vulkan.so"
+        ? { ...e, data: makeElf64({ eMachine: 183, dtNeeded: ["libvulkan.so", "liblog.so"], exportedSyms: extraSyms }) }
+        : e,
+    ),
+  );
+  assert.notEqual(rExtraVk.status, 0);
+  assert.match(rExtraVk.stderr, /libroar_vulkan\.so: exports unexpected dynamic symbols.*ggml_internal_leak/);
+
+  const rExtraHex = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_hexagon.so"
+        ? {
+            ...e,
+            data: makeElf64({
+              eMachine: 183,
+              dtNeeded: ["libvulkan.so", "libcdsprpc.so", "liblog.so"],
+              exportedSyms: extraSyms,
+            }),
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rExtraHex.status, 0);
+  assert.match(rExtraHex.stderr, /libroar_hexagon\.so: exports unexpected dynamic symbols.*ggml_internal_leak/);
+
+  // Non-JNI symbol (even roar_abi_version) in libroar_opencl.so is rejected
   const rOpencl = runVerify(
     defaultAarEntries().map((e) =>
       e.name === "jni/arm64-v8a/libroar_opencl.so"
-        ? { ...e, data: makeElf64({ eMachine: 183, exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load", "roar_abi_version"] }) }
+        ? {
+            ...e,
+            data: makeElf64({
+              eMachine: 183,
+              dtNeeded: ["libOpenCL.so", "liblog.so"],
+              exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load", "roar_abi_version"],
+            }),
+          }
         : e,
     ),
   );
@@ -610,4 +701,100 @@ test("enforces exact export rules for libroar.so, libroar_opencl.so, libroar_hex
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("rejects missing vulkan library, vulkan library in x86_64, wrong per-library DT_NEEDED, and forbidden imports", () => {
+  // Missing libroar_vulkan.so
+  const rMissingVk = runVerify(defaultAarEntries().filter((e) => e.name !== "jni/arm64-v8a/libroar_vulkan.so"));
+  assert.notEqual(rMissingVk.status, 0);
+  assert.match(rMissingVk.stderr, /Missing required native library: jni\/arm64-v8a\/libroar_vulkan\.so/);
+
+  // libroar_vulkan.so packaged in x86_64
+  const vkEntry = defaultAarEntries().find((e) => e.name === "jni/arm64-v8a/libroar_vulkan.so");
+  const rVkX86 = runVerify([...defaultAarEntries(), { name: "jni/x86_64/libroar_vulkan.so", data: vkEntry.data }]);
+  assert.notEqual(rVkX86.status, 0);
+  assert.match(rVkX86.stderr, /Unexpected native library under jni\/x86_64\/: jni\/x86_64\/libroar_vulkan\.so/);
+
+  // libroar_hexagon.so with disallowed libOpenCL.so
+  const hexSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_SpeechHexagon_load"];
+  const rHexOpencl = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_hexagon.so"
+        ? {
+            ...e,
+            data: makeElf64({
+              eMachine: 183,
+              dtNeeded: ["libOpenCL.so", "libvulkan.so", "libcdsprpc.so", "liblog.so"],
+              exportedSyms: hexSyms,
+            }),
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rHexOpencl.status, 0);
+  assert.match(rHexOpencl.stderr, /libroar_hexagon\.so: disallowed DT_NEEDED entry: libOpenCL\.so/);
+
+  // libroar_vulkan.so without required libvulkan.so
+  const vkSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_SpeechVulkan_load"];
+  const rVkNoVulkan = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar_vulkan.so"
+        ? { ...e, data: makeElf64({ eMachine: 183, dtNeeded: ["liblog.so", "libc.so"], exportedSyms: vkSyms }) }
+        : e,
+    ),
+  );
+  assert.notEqual(rVkNoVulkan.status, 0);
+  assert.match(rVkNoVulkan.stderr, /libroar_vulkan\.so: missing required DT_NEEDED entry: libvulkan\.so/);
+
+  // libroar.so with disallowed libvulkan.so
+  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion"];
+  const rCpuVulkan = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "jni/arm64-v8a/libroar.so"
+        ? { ...e, data: makeElf64({ eMachine: 183, dtNeeded: ["libvulkan.so", "liblog.so"], exportedSyms: roarSyms }) }
+        : e,
+    ),
+  );
+  assert.notEqual(rCpuVulkan.status, 0);
+  assert.match(rCpuVulkan.stderr, /libroar\.so: disallowed DT_NEEDED entry: libvulkan\.so/);
+
+  // Forbidden imports (dlopen, fork, system) in native library (both normal and section-stripped ELFs)
+  for (const sym of ["dlopen", "fork", "system"]) {
+    const rImp = runVerify(
+      defaultAarEntries().map((e) =>
+        e.name === "jni/arm64-v8a/libroar_vulkan.so"
+          ? {
+              ...e,
+              data: makeElf64({
+                eMachine: 183,
+                dtNeeded: ["libvulkan.so", "liblog.so"],
+                exportedSyms: vkSyms,
+                importedSyms: [sym],
+              }),
+            }
+          : e,
+      ),
+    );
+    assert.notEqual(rImp.status, 0, `expected forbidden import failure for ${sym}`);
+    assert.match(rImp.stderr, new RegExp(`libroar_vulkan\\.so: imports forbidden symbol\\(s\\):.*${sym}`));
+  }
+
+  const rStrippedImp = runVerify(
+    defaultAarEntries({ stripSections: true }).map((e) =>
+      e.name === "jni/arm64-v8a/libroar_vulkan.so"
+        ? {
+            ...e,
+            data: makeElf64({
+              eMachine: 183,
+              dtNeeded: ["libvulkan.so", "liblog.so"],
+              exportedSyms: vkSyms,
+              importedSyms: ["dlopen"],
+              stripSections: true,
+            }),
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rStrippedImp.status, 0);
+  assert.match(rStrippedImp.stderr, /libroar_vulkan\.so: imports forbidden symbol\(s\):.*dlopen/);
 });

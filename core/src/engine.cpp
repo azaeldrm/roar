@@ -5,10 +5,12 @@
 #include <chrono>
 #include <climits>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "log.h"
@@ -22,6 +24,93 @@ extern "C" void roar_hexagon_set_dsp_lib_dir(const char *dir);
 namespace roar {
 namespace {
 
+#define ROAR_COPY_FIELD(src, sz, dst, field)                                                       \
+    do {                                                                                           \
+        if ((sz) >= offsetof(std::remove_reference_t<decltype(dst)>, field) + sizeof((dst).field)) \
+            std::memcpy(&(dst).field,                                                              \
+                        reinterpret_cast<const char *>(src) +                                      \
+                            offsetof(std::remove_reference_t<decltype(dst)>, field),               \
+                        sizeof((dst).field));                                                      \
+    } while (0)
+
+bool unpack_engine_params(const roar_engine_params *src, roar_engine_params &dst) noexcept {
+    roar_engine_params_init_sized(&dst, sizeof(dst));
+    if (!src || src->struct_size < sizeof(size_t)) return false;
+    const size_t sz = src->struct_size;
+    ROAR_COPY_FIELD(src, sz, dst, model_path);
+    ROAR_COPY_FIELD(src, sz, dst, backend);
+    ROAR_COPY_FIELD(src, sz, dst, threads);
+    ROAR_COPY_FIELD(src, sz, dst, decoder_backend);
+    ROAR_COPY_FIELD(src, sz, dst, dsp_lib_dir);
+    ROAR_COPY_FIELD(src, sz, dst, pipeline_cache_dir);
+    ROAR_COPY_FIELD(src, sz, dst, low_priority);
+    return true;
+}
+
+bool unpack_run_params(const roar_run_params *src, roar_run_params &dst) noexcept {
+    roar_run_params_init(&dst);
+    if (!src) return true;
+    if (src->struct_size < sizeof(size_t)) return false;
+    const size_t sz = src->struct_size;
+    ROAR_COPY_FIELD(src, sz, dst, hints);
+    ROAR_COPY_FIELD(src, sz, dst, language);
+    ROAR_COPY_FIELD(src, sz, dst, canceller);
+    ROAR_COPY_FIELD(src, sz, dst, job);
+    return true;
+}
+
+#undef ROAR_COPY_FIELD
+
+void set_env_var(const char *name, const char *value) noexcept {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    ::setenv(name, value, 1);
+#endif
+}
+
+bool may_use_vulkan(const roar_engine_params &params) noexcept {
+    if (params.backend == ROAR_BACKEND_VULKAN ||
+        params.backend == ROAR_BACKEND_GPU ||
+        params.backend == ROAR_BACKEND_AUTO) {
+        return true;
+    }
+    if (params.backend == ROAR_BACKEND_HEXAGON) {
+        return params.decoder_backend == ROAR_BACKEND_VULKAN ||
+               params.decoder_backend == ROAR_BACKEND_GPU ||
+               params.decoder_backend == ROAR_BACKEND_AUTO;
+    }
+    return false;
+}
+
+void apply_vulkan_env(const roar_engine_params &params) noexcept {
+    if (!may_use_vulkan(params)) return;
+    if (params.pipeline_cache_dir && params.pipeline_cache_dir[0]) {
+        set_env_var("GGML_VK_PIPELINE_CACHE_DIR", params.pipeline_cache_dir);
+    }
+    if (params.low_priority != 0) {
+        set_env_var("GGML_VK_PRIORITY", "low");
+    }
+}
+
+void safe_free_session(transcribe_session *session) noexcept {
+    if (!session) return;
+    try {
+        transcribe_session_free(session);
+    } catch (...) {
+        log_warn("transcribe_session_free threw during teardown");
+    }
+}
+
+void safe_free_model(transcribe_model *model) noexcept {
+    if (!model) return;
+    try {
+        transcribe_model_free(model);
+    } catch (...) {
+        log_warn("transcribe_model_free threw during teardown");
+    }
+}
+
 std::string lower_ascii(const char *s) {
     std::string out;
     if (!s) return out;
@@ -29,35 +118,61 @@ std::string lower_ascii(const char *s) {
     return out;
 }
 
+bool is_gpu_type(const transcribe_device_info &info) noexcept {
+    return info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU ||
+           info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU;
+}
+
 bool is_hexagon_device(const transcribe_device_info &info) {
     const std::string nm = lower_ascii(info.name);
     const std::string ds = lower_ascii(info.description);
-    return nm.rfind("htp", 0) == 0 || ds.find("hexagon") != std::string::npos;
+    const std::string kd = lower_ascii(info.kind);
+    return nm.rfind("htp", 0) == 0 || ds.find("hexagon") != std::string::npos || kd == "hexagon";
 }
 
-transcribe_device_t find_gpu_device() {
+bool is_vulkan_device(const transcribe_device_info &info) {
+    if (!is_gpu_type(info) || is_hexagon_device(info)) return false;
+    const std::string kd = lower_ascii(info.kind);
+    const std::string nm = lower_ascii(info.name);
+    return kd == "vulkan" || nm.rfind("vulkan", 0) == 0;
+}
+
+bool is_opencl_device(const transcribe_device_info &info) {
+    if (!is_gpu_type(info) || is_hexagon_device(info) || is_vulkan_device(info)) return false;
+    const std::string kd = lower_ascii(info.kind);
+    const std::string nm = lower_ascii(info.name);
+    const std::string ds = lower_ascii(info.description);
+    return kd == "opencl" || nm.find("opencl") != std::string::npos || ds.find("opencl") != std::string::npos;
+}
+
+roar_backend classify_gpu_backend(const transcribe_device_info &info) {
+    if (is_vulkan_device(info)) return ROAR_BACKEND_VULKAN;
+    if (is_opencl_device(info)) return ROAR_BACKEND_OPENCL;
+    return ROAR_BACKEND_GPU;
+}
+
+struct FoundDevice {
+    transcribe_device_t handle = nullptr;
+    roar_backend kind = ROAR_BACKEND_CPU;
+};
+
+FoundDevice find_device(roar_backend want) {
     for (int i = 0; i < transcribe_device_count(); ++i) {
         transcribe_device_t device = transcribe_device_get(i);
         transcribe_device_info info;
         transcribe_device_info_init(&info);
         if (!device || transcribe_device_get_info(device, &info) != TRANSCRIBE_OK) continue;
-        if ((info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU || info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU) &&
-            !is_hexagon_device(info)) {
-            return device;
+        if (want == ROAR_BACKEND_HEXAGON) {
+            if (is_hexagon_device(info)) return {device, ROAR_BACKEND_HEXAGON};
+        } else if (want == ROAR_BACKEND_VULKAN) {
+            if (is_vulkan_device(info)) return {device, ROAR_BACKEND_VULKAN};
+        } else if (want == ROAR_BACKEND_OPENCL) {
+            if (is_opencl_device(info)) return {device, ROAR_BACKEND_OPENCL};
+        } else if (want == ROAR_BACKEND_GPU) {
+            if (is_gpu_type(info) && !is_hexagon_device(info)) return {device, classify_gpu_backend(info)};
         }
     }
-    return nullptr;
-}
-
-transcribe_device_t find_hexagon_device() {
-    for (int i = 0; i < transcribe_device_count(); ++i) {
-        transcribe_device_t device = transcribe_device_get(i);
-        transcribe_device_info info;
-        transcribe_device_info_init(&info);
-        if (!device || transcribe_device_get_info(device, &info) != TRANSCRIBE_OK) continue;
-        if (is_hexagon_device(info)) return device;
-    }
-    return nullptr;
+    return {};
 }
 
 double elapsed_ms(std::chrono::steady_clock::time_point start) noexcept {
@@ -170,93 +285,236 @@ bool abort_callback(void *user) {
 // Takes the callback off the session however the run ends: its context lives on the caller's stack.
 struct AbortCallbackGuard {
     transcribe_session *session;
-    ~AbortCallbackGuard() { transcribe_set_abort_callback(session, nullptr, nullptr); }
+    ~AbortCallbackGuard() noexcept {
+        try {
+            transcribe_set_abort_callback(session, nullptr, nullptr);
+        } catch (...) {
+        }
+    }
 };
 
 struct PiecesGuard {
     roar_pieces *ptr = nullptr;
-    ~PiecesGuard() { roar_pieces_free(ptr); }
+    ~PiecesGuard() noexcept { roar_pieces_free(ptr); }
 };
+
+bool is_file_error(transcribe_status st) noexcept {
+    return st == TRANSCRIBE_ERR_FILE_NOT_FOUND ||
+           st == TRANSCRIBE_ERR_GGUF ||
+           st == TRANSCRIBE_ERR_INVALID_ARG ||
+           st == TRANSCRIBE_ERR_BAD_STRUCT_SIZE;
+}
+
+roar_status try_load_one(const char *model_path, int threads,
+                         const transcribe_model_load_params &load,
+                         roar_backend used_backend, roar_backend used_decoder,
+                         std::chrono::steady_clock::time_point t0,
+                         roar_engine **out, const char **detail,
+                         transcribe_status *raw_status) noexcept {
+    transcribe_session_params options;
+    transcribe_session_params_init(&options);
+    options.n_threads = std::clamp<int>(threads, 1, 8);
+
+    transcribe_model *model = nullptr;
+    transcribe_session *session = nullptr;
+    transcribe_status status = TRANSCRIBE_ERR_BACKEND;
+    bool use_vocab = false;
+    try {
+        status = transcribe_model_load_file(model_path, &load, &model);
+        if (status == TRANSCRIBE_OK) {
+            // Whisper advertises TRANSCRIBE_FEATURE_VOCABULARY too, but its vocabulary slot drops from the end over
+            // budget whereas buildHints puts highest-priority terms last for Whisper's prompt slot (which keeps the end).
+            const bool is_whisper = transcribe_model_accepts_ext_kind(
+                model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_WHISPER_RUN);
+            use_vocab = !is_whisper && transcribe_model_supports(model, TRANSCRIBE_FEATURE_VOCABULARY);
+            status = transcribe_session_init(model, &options, &session);
+        }
+    } catch (const std::bad_alloc &) {
+        safe_free_session(session);
+        safe_free_model(model);
+        if (raw_status) *raw_status = TRANSCRIBE_ERR_OOM;
+        if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_OOM);
+        return ROAR_ERR_OOM;
+    } catch (...) {
+        safe_free_session(session);
+        safe_free_model(model);
+        if (raw_status) *raw_status = TRANSCRIBE_ERR_BACKEND;
+        if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_BACKEND);
+        return ROAR_ERR_LOAD;
+    }
+
+    if (raw_status) *raw_status = status;
+    if (status != TRANSCRIBE_OK) {
+        safe_free_session(session);
+        safe_free_model(model);
+        if (detail) *detail = transcribe_status_string(status);
+        log_warn("transcribe_open: %s (%d)", transcribe_status_string(status), static_cast<int>(status));
+        return map_load_status(status);
+    }
+
+    auto *eng = new (std::nothrow) roar_engine{model, session, use_vocab, used_backend, used_decoder};
+    if (!eng) {
+        safe_free_session(session);
+        safe_free_model(model);
+        if (raw_status) *raw_status = TRANSCRIBE_ERR_OOM;
+        if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_OOM);
+        return ROAR_ERR_OOM;
+    }
+
+    if (detail) *detail = transcribe_status_string(TRANSCRIBE_OK);
+    log_info("engine load: load_ms=%.1f backend=%d decoder=%d vocab=%d",
+             elapsed_ms(t0), static_cast<int>(used_backend), static_cast<int>(used_decoder), use_vocab ? 1 : 0);
+    *out = eng;
+    return ROAR_OK;
+}
 
 // Loads with arguments engine_load has checked. May throw (device names and paths are strings); engine_load catches.
 roar_status load_checked(const roar_engine_params &params, roar_engine **out, const char **detail) {
     silence_transcribe_logs();
     const auto t0 = std::chrono::steady_clock::now();
 
+    apply_vulkan_env(params);
+
+    if (params.backend == ROAR_BACKEND_AUTO) {
+#ifdef ROAR_HAS_HEXAGON
+        roar_hexagon_set_dsp_lib_dir(params.dsp_lib_dir);
+#endif
+        const FoundDevice hex = find_device(ROAR_BACKEND_HEXAGON);
+        const FoundDevice gpu = find_device(ROAR_BACKEND_GPU);
+
+        struct Candidate {
+            transcribe_model_load_params load;
+            roar_backend backend;
+            roar_backend decoder;
+        };
+        std::vector<Candidate> candidates;
+        if (hex.handle && gpu.handle) {
+            Candidate c{};
+            transcribe_model_load_params_init(&c.load);
+            c.load.backend = TRANSCRIBE_BACKEND_AUTO;
+            c.load.device = hex.handle;
+            c.load.decoder_backend = TRANSCRIBE_BACKEND_AUTO;
+            c.load.decoder_device = gpu.handle;
+            c.backend = ROAR_BACKEND_HEXAGON;
+            c.decoder = gpu.kind;
+            candidates.push_back(c);
+        }
+        if (hex.handle) {
+            Candidate c{};
+            transcribe_model_load_params_init(&c.load);
+            c.load.backend = TRANSCRIBE_BACKEND_AUTO;
+            c.load.device = hex.handle;
+            c.load.decoder_backend = TRANSCRIBE_BACKEND_CPU;
+            c.load.decoder_device = nullptr;
+            c.backend = ROAR_BACKEND_HEXAGON;
+            c.decoder = ROAR_BACKEND_CPU;
+            candidates.push_back(c);
+        }
+        if (gpu.handle) {
+            Candidate c{};
+            transcribe_model_load_params_init(&c.load);
+            c.load.backend = TRANSCRIBE_BACKEND_AUTO;
+            c.load.device = gpu.handle;
+            c.backend = gpu.kind;
+            c.decoder = gpu.kind;
+            candidates.push_back(c);
+        }
+        {
+            Candidate c{};
+            transcribe_model_load_params_init(&c.load);
+            c.load.backend = TRANSCRIBE_BACKEND_CPU;
+            c.backend = ROAR_BACKEND_CPU;
+            c.decoder = ROAR_BACKEND_CPU;
+            candidates.push_back(c);
+        }
+
+        roar_status last_st = ROAR_ERR_LOAD;
+        for (const Candidate &c : candidates) {
+            transcribe_status raw = TRANSCRIBE_OK;
+            last_st = try_load_one(params.model_path, params.threads, c.load, c.backend, c.decoder,
+                                   t0, out, detail, &raw);
+            if (last_st == ROAR_OK || is_file_error(raw)) return last_st;
+        }
+        return last_st;
+    }
+
     transcribe_model_load_params load;
     transcribe_model_load_params_init(&load);
     load.backend = TRANSCRIBE_BACKEND_CPU;
+    roar_backend used_backend = ROAR_BACKEND_CPU;
+    roar_backend used_decoder = ROAR_BACKEND_CPU;
 
-    if (params.backend == ROAR_BACKEND_GPU) {
-        // Put the model on the first GPU device (e.g. Adreno through ggml's OpenCL backend); with a device handle,
-        // AUTO means exactly that device. No GPU device fails so the caller can fall back to CPU explicitly.
-        load.device = find_gpu_device();
-        if (!load.device) {
+    if (params.backend == ROAR_BACKEND_GPU ||
+        params.backend == ROAR_BACKEND_VULKAN ||
+        params.backend == ROAR_BACKEND_OPENCL) {
+        const FoundDevice dev = find_device(static_cast<roar_backend>(params.backend));
+        if (!dev.handle) {
             if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_BACKEND);
             return ROAR_ERR_BACKEND;
         }
+        load.device = dev.handle;
         load.backend = TRANSCRIBE_BACKEND_AUTO;
+        used_backend = dev.kind;
+        used_decoder = dev.kind;
     } else if (params.backend == ROAR_BACKEND_HEXAGON) {
 #ifdef ROAR_HAS_HEXAGON
         roar_hexagon_set_dsp_lib_dir(params.dsp_lib_dir);
 #endif
-        // Encoder runs on Hexagon HTP; decoder runs on CPU (default) or GPU (OpenCL) when asked.
-        load.device = find_hexagon_device();
-        if (!load.device) {
+        const FoundDevice hex = find_device(ROAR_BACKEND_HEXAGON);
+        if (!hex.handle) {
             if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_BACKEND);
             return ROAR_ERR_BACKEND;
         }
+        load.device = hex.handle;
         load.backend = TRANSCRIBE_BACKEND_AUTO;
-        if (params.decoder_backend == ROAR_BACKEND_GPU) {
-            load.decoder_device = find_gpu_device();
-            if (!load.decoder_device) {
+        used_backend = ROAR_BACKEND_HEXAGON;
+
+        if (params.decoder_backend == ROAR_BACKEND_CPU) {
+            load.decoder_backend = TRANSCRIBE_BACKEND_CPU;
+            load.decoder_device = nullptr;
+            used_decoder = ROAR_BACKEND_CPU;
+        } else if (params.decoder_backend == ROAR_BACKEND_AUTO) {
+            const FoundDevice dec = find_device(ROAR_BACKEND_GPU);
+            if (dec.handle) {
+                load.decoder_backend = TRANSCRIBE_BACKEND_AUTO;
+                load.decoder_device = dec.handle;
+                used_decoder = dec.kind;
+            } else {
+                load.decoder_backend = TRANSCRIBE_BACKEND_CPU;
+                load.decoder_device = nullptr;
+                used_decoder = ROAR_BACKEND_CPU;
+            }
+        } else {
+            const FoundDevice dec = find_device(static_cast<roar_backend>(params.decoder_backend));
+            if (!dec.handle) {
                 if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_BACKEND);
                 return ROAR_ERR_BACKEND;
             }
             load.decoder_backend = TRANSCRIBE_BACKEND_AUTO;
-        } else {
-            load.decoder_backend = TRANSCRIBE_BACKEND_CPU;
-            load.decoder_device = nullptr;
+            load.decoder_device = dec.handle;
+            used_decoder = dec.kind;
         }
     }
 
-    transcribe_session_params options;
-    transcribe_session_params_init(&options);
-    options.n_threads = std::clamp<int>(params.threads, 1, 8);
+    return try_load_one(params.model_path, params.threads, load, used_backend, used_decoder,
+                        t0, out, detail, nullptr);
+}
 
-    transcribe_model *model = nullptr;
-    transcribe_session *session = nullptr;
-    transcribe_status status = transcribe_model_load_file(params.model_path, &load, &model);
-    bool use_vocab = false;
-    if (status == TRANSCRIBE_OK) {
-        // Whisper advertises TRANSCRIBE_FEATURE_VOCABULARY too, but its vocabulary slot drops from the end over
-        // budget whereas buildHints puts highest-priority terms last for Whisper's prompt slot (which keeps the end).
-        const bool is_whisper = transcribe_model_accepts_ext_kind(
-            model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_WHISPER_RUN);
-        use_vocab = !is_whisper && transcribe_model_supports(model, TRANSCRIBE_FEATURE_VOCABULARY);
-        status = transcribe_session_init(model, &options, &session);
-    }
+bool valid_backend(int32_t b) noexcept {
+    return b == ROAR_BACKEND_CPU ||
+           b == ROAR_BACKEND_GPU ||
+           b == ROAR_BACKEND_HEXAGON ||
+           b == ROAR_BACKEND_OPENCL ||
+           b == ROAR_BACKEND_VULKAN ||
+           b == ROAR_BACKEND_AUTO;
+}
 
-    if (status != TRANSCRIBE_OK) {
-        if (session) transcribe_session_free(session);
-        if (model) transcribe_model_free(model);
-        if (detail) *detail = transcribe_status_string(status);
-        log_warn("transcribe_open: %s (%d)", transcribe_status_string(status), static_cast<int>(status));
-        return map_load_status(status);
-    }
-
-    auto *eng = new (std::nothrow) roar_engine{model, session, use_vocab};
-    if (!eng) {
-        transcribe_session_free(session);
-        transcribe_model_free(model);
-        if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_OOM);
-        return ROAR_ERR_OOM;
-    }
-
-    if (detail) *detail = transcribe_status_string(TRANSCRIBE_OK);
-    log_info("engine load: load_ms=%.1f vocab=%d", elapsed_ms(t0), use_vocab ? 1 : 0);
-    *out = eng;
-    return ROAR_OK;
+bool valid_decoder_backend(int32_t b) noexcept {
+    return b == ROAR_BACKEND_CPU ||
+           b == ROAR_BACKEND_GPU ||
+           b == ROAR_BACKEND_OPENCL ||
+           b == ROAR_BACKEND_VULKAN ||
+           b == ROAR_BACKEND_AUTO;
 }
 
 }  // namespace
@@ -265,27 +523,22 @@ roar_status engine_load(const roar_engine_params *params, roar_engine **out, con
     if (out) *out = nullptr;
     if (detail) *detail = nullptr;
 
-    if (!params || !out || params->struct_size < sizeof(roar_engine_params)) {
+    roar_engine_params full{};
+    if (!out || !unpack_engine_params(params, full)) {
         if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_INVALID_ARG);
         return ROAR_ERR_INVALID_ARG;
     }
-    if (!params->model_path || !params->model_path[0]) {
+    if (!full.model_path || !full.model_path[0]) {
         if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_INVALID_ARG);
         return ROAR_ERR_INVALID_ARG;
     }
-    if (params->backend != ROAR_BACKEND_CPU &&
-        params->backend != ROAR_BACKEND_GPU &&
-        params->backend != ROAR_BACKEND_HEXAGON) {
-        if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_INVALID_ARG);
-        return ROAR_ERR_INVALID_ARG;
-    }
-    if (params->decoder_backend != ROAR_BACKEND_CPU && params->decoder_backend != ROAR_BACKEND_GPU) {
+    if (!valid_backend(full.backend) || !valid_decoder_backend(full.decoder_backend)) {
         if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_INVALID_ARG);
         return ROAR_ERR_INVALID_ARG;
     }
 
     try {
-        return load_checked(*params, out, detail);
+        return load_checked(full, out, detail);
     } catch (const std::bad_alloc &) {
         if (detail) *detail = transcribe_status_string(TRANSCRIBE_ERR_OOM);
         return ROAR_ERR_OOM;
@@ -296,8 +549,8 @@ roar_status engine_load(const roar_engine_params *params, roar_engine **out, con
 
 void engine_free(roar_engine *engine) noexcept {
     if (!engine) return;
-    if (engine->session) transcribe_session_free(engine->session);
-    if (engine->model) transcribe_model_free(engine->model);
+    safe_free_session(engine->session);
+    safe_free_model(engine->model);
     delete engine;
 }
 
@@ -307,15 +560,16 @@ roar_status engine_transcribe(roar_engine *engine, const float *samples, size_t 
     if (!engine || !engine->session || !samples || count == 0 || count > static_cast<size_t>(INT_MAX) || !out) {
         return ROAR_ERR_INVALID_ARG;
     }
-    if (params && params->struct_size < sizeof(roar_run_params)) {
+    roar_run_params rp{};
+    if (!unpack_run_params(params, rp)) {
         return ROAR_ERR_INVALID_ARG;
     }
 
     try {
-        std::string hint_str = (params && params->hints) ? params->hints : "";
-        std::string lang = (params && params->language) ? params->language : "";
-        roar_canceller *canceller = params ? params->canceller : nullptr;
-        const int64_t job = params ? params->job : 0;
+        std::string hint_str = rp.hints ? rp.hints : "";
+        std::string lang = rp.language ? rp.language : "";
+        roar_canceller *canceller = rp.canceller;
+        const int64_t job = rp.job;
 
         const auto t0 = std::chrono::steady_clock::now();
 
@@ -375,7 +629,8 @@ roar_status engine_transcribe(roar_engine *engine, const float *samples, size_t 
         auto res = std::make_unique<roar_result>();
         res->detail = transcribe_status_string(status);
         res->timings = {tm.mel_ms, tm.encode_ms, tm.decode_ms, total_ms};
-        if (dl && dl[0]) res->language = dl;
+        // The engine reports a language only when it detected one; otherwise it used the caller's, unless refused above.
+        res->language = dl && dl[0] ? dl : lang;
 
         // A decode cut at its token budget or stopped repeating itself still holds what it heard.
         if (status != TRANSCRIBE_OK &&
@@ -409,15 +664,16 @@ roar_status engine_transcribe_long(roar_engine *engine, const float *samples, si
     if (!engine || !engine->session || !samples || count == 0 || !out) {
         return ROAR_ERR_INVALID_ARG;
     }
-    if (params && params->struct_size < sizeof(roar_run_params)) {
+    roar_run_params in_rp{};
+    if (!unpack_run_params(params, in_rp)) {
         return ROAR_ERR_INVALID_ARG;
     }
 
     try {
-        const char *hints = params ? params->hints : nullptr;
-        std::string carried_lang = (params && params->language) ? params->language : "";
-        roar_canceller *canceller = params ? params->canceller : nullptr;
-        const int64_t job = params ? params->job : 0;
+        const char *hints = in_rp.hints;
+        std::string carried_lang = in_rp.language ? in_rp.language : "";
+        roar_canceller *canceller = in_rp.canceller;
+        const int64_t job = in_rp.job;
 
         const auto t0 = std::chrono::steady_clock::now();
 

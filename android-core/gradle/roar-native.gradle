@@ -15,7 +15,7 @@ def roarToolchainScriptFile = new File(roarRepoRoot, "scripts/build-hexagon-tool
 def roarBundledPrebuiltDir = new File(roarAndroidCoreDir, "prebuilt")
 
 // Single version source: read ../package.json next to the applying module, overridable via -ProarVersion.
-// Strip at most one leading 'v' (e.g. git tag v0.1.0 -> 0.1.0) and validate semver.
+// Strip at most one leading 'v' (e.g. git tag v0.2.0 -> 0.2.0) and validate semver.
 def roarVersionProp = (providers.gradleProperty("roarVersion").orNull ?: "").trim()
 def roarRawVersion = roarVersionProp
 if (!roarRawVersion) {
@@ -80,7 +80,7 @@ abstract class CheckHexagonToolchainTask extends DefaultTask {
         "roar: Hexagon LLVM toolchain not found at ${rootDir.absolutePath} " +
         "(missing ${missing.collect { 'bin/' + it }.join(', ')}).\n" +
         "Build it once with:\n  ${setupScript.get()}\n" +
-        "Or opt out of Hexagon (CPU + OpenCL only) with -ProarHexagon=false."
+        "Or opt out of Hexagon (CPU + Vulkan + OpenCL only) with -ProarHexagon=false."
       )
     }
   }
@@ -133,7 +133,9 @@ abstract class StagePrebuiltJniLibsTask extends DefaultTask {
 
   static List<String> libsForAbi(String abi, boolean includeHexagon) {
     if (abi == "arm64-v8a") {
-      return includeHexagon ? ["libroar.so", "libroar_opencl.so", "libroar_hexagon.so"] : ["libroar.so", "libroar_opencl.so"]
+      return includeHexagon
+        ? ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so", "libroar_hexagon.so"]
+        : ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so"]
     }
     if (abi == "x86_64") {
       return ["libroar.so"]
@@ -324,6 +326,8 @@ android {
           cmakeArgs.addAll(roarOptionalCmakeProp("roarTranscribeUrl", "ROAR_TRANSCRIBE_URL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclHeadersLocal", "ROAR_OPENCL_HEADERS_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclIcdLocal", "ROAR_OPENCL_ICD_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarVulkanHeadersLocal", "ROAR_VULKAN_HEADERS_LOCAL"))
+          cmakeArgs.addAll(roarOptionalCmakeProp("roarSpirvHeadersLocal", "ROAR_SPIRV_HEADERS_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarFastrpcLocal", "ROAR_FASTRPC_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarLlamaCppLocal", "ROAR_LLAMA_CPP_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarGgmlHexagonDir", "ROAR_GGML_HEXAGON_DIR_OVERRIDE"))

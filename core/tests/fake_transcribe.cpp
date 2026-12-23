@@ -2,10 +2,12 @@
 #include "transcribe.h"
 #include "transcribe/whisper.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,14 @@ struct DeviceSpec {
     transcribe_device_type type;
     std::string name;
     std::string desc;
+    std::string kind;
+};
+
+struct LoadCall {
+    transcribe_backend_request backend = TRANSCRIBE_BACKEND_CPU;
+    transcribe_device_t device = nullptr;
+    transcribe_backend_request decoder_backend = TRANSCRIBE_BACKEND_AUTO;
+    transcribe_device_t decoder_device = nullptr;
 };
 
 struct RunCall {
@@ -62,12 +72,18 @@ struct State {
     std::vector<DeviceSpec> devices;
     transcribe_status load_status = TRANSCRIBE_OK;
     transcribe_status session_status = TRANSCRIBE_OK;
+    std::deque<transcribe_status> load_plans;
+    std::deque<transcribe_status> session_plans;
     bool model_supports_vocab = false;
     bool model_is_whisper = false;
     bool out_of_memory_on_load = false; // finding a device or keeping the DSP folder allocates
+    bool throw_on_load = false;
+    bool throw_on_session_free = false;
+    bool throw_on_model_free = false;
 
     // Recorded load observations
     int load_calls = 0;
+    std::vector<LoadCall> load_history;
     std::string last_load_path;
     transcribe_backend_request last_load_backend = TRANSCRIBE_BACKEND_CPU;
     transcribe_device_t last_load_device = nullptr;
@@ -76,9 +92,13 @@ struct State {
     int dsp_dir_set_calls = 0;
     std::string last_dsp_dir;
     bool last_dsp_dir_was_null = false;
+    std::string env_vk_cache_at_discover;
+    std::string env_vk_priority_at_discover;
     int last_n_threads = 0;
     int models_alive = 0;
     int sessions_alive = 0;
+    int session_free_calls = 0;
+    int model_free_calls = 0;
 
     // Scripted runs & recorded calls
     std::deque<RunPlan> run_plans;
@@ -155,7 +175,12 @@ void transcribe_device_info_init(struct transcribe_device_info *info) {
 }
 
 int transcribe_device_count(void) {
-    return static_cast<int>(fake_tc::state().devices.size());
+    auto &st = fake_tc::state();
+    const char *c = std::getenv("GGML_VK_PIPELINE_CACHE_DIR");
+    const char *p = std::getenv("GGML_VK_PRIORITY");
+    st.env_vk_cache_at_discover = c ? c : "";
+    st.env_vk_priority_at_discover = p ? p : "";
+    return static_cast<int>(st.devices.size());
 }
 
 transcribe_device_t transcribe_device_get(int index) {
@@ -170,6 +195,7 @@ transcribe_status transcribe_device_get_info(transcribe_device_t device, struct 
     out_info->device_type = spec->type;
     out_info->name = spec->name.c_str();
     out_info->description = spec->desc.c_str();
+    out_info->kind = spec->kind.empty() ? nullptr : spec->kind.c_str();
     return TRANSCRIBE_OK;
 }
 
@@ -184,9 +210,18 @@ transcribe_status transcribe_model_load_file(const char *path,
         st.last_load_device = params->device;
         st.last_decoder_backend = params->decoder_backend;
         st.last_decoder_device = params->decoder_device;
+        st.load_history.push_back({params->backend, params->device, params->decoder_backend, params->decoder_device});
     }
     if (out_model) *out_model = nullptr;
-    if (st.load_status != TRANSCRIBE_OK) return st.load_status;
+    if (st.throw_on_load) {
+        throw std::runtime_error("simulated vk::SystemError on load");
+    }
+    transcribe_status status = st.load_status;
+    if (!st.load_plans.empty()) {
+        status = st.load_plans.front();
+        st.load_plans.pop_front();
+    }
+    if (status != TRANSCRIBE_OK) return status;
     auto *m = new transcribe_model{};
     m->supports_vocab = st.model_supports_vocab;
     m->is_whisper = st.model_is_whisper;
@@ -210,8 +245,13 @@ bool transcribe_model_supports(const struct transcribe_model *model, transcribe_
 
 void transcribe_model_free(struct transcribe_model *model) {
     if (!model) return;
-    --fake_tc::state().models_alive;
+    auto &st = fake_tc::state();
+    ++st.model_free_calls;
+    --st.models_alive;
     delete model;
+    if (st.throw_on_model_free) {
+        throw std::runtime_error("simulated vk::SystemError on model free");
+    }
 }
 
 transcribe_status transcribe_session_init(struct transcribe_model *model,
@@ -221,7 +261,12 @@ transcribe_status transcribe_session_init(struct transcribe_model *model,
     if (params) st.last_n_threads = params->n_threads;
     if (out_session) *out_session = nullptr;
     if (!model) return TRANSCRIBE_ERR_INVALID_ARG;
-    if (st.session_status != TRANSCRIBE_OK) return st.session_status;
+    transcribe_status status = st.session_status;
+    if (!st.session_plans.empty()) {
+        status = st.session_plans.front();
+        st.session_plans.pop_front();
+    }
+    if (status != TRANSCRIBE_OK) return status;
     auto *s = new transcribe_session{};
     s->model = model;
     ++st.sessions_alive;
@@ -231,8 +276,13 @@ transcribe_status transcribe_session_init(struct transcribe_model *model,
 
 void transcribe_session_free(struct transcribe_session *session) {
     if (!session) return;
-    --fake_tc::state().sessions_alive;
+    auto &st = fake_tc::state();
+    ++st.session_free_calls;
+    --st.sessions_alive;
     delete session;
+    if (st.throw_on_session_free) {
+        throw std::runtime_error("simulated vk::SystemError on session free");
+    }
 }
 
 void transcribe_run_params_init(struct transcribe_run_params *params) {

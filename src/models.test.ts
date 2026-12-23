@@ -1,15 +1,29 @@
+import { setNativeModule } from "./native";
+import { VoiceError } from "./recording";
 import { RoarVoice, installRoarMock, modelOf, readyModel, uninstallRoarMock } from "./testing/mock";
 import {
   chooseEngine,
+  deleteModel,
   dictationLine,
+  downloadModel,
   effectiveEngine,
   engineCanRun,
   fallbackEngineAfterDelete,
+  gpuSupported,
   modelLine,
+  modelState,
   offeredModels,
   recommendedModel,
+  registerModel,
+  registeredModels,
+  setModelMirror,
   sizeLabel,
+  unregisterModel,
+  vulkanSupported,
 } from "./models";
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
 
 describe("models and engine selection", () => {
   beforeEach(() => {
@@ -17,6 +31,7 @@ describe("models and engine selection", () => {
     jest.clearAllMocks();
     RoarVoice.npuSupported.mockReturnValue(false);
     RoarVoice.gpuSupported.mockReturnValue(true);
+    RoarVoice.vulkanSupported.mockReturnValue(true);
   });
 
   afterAll(() => {
@@ -59,6 +74,19 @@ describe("models and engine selection", () => {
     expect(recommendedModel({ npu: false, gpu: false })).toBe("nano");
   });
 
+  it("reports vulkanSupported and gpuSupported safely with and without native module", () => {
+    expect(vulkanSupported()).toBe(true);
+    expect(gpuSupported()).toBe(true);
+    RoarVoice.vulkanSupported.mockReturnValueOnce(false);
+    expect(vulkanSupported()).toBe(false);
+    RoarVoice.vulkanSupported.mockImplementationOnce(() => { throw new Error("boom"); });
+    expect(vulkanSupported()).toBe(false);
+
+    setNativeModule(null);
+    expect(vulkanSupported()).toBe(false);
+    expect(gpuSupported()).toBe(false);
+  });
+
   it("chooses fallback engine after deletion", () => {
     const bothReady = { whisper: readyModel("whisper"), nano: readyModel("nano") } as any;
     expect(fallbackEngineAfterDelete(["nano"], bothReady, ["whisper", "nano"])).toBe("whisper");
@@ -86,5 +114,254 @@ describe("models and engine selection", () => {
       .toBe("Downloading 42% · 220 MB of 528 MB");
     expect(modelLine(modelOf("whisper", { status: "failed", problem: "space", bytes: 100_000_000 })))
       .toBe("Download stopped: not enough space · 100 MB of 886 MB");
+  });
+});
+
+describe("custom model registration, mirrors, and downloadModel", () => {
+  beforeEach(() => {
+    installRoarMock();
+    jest.clearAllMocks();
+  });
+
+  afterAll(() => {
+    uninstallRoarMock();
+  });
+
+  it("registers path and url models with defaults, tracks registeredModels, and uses registered name in dictationLine", async () => {
+    const pathState = registerModel({
+      id: "custom-cohere",
+      family: "cohere",
+      path: "/data/user/0/app/files/cohere.gguf",
+      name: "Medical Cohere",
+    });
+    expect(pathState).toMatchObject({ model: "custom-cohere", status: "ready", percent: 100 });
+    expect(modelState("custom-cohere")).toMatchObject({ model: "custom-cohere", status: "ready" });
+
+    const urlState = registerModel({
+      id: "custom-whisper",
+      family: "whisper",
+      url: "https://models.example.com/custom-whisper.gguf",
+      sha256: HASH_A,
+      size: 400_000_000,
+    });
+    expect(urlState).toMatchObject({ model: "custom-whisper", status: "absent", size: 400_000_000 });
+
+    const list = registeredModels();
+    expect(list).toEqual([
+      {
+        id: "custom-cohere",
+        family: "cohere",
+        path: "/data/user/0/app/files/cohere.gguf",
+        name: "Medical Cohere",
+        hints: true,
+        strict: true,
+        npu: true,
+        gpu: "vulkan",
+      },
+      {
+        id: "custom-whisper",
+        family: "whisper",
+        url: "https://models.example.com/custom-whisper.gguf",
+        sha256: HASH_A,
+        size: 400_000_000,
+        name: "custom-whisper",
+        hints: true,
+        strict: false,
+        npu: true,
+        gpu: "vulkan",
+      },
+    ]);
+    // Mutating returned array does not affect internal registry.
+    list.pop();
+    expect(registeredModels()).toHaveLength(2);
+
+    // dictationLine uses registered name, or falls back to id when unregistered.
+    expect(dictationLine({ model: "custom-cohere", audioMs: 5_000, ms: 800, waitMs: 0, processor: "GPU" }))
+      .toBe("Medical Cohere on GPU: 5.0 s of speech in 0.8 s");
+    expect(dictationLine({ model: "custom-whisper", audioMs: 5_000, ms: 800, waitMs: 0, processor: "CPU" }))
+      .toBe("custom-whisper on CPU: 5.0 s of speech in 0.8 s");
+
+    // Re-registering with identical settings is an idempotent no-op.
+    const again = registerModel({
+      id: "custom-cohere",
+      family: "cohere",
+      path: "/data/user/0/app/files/cohere.gguf",
+      name: "Medical Cohere",
+    });
+    expect(again).toEqual(pathState);
+    expect(registeredModels()).toHaveLength(2);
+
+    // deleteModel rejects with badModel on caller-owned path models, succeeds on url models.
+    await expect(deleteModel("custom-cohere")).rejects.toMatchObject({ code: "badModel" });
+    await expect(deleteModel("custom-whisper")).resolves.toBeUndefined();
+
+    // unregisterModel removes it from the registry; dictationLine then falls back to the raw id.
+    await unregisterModel("custom-cohere");
+    expect(registeredModels().map((m) => m.id)).toEqual(["custom-whisper"]);
+    expect(dictationLine({ model: "custom-cohere", audioMs: 5_000, ms: 800, waitMs: 0, processor: "GPU" }))
+      .toBe("custom-cohere on GPU: 5.0 s of speech in 0.8 s");
+  });
+
+  it("propagates native registration and mirror errors as VoiceError with native codes", async () => {
+    registerModel({ id: "m1", family: "whisper", path: "/data/m1.gguf" });
+
+    // Catalog ID collision -> duplicateModel
+    expect(() => registerModel({ id: "whisper", family: "whisper", path: "/data/w.gguf" }))
+      .toThrow(VoiceError);
+    try {
+      registerModel({ id: "whisper", family: "whisper", path: "/data/w.gguf" });
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("duplicateModel");
+    }
+
+    // Re-registering same id with different settings -> duplicateModel, registry preserved
+    try {
+      registerModel({ id: "m1", family: "cohere", path: "/data/other.gguf" });
+      fail("expected duplicateModel");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("duplicateModel");
+    }
+    expect(registeredModels()).toHaveLength(1);
+    expect(registeredModels()[0].family).toBe("whisper");
+
+    // Bad id -> badModel
+    try {
+      registerModel({ id: "123-bad", family: "whisper", path: "/data/x.gguf" });
+      fail("expected badModel");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("badModel");
+    }
+
+    // Bad URL (http, non-default port, credentials) -> badUrl
+    for (const badUrl of [
+      "http://models.example.com/m.gguf",
+      "https://models.example.com:8443/m.gguf",
+      "https://user:pass@models.example.com/m.gguf",
+    ]) {
+      try {
+        registerModel({ id: "bad-url-model", family: "whisper", url: badUrl, sha256: HASH_A });
+        fail(`expected badUrl for ${badUrl}`);
+      } catch (e) {
+        expect(e).toBeInstanceOf(VoiceError);
+        expect((e as VoiceError).code).toBe("badUrl");
+      }
+      try {
+        setModelMirror("whisper", badUrl);
+        fail(`expected badUrl mirror for ${badUrl}`);
+      } catch (e) {
+        expect(e).toBeInstanceOf(VoiceError);
+        expect((e as VoiceError).code).toBe("badUrl");
+      }
+    }
+
+    // Valid mirror and clearing mirror
+    setModelMirror("whisper", "https://mirror.example.com/whisper.gguf");
+    expect(RoarVoice.setModelMirror).toHaveBeenCalledWith("whisper", "https://mirror.example.com/whisper.gguf");
+    setModelMirror("whisper", null);
+    expect(RoarVoice.setModelMirror).toHaveBeenCalledWith("whisper", null);
+
+    // Unknown model mirror -> noModel; local path model mirror -> badModel
+    try {
+      setModelMirror("does-not-exist", "https://mirror.example.com/x.gguf");
+      fail("expected noModel");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("noModel");
+    }
+    try {
+      setModelMirror("m1", "https://mirror.example.com/m1.gguf");
+      fail("expected badModel");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("badModel");
+    }
+
+    // Unregistering catalog model -> badModel
+    await expect(unregisterModel("whisper")).rejects.toMatchObject({ code: "badModel" });
+  });
+
+  it("throws noContext when native module is absent for registration, mirrors, unregister, and options download", async () => {
+    setNativeModule(null);
+
+    try {
+      registerModel({ id: "m1", family: "whisper", path: "/data/m1.gguf" });
+      fail("expected noContext");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("noContext");
+    }
+
+    try {
+      setModelMirror("whisper", "https://mirror.example.com/w.gguf");
+      fail("expected noContext");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("noContext");
+    }
+
+    await expect(unregisterModel("m1")).rejects.toMatchObject({ code: "noContext" });
+
+    // Old boolean/omitted downloadModel remains a silent no-op without native module.
+    expect(() => downloadModel("whisper")).not.toThrow();
+    expect(() => downloadModel("whisper", true)).not.toThrow();
+
+    // Options form throws noContext without native module.
+    try {
+      downloadModel("whisper", { mobileData: true });
+      fail("expected noContext");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("noContext");
+    }
+  });
+
+  it("supports both legacy boolean and new options forms of downloadModel", () => {
+    registerModel({
+      id: "remote-1",
+      family: "cohere",
+      url: "https://models.example.com/r1.gguf",
+      sha256: HASH_A,
+    });
+
+    // Legacy boolean form passes (model, mobileData) and swallows errors silently.
+    downloadModel("whisper");
+    expect(RoarVoice.downloadModel).toHaveBeenLastCalledWith("whisper", false);
+    downloadModel("whisper", true);
+    expect(RoarVoice.downloadModel).toHaveBeenLastCalledWith("whisper", true);
+    expect(() => downloadModel("unknown-id", false)).not.toThrow();
+
+    // Options form forwards (model, mobileData, url, sha256) and surfaces errors as VoiceError.
+    downloadModel("remote-1", {
+      mobileData: true,
+      url: "https://cdn.example.com/r1.gguf",
+      sha256: HASH_A,
+    });
+    expect(RoarVoice.downloadModel).toHaveBeenLastCalledWith(
+      "remote-1",
+      true,
+      "https://cdn.example.com/r1.gguf",
+      HASH_A,
+    );
+
+    // Mismatched sha256 -> VoiceError("badModel")
+    try {
+      downloadModel("remote-1", { sha256: HASH_B });
+      fail("expected badModel");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("badModel");
+    }
+
+    // Bad URL in options -> VoiceError("badUrl")
+    try {
+      downloadModel("whisper", { url: "http://insecure.example.com/w.gguf" });
+      fail("expected badUrl");
+    } catch (e) {
+      expect(e).toBeInstanceOf(VoiceError);
+      expect((e as VoiceError).code).toBe("badUrl");
+    }
   });
 });

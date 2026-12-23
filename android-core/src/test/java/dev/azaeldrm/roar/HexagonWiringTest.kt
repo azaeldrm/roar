@@ -232,7 +232,7 @@ class HexagonWiringTest {
   private fun routeEngines(hex: SpeechLib?, gpu: SpeechLib, cpu: SpeechLib): (ModelPin) -> List<SpeechLib> = { pin ->
     listOfNotNull(
       if (pin.npuDecoder != null) hex else null,
-      if (pin.gpu) gpu else null,
+      if (pin.gpu == GpuBackend.OPENCL) gpu else null,
       cpu,
     )
   }
@@ -266,7 +266,7 @@ class HexagonWiringTest {
     assertEquals("ok-CPU", cohereOut)
     assertEquals("CPU", session.processor)
     assertTrue(session.fellBack)
-    assertTrue(logs.any { it.contains("Hexagon NPU couldn't load") })
+    assertTrue(logs.any { it.contains("couldn't load") })
   }
 
   @Test fun hexagonTranscribeFailureRetriesSamePieceOnFallbackAndRetriesHexagonNextDictation() {
@@ -277,7 +277,7 @@ class HexagonWiringTest {
     val session = Session(routeEngines(hex, gpu, cpu), { 4 }) { logs += it }
 
     // First piece fails on Hexagon and falls back immediately to GPU so the user gets text.
-    val r1 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, allowNpu = true)
+    val r1 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, sameDictation = false)
     assertNotNull(r1)
     assertEquals("ok-GPU", r1!!.text)
     assertEquals("GPU", r1.processor)
@@ -285,15 +285,15 @@ class HexagonWiringTest {
     assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
     assertEquals(listOf("load", "transcribe 1"), gpu.events)
 
-    // Subsequent piece in the same dictation (allowNpu = false) stays on GPU without retrying Hexagon.
-    val r2 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, allowNpu = false)
+    // Subsequent piece in the same dictation (sameDictation = true) stays on GPU without retrying Hexagon.
+    val r2 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 1, { 1 }, sameDictation = true)
     assertEquals("ok-GPU", r2!!.text)
     assertEquals(listOf("load", "transcribe 1", "free 1"), hex.events)
     assertEquals(listOf("load", "transcribe 1", "transcribe 1"), gpu.events)
 
-    // Next dictation (allowNpu = true) tries Hexagon again and succeeds once Hexagon recovers.
+    // Next dictation (sameDictation = false) tries Hexagon again and succeeds once Hexagon recovers.
     hex.heard = "ok-NPU".toByteArray()
-    val r3 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 2, { 2 }, allowNpu = true)
+    val r3 = session.transcribePiece(ModelPin.whisper, { File("whisper.gguf") }, directFloats(16), "h", null, 2, { 2 }, sameDictation = false)
     assertEquals("ok-NPU", r3!!.text)
     assertEquals("NPU", r3.processor)
     assertFalse(session.fellBack)

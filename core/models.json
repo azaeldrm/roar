@@ -16,6 +16,18 @@
     "url": "https://codeload.github.com/KhronosGroup/OpenCL-ICD-Loader/tar.gz/ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f",
     "sha256": "2af329e7873817e8d568e9716532b8958bf722aef5ffa693718e0a6b52e94059"
   },
+  "vulkanHeaders": {
+    "tag": "vulkan-sdk-1.4.370.0",
+    "commit": "ca4ece43971296ea761ab4d80425b2bdc142db71",
+    "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/ca4ece43971296ea761ab4d80425b2bdc142db71",
+    "sha256": "f8824478c88810ab1430de1a603874158fdcf45ab9784dc4d0c30b693ccede13"
+  },
+  "spirvHeaders": {
+    "tag": "vulkan-sdk-1.4.370.0",
+    "commit": "fb1379425b16e58dcbdda7be0f8604a7f5cdce78",
+    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/fb1379425b16e58dcbdda7be0f8604a7f5cdce78",
+    "sha256": "392a1bdee677e72186fa1bebca50231bc66a3c266ea3288a8aec5f2ff61e0074"
+  },
   "llamaCpp": {
     "commit": "ddf699022c3ad086134cb41aa1d6f0cea66c8996",
     "url": "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/ddf699022c3ad086134cb41aa1d6f0cea66c8996",
@@ -38,11 +50,11 @@
       "prefix": "whisper-large-v3-turbo-q8_0",
       "size": 886381728,
       "sha256": "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
-      "url": "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q8_0.gguf",
-      "gpu": true,
+      "url": "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-large-v3-turbo-Q8_0.gguf",
+      "gpu": "opencl",
       "hints": true,
       "strict": false,
-      "npuDecoder": "gpu"
+      "npuDecoder": "vulkan"
     },
     {
       "id": "whisperSmall",
@@ -50,10 +62,11 @@
       "prefix": "whisper-small-q8_0",
       "size": 269751136,
       "sha256": "9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860",
-      "url": "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q8_0.gguf",
-      "gpu": false,
+      "url": "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-small-Q8_0.gguf",
+      "gpu": "vulkan",
       "hints": true,
-      "strict": false
+      "strict": false,
+      "npuDecoder": "vulkan"
     },
     {
       "id": "nano",
@@ -61,11 +74,11 @@
       "prefix": "cohere-transcribe-2.0-nano-q8_0",
       "size": 527797280,
       "sha256": "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
-      "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
-      "gpu": false,
+      "url": "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-nano-Q8_0.gguf",
+      "gpu": "vulkan",
       "hints": false,
       "strict": true,
-      "npuDecoder": "cpu"
+      "npuDecoder": "vulkan"
     },
     {
       "id": "cohere2b",
@@ -73,11 +86,11 @@
       "prefix": "cohere-transcribe-2.0-q8_0",
       "size": 2352361856,
       "sha256": "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
-      "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
-      "gpu": false,
+      "url": "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-Q8_0.gguf",
+      "gpu": "vulkan",
       "hints": true,
       "strict": true,
-      "npuDecoder": "cpu"
+      "npuDecoder": "vulkan"
     }
   ]
 }

@@ -3,8 +3,16 @@ export {
   getNative,
   requireNative,
   setNativeModule,
+  type AnyModelId,
+  type CustomModel,
+  type CustomModelId,
+  type CustomModelPath,
+  type CustomModelUrl,
+  type DownloadOptions,
   type Heard,
   type LevelEvent,
+  type ModelFamily,
+  type ModelGpuBackend,
   type ModelId,
   type ModelState,
   type RoarVoiceNative,
@@ -29,9 +37,15 @@ export {
   npuSupported,
   offeredModels,
   recommendedModel,
+  registerModel,
+  registeredModels,
   setMobileDataDownloads,
+  setModelMirror,
   sizeLabel,
+  unregisterModel,
+  vulkanSupported,
   type LastDictation,
+  type RegisteredModel,
 } from "./models";
 
 export {
@@ -60,6 +74,10 @@ export {
 
 export {
   useModelStates,
+  useRoarDictation,
   useVoiceEngine,
+  type DictationStatus,
+  type RoarDictation,
   type UseModelStatesOptions,
+  type UseRoarDictationOptions,
 } from "./hooks";
