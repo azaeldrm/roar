@@ -420,6 +420,7 @@ test("npm pack list includes every file a consumer build needs and no build, tes
     [/^core\/tests\//, "C++ test files"],
     [/^(?:android|android-core)\/src\/test\//, "Kotlin test files"],
     [/^jvm\//, "JVM test harness"],
+    [/^site\//, "website assets"],
     [/^bench\//, "benchmark harness"],
     [/^scripts\/(?:build-aar|verify-aar|package-release|consumer-smoke)\.sh$/, "release-only script"],
     [/\.test\.(?:ts|js|mjs)$/, "JS/TS test files"],
@@ -429,11 +430,13 @@ test("npm pack list includes every file a consumer build needs and no build, tes
   assert.deepEqual(unwanted, [], `npm pack includes unwanted files:\n${unwanted.join("\n")}`);
 });
 
-test("no prebuilt/ directory or native binary is tracked anywhere in git (gradle-wrapper jars excepted)", () => {
+test("no prebuilt/ directory or native binary is tracked anywhere in git (gradle-wrapper jars and static site media excepted)", () => {
   const allowedBinaries = new Set([
     "android-core/gradle/wrapper/gradle-wrapper.jar",
     "jvm/gradle/wrapper/gradle-wrapper.jar",
+    "site/card.png",
   ]);
+  const allowedWebAssets = /^site\/fonts\/[^/]+\.woff2$/;
   const binaryExt = /\.(?:so|a|o|bin|elf|dll|exe|dylib|jar|aar|zip|tgz|gz|xz|apk|dex|class|wasm)$/i;
   const violations = [];
   for (const rel of listRepoFiles()) {
@@ -441,7 +444,7 @@ test("no prebuilt/ directory or native binary is tracked anywhere in git (gradle
       violations.push(`${rel}: tracked file under prebuilt/`);
       continue;
     }
-    if (allowedBinaries.has(rel)) continue;
+    if (allowedBinaries.has(rel) || allowedWebAssets.test(rel)) continue;
     if (binaryExt.test(rel)) {
       violations.push(`${rel}: binary file extension not allowed in git`);
       continue;
