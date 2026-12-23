@@ -15,7 +15,7 @@ Each model is a single verified `Q8_0` GGUF file downloaded from Hugging Face on
 | `whisper` | Whisper Large-v3-Turbo (`Q8_0`) | Hexagon encoder + OpenCL GPU decoder | OpenCL GPU (encoder + decoder) | CPU fallback | 886 MB | Whisper prompt (200-token budget) |
 | `whisperSmall` | Whisper Small (`Q8_0`) | — | — | CPU (`armv8.2-a+dotprod+fp16`) | 270 MB | Whisper prompt |
 | `nano` | Cohere Transcribe 2.0-nano (`Q8_0`) | Hexagon encoder + CPU decoder | — | CPU fallback | 528 MB | Post-processed via `fixSpelling` (SCOWL) |
-| `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon encoder + CPU decoder | — | CPU fallback (slow: 3.7–5.3 s for an 11 s clip on the S24 Ultra, about 2.6 GB of RAM) | 2.35 GB | Decoder PhraseBoost trie + `fixSpelling` |
+| `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon encoder + CPU decoder | — | CPU fallback (3.1–3.5 s for an 11 s clip on the S24 Ultra, ~2.5 GB RAM) | 2.35 GB | Decoder PhraseBoost trie + `fixSpelling` |
 
 NPU acceleration runs on Snapdragon 8 Gen 3 (`SM8650` / `pineapple`, Hexagon v75, `arm64-v8a`) when the APK includes the Hexagon DSP asset. Other phones fall back cleanly to OpenCL GPU (`whisper`) or CPU (`nano`, `whisperSmall`) without ever loading `libroar_hexagon.so`.
 
@@ -28,10 +28,13 @@ Measured on a **Samsung Galaxy S24 Ultra** (Snapdragon 8 Gen 3, Hexagon v75, unp
 | Model & Route | RTF | 11 s Clip Total (mel / enc / dec) | Warm Load | Word Error Rate (80 clips) |
 |---|---|---|---|---|
 | `cohere2b` — NPU + CPU decoder | **0.118** | **1,035 ms** (11 / 367 / 655 ms) | 2.4–3.1 s | **2.69%** (64/80 perfect) |
+| `cohere2b` — CPU | 0.32–0.37 | 3,100–3,545 ms | ~92 ms | 2.69% |
 | `nano` — NPU + CPU decoder | **0.076** | **630 ms** (12 / 122 / 479 ms) | 1.0–1.1 s | **4.38%** (55/80 perfect) |
 | `nano` — CPU | 0.124 | 1,109 ms (14 / 549 / 541 ms) | 39–80 ms | 4.38% |
 | `whisper` — NPU + GPU decoder | **0.103** | **1,126 ms** (60 / 544 / 516 ms) | 2.3–2.4 s* | **5.71%** (52/80 perfect) |
 | `whisper` — OpenCL GPU | 0.336 | 6,188 ms (74 / 5,196 / 942 ms) | — | 5.72% |
+| `whisper` — CPU | 1.454 | 18,874 ms (63 / 17,529 / 1,273 ms) | ~65 ms | 5.31% |
+| `whisperSmall` — CPU | 0.338 | 3,790 ms (46 / 2,497 / 1,239 ms) | ~77 ms | 4.81% |
 
 *\*`whisper`'s very first load after install compiles and caches its OpenCL decoder kernels (~25–29 s once); subsequent loads take ~2.3–2.9 s.*
 
