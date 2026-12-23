@@ -1,0 +1,565 @@
+/// Low-level C ABI declarations (`roar.h`, ABI 2) and private marshaling helpers.
+///
+/// Trust boundary:
+/// - All raw FFI operations on [[Native]] are `priv fn`, so callers outside `roar`
+///   can reach `libroar` only through the validated, linear-handle API in `roar.blood`.
+/// - Zero `std.Unsafe`: pointer fields inside mutable `@repr(C)` structs use pointer-width
+///   `std.ffi.CSize`, bridged to typed opaque handles (`RawAddr`) inside this package.
+/// - The unsized `roar_engine_params_init` and `roar_model_info_init` symbols are intentionally
+///   NOT bound; only `*_init_sized` are used.
+namespace roar
+
+/// Opaque non-null C address handle (`const void *` / `void *` across C ABI).
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawAddr { priv raw: u64 }
+
+/// Opaque C handles for Roar objects. Wrapped in public linear handles in `roar.blood`.
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawChunker { priv raw: u64 }
+
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawPieces { priv raw: u64 }
+
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawCanceller { priv raw: u64 }
+
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawEngine { priv raw: u64 }
+
+@repr(transparent) @derive(Copy, std.Eq)
+priv struct RawResult { priv raw: u64 }
+
+// ============================================================================
+// `@repr(C)` structs matching `core/include/roar.h` (verified against layout-lp64.json)
+// ============================================================================
+
+@repr(C)
+priv struct RawModelInfo {
+    struct_size: std.ffi.CSize,
+    id: std.ffi.CSize,
+    name: std.ffi.CSize,
+    file_name: std.ffi.CSize,
+    size: u64,
+    sha256: std.ffi.CSize,
+    url: std.ffi.CSize,
+    gpu: i32,
+    hints: i32,
+    strict: i32,
+    npu: i32,
+    npu_decoder: i32,
+    gpu_backend: i32,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawPiece {
+    index: i32,
+    start: i32,
+    end: i32,
+    has_overlap: i32,
+    reason: i32,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawChunkerParams {
+    struct_size: std.ffi.CSize,
+    rate: i32,
+    min_ms: i32,
+    max_ms: i32,
+    pause_ms: i32,
+    fallback_window_ms: i32,
+    fallback_overlap_ms: i32,
+    voice_rms: f64,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawBlock {
+    struct_size: std.ffi.CSize,
+    rms: f64,
+    level: f32,
+    muted: i32,
+    has_piece: i32,
+    piece: RawPiece,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawFinish {
+    struct_size: std.ffi.CSize,
+    kind: i32,
+    start: i32,
+    end: i32,
+    has_tail: i32,
+    tail: RawPiece,
+    audio_ms: i64,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawEngineParams {
+    struct_size: std.ffi.CSize,
+    model_path: std.ffi.CSize,
+    backend: i32,
+    threads: i32,
+    decoder_backend: i32,
+    dsp_lib_dir: std.ffi.CSize,
+    pipeline_cache_dir: std.ffi.CSize,
+    low_priority: i32,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawRunParams {
+    struct_size: std.ffi.CSize,
+    hints: std.ffi.CSize,
+    language: std.ffi.CSize,
+    canceller: std.ffi.CSize,
+    job: i64,
+}
+
+@repr(C) @derive(Copy)
+priv struct RawTimings {
+    mel_ms: f64,
+    encode_ms: f64,
+    decode_ms: f64,
+    total_ms: f64,
+}
+
+// ============================================================================
+// `extern service Native`: all 46 `roar_*` symbols (excluding unsized *_init)
+// plus `strlen`, `memcpy`, and `@c_symbol("blood_roar_log_cb")`.
+// ============================================================================
+
+/// Native `libroar` FFI capability service.
+///
+/// Every operation is `priv`, so consumers only wire `provide { roar.Native }`
+/// at their program root or test (with `Dep { name: "roar", allow_ffi: true }`)
+/// and call the safe public Blood API.
+///
+/// Marked `shareable` so scoped `PoolTasks` workers can call thread-safe
+/// `roar_cancel` and run engines moved across threads (each linear `Engine`
+/// enforces single-call exclusivity).
+pub shareable extern service Native {
+    // Version, status, string free
+    priv fn abi_version() -> i32 = "roar_abi_version";
+    priv fn status_name(status: i32) -> Option<std.ffi.CStr> = "roar_status_name";
+    priv fn string_free(s: Option<RawAddr>) = "roar_string_free";
+
+    // Log callback
+    priv fn log_set(
+        cb: Option<std.ffi.CFn<fn(i32, Option<std.ffi.CStr>, Option<RawAddr>) -> ()>>,
+        user: Option<RawAddr>,
+    ) = "roar_log_set";
+    @c_symbol("blood_roar_log_cb")
+    priv fn log_cb_addr() -> std.ffi.CFn<fn(i32, Option<std.ffi.CStr>, Option<RawAddr>) -> ()>;
+
+    // Model catalog
+    priv fn model_count() -> i32 = "roar_model_count";
+    priv fn model_at(index: i32, mut out: RawModelInfo) -> i32 = "roar_model_at";
+    priv fn model_find(id: std.ffi.CStr, mut out: RawModelInfo) -> i32 = "roar_model_find";
+    priv fn model_info_init_sized(mut info: RawModelInfo, struct_size: std.ffi.CSize) = "roar_model_info_init_sized";
+
+    // WAV
+    priv fn wav_samples(
+        @ptr bytes: Option<[u8]>,
+        size: std.ffi.CSize,
+        @ptr mut error: [u8],
+        error_size: std.ffi.CSize,
+    ) -> i64 = "roar_wav_samples";
+    priv fn wav_read(
+        @ptr bytes: Option<[u8]>,
+        size: std.ffi.CSize,
+        @ptr mut out: [f32],
+        capacity: std.ffi.CSize,
+        @ptr mut error: [u8],
+        error_size: std.ffi.CSize,
+    ) -> i32 = "roar_wav_read";
+    priv fn wav_size_pcm16(count: std.ffi.CSize) -> std.ffi.CSize = "roar_wav_size_pcm16";
+    priv fn wav_write_pcm16(
+        @ptr samples: Option<[f32]>,
+        count: std.ffi.CSize,
+        @ptr mut out: [u8],
+        capacity: std.ffi.CSize,
+    ) -> i32 = "roar_wav_write_pcm16";
+
+    // Live chunker
+    priv fn chunker_params_init(mut params: RawChunkerParams) = "roar_chunker_params_init";
+    priv fn chunker_create(params: Option<RawChunkerParams>) -> Option<RawChunker> = "roar_chunker_create";
+    priv fn chunker_free(chunker: Option<RawChunker>) = "roar_chunker_free";
+    priv fn chunker_feed(
+        chunker: RawChunker,
+        @ptr pcm: Option<[i16]>,
+        offset: i32,
+        count: i32,
+        rms: f64,
+        mut piece: RawPiece,
+    ) -> i32 = "roar_chunker_feed";
+    priv fn block_init(mut block: RawBlock) = "roar_block_init";
+    priv fn chunker_capture(
+        chunker: RawChunker,
+        @ptr pcm: Option<[i16]>,
+        offset: i32,
+        count: i32,
+        mut out: RawBlock,
+    ) -> i32 = "roar_chunker_capture";
+    priv fn finish_init(mut finish: RawFinish) = "roar_finish_init";
+    priv fn chunker_finish(
+        chunker: RawChunker,
+        @ptr pcm: Option<[i16]>,
+        strict: i32,
+        mut out: RawFinish,
+    ) -> i32 = "roar_chunker_finish";
+    priv fn chunker_speech_span(
+        chunker: RawChunker,
+        strict: i32,
+        mut start: i32,
+        mut end: i32,
+    ) -> i32 = "roar_chunker_speech_span";
+    priv fn chunker_describe(chunker: RawChunker) -> Option<RawAddr> = "roar_chunker_describe";
+
+    // Piece conversion
+    priv fn piece_samples(start: i32, end: i32) -> std.ffi.CSize = "roar_piece_samples";
+    priv fn pcm16_to_float(
+        @ptr pcm: Option<[i16]>,
+        start: i32,
+        end: i32,
+        @ptr mut out: [f32],
+        capacity: std.ffi.CSize,
+    ) -> i32 = "roar_pcm16_to_float";
+
+    // Offline splitting
+    priv fn split(
+        @ptr samples: Option<[f32]>,
+        count: std.ffi.CSize,
+        strict: i32,
+        mut out: Option<RawPieces>,
+    ) -> i32 = "roar_split";
+    priv fn pieces_count(pieces: RawPieces) -> i32 = "roar_pieces_count";
+    priv fn pieces_get(
+        pieces: RawPieces,
+        index: i32,
+        mut piece: RawPiece,
+        mut pcm: Option<RawAddr>,
+        mut count: std.ffi.CSize,
+    ) -> i32 = "roar_pieces_get";
+    priv fn pieces_free(pieces: Option<RawPieces>) = "roar_pieces_free";
+
+    // Text merge & thread sizing
+    priv fn merge_texts(
+        prev: std.ffi.CStr,
+        next: std.ffi.CStr,
+        has_overlap: i32,
+        hints: Option<std.ffi.CStr>,
+    ) -> Option<RawAddr> = "roar_merge_texts";
+    priv fn threads_for(@ptr max_freqs: Option<[i64]>, count: i32, cores: i32) -> i32 = "roar_threads_for";
+
+    // Cancellation
+    priv fn canceller_create() -> Option<RawCanceller> = "roar_canceller_create";
+    priv fn cancel(canceller: RawCanceller, job: i64) = "roar_cancel";
+    priv fn canceller_free(canceller: Option<RawCanceller>) = "roar_canceller_free";
+
+    // Engine & transcription
+    priv fn engine_params_init_sized(mut params: RawEngineParams, struct_size: std.ffi.CSize) = "roar_engine_params_init_sized";
+    priv fn engine_load(
+        params: RawEngineParams,
+        mut out: Option<RawEngine>,
+        mut detail: Option<RawAddr>,
+    ) -> i32 = "roar_engine_load";
+    priv fn engine_free(engine: Option<RawEngine>) = "roar_engine_free";
+    priv fn engine_backend(engine: RawEngine) -> i32 = "roar_engine_backend";
+    priv fn engine_decoder_backend(engine: RawEngine) -> i32 = "roar_engine_decoder_backend";
+
+    priv fn run_params_init(mut params: RawRunParams) = "roar_run_params_init";
+    priv fn transcribe(
+        engine: RawEngine,
+        @ptr samples: Option<[f32]>,
+        count: std.ffi.CSize,
+        params: Option<RawRunParams>,
+        mut out: Option<RawResult>,
+    ) -> i32 = "roar_transcribe";
+    priv fn transcribe_long(
+        engine: RawEngine,
+        @ptr samples: Option<[f32]>,
+        count: std.ffi.CSize,
+        strict: i32,
+        params: Option<RawRunParams>,
+        mut out: Option<RawResult>,
+    ) -> i32 = "roar_transcribe_long";
+
+    priv fn result_text(result: RawResult) -> Option<std.ffi.CStr> = "roar_result_text";
+    priv fn result_language(result: RawResult) -> Option<std.ffi.CStr> = "roar_result_language";
+    priv fn result_detail(result: RawResult) -> Option<std.ffi.CStr> = "roar_result_detail";
+    priv fn result_timings(result: RawResult) -> RawTimings = "roar_result_timings";
+    priv fn result_free(result: Option<RawResult>) = "roar_result_free";
+
+    // Standard C helpers for copying out of C-owned pointers without `std.Unsafe`
+    priv fn c_strlen(s: RawAddr) -> std.ffi.CSize = "strlen";
+    priv fn c_memcpy_u8(@ptr mut dst: [u8], src: RawAddr, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_memcpy_f32(@ptr mut dst: [f32], src: RawAddr, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+
+    // Struct-to-byte copy helpers for runtime layout verification against layout-lp64.json
+    priv fn c_copy_model_info(@ptr mut dst: [u8], src: RawModelInfo, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_piece(@ptr mut dst: [u8], src: RawPiece, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_chunker_params(@ptr mut dst: [u8], src: RawChunkerParams, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_block(@ptr mut dst: [u8], src: RawBlock, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_finish(@ptr mut dst: [u8], src: RawFinish, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_engine_params(@ptr mut dst: [u8], src: RawEngineParams, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_run_params(@ptr mut dst: [u8], src: RawRunParams, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+    priv fn c_copy_timings(@ptr mut dst: [u8], src: RawTimings, n: std.ffi.CSize) -> Option<RawAddr> = "memcpy";
+}
+
+// ============================================================================
+// Private zero-init constructors & marshaling helpers
+// ============================================================================
+
+priv fn raw_piece_zero() -> RawPiece {
+    RawPiece { index: 0i32, start: 0i32, end: 0i32, has_overlap: 0i32, reason: 0i32 }
+}
+
+priv fn raw_model_info_zero() -> RawModelInfo {
+    let z = std.ffi.CSize.from_u64(0u64)
+    RawModelInfo {
+        struct_size: z,
+        id: z,
+        name: z,
+        file_name: z,
+        size: 0u64,
+        sha256: z,
+        url: z,
+        gpu: 0i32,
+        hints: 0i32,
+        strict: 0i32,
+        npu: 0i32,
+        npu_decoder: 0i32,
+        gpu_backend: 0i32,
+    }
+}
+
+priv fn raw_chunker_params_zero() -> RawChunkerParams {
+    RawChunkerParams {
+        struct_size: std.ffi.CSize.from_u64(0u64),
+        rate: 0i32,
+        min_ms: 0i32,
+        max_ms: 0i32,
+        pause_ms: 0i32,
+        fallback_window_ms: 0i32,
+        fallback_overlap_ms: 0i32,
+        voice_rms: 0.0,
+    }
+}
+
+priv fn raw_block_zero() -> RawBlock {
+    RawBlock {
+        struct_size: std.ffi.CSize.from_u64(0u64),
+        rms: 0.0,
+        level: 0.0f32,
+        muted: 0i32,
+        has_piece: 0i32,
+        piece: raw_piece_zero(),
+    }
+}
+
+priv fn raw_finish_zero() -> RawFinish {
+    RawFinish {
+        struct_size: std.ffi.CSize.from_u64(0u64),
+        kind: 0i32,
+        start: 0i32,
+        end: 0i32,
+        has_tail: 0i32,
+        tail: raw_piece_zero(),
+        audio_ms: 0i64,
+    }
+}
+
+priv fn raw_engine_params_zero() -> RawEngineParams {
+    let z = std.ffi.CSize.from_u64(0u64)
+    RawEngineParams {
+        struct_size: z,
+        model_path: z,
+        backend: 0i32,
+        threads: 0i32,
+        decoder_backend: 0i32,
+        dsp_lib_dir: z,
+        pipeline_cache_dir: z,
+        low_priority: 0i32,
+    }
+}
+
+priv fn raw_run_params_zero() -> RawRunParams {
+    let z = std.ffi.CSize.from_u64(0u64)
+    RawRunParams {
+        struct_size: z,
+        hints: z,
+        language: z,
+        canceller: z,
+        job: 0i64,
+    }
+}
+
+priv fn raw_timings_zero() -> RawTimings {
+    RawTimings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 }
+}
+
+priv fn cstr_from_str_checked(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try {
+        std.ffi.CStr.from_str(s)?
+    } catch {
+        std.Malformed { .. } => fail Error.InteriorNul,
+    }
+}
+
+priv fn cstr_to_owned(c: std.ffi.CStr) -> str fails { Error } {
+    try {
+        c.to_str()?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidUtf8 { at },
+    }
+}
+
+priv fn raw_addr_to_str(addr: u64) -> str needs { Native } fails { Error } {
+    if addr == 0u64 { return "" }
+    let ptr = RawAddr { raw: addr }
+    let n = Native.c_strlen(ptr).to_u64()
+    if n == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n { buf.push(0u8) }
+    let _ = Native.c_memcpy_u8(mut buf, ptr, std.ffi.CSize.from_u64(n))
+    try {
+        std.text.from_utf8(buf)?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidUtf8 { at },
+    }
+}
+
+priv fn opt_raw_addr_to_str(p: Option<RawAddr>) -> str needs { Native } fails { Error } {
+    match p {
+        .Some(a) => raw_addr_to_str(a.raw)?,
+        .None => "",
+    }
+}
+
+/// Copies a NUL-terminated error buffer filled by `roar_wav_*` into an owned `str`,
+/// returning `.None` if empty or not valid UTF-8.
+priv fn error_buf_to_str(buf: [u8]) -> Option<str> {
+    let nul = std.bytes.find_byte(buf, 0u64, buf.len, 0u8)
+    if nul == 0u64 { return .None }
+    let slice = buf[0u64..nul]
+    try {
+        Option<str>.Some(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn status_to_error(code: i32, move detail: str) -> Error {
+    match code {
+        1i32 => Error.InvalidArg { detail },
+        2i32 => Error.OutOfMemory { detail },
+        3i32 => Error.Load { detail },
+        4i32 => Error.Backend { detail },
+        5i32 => Error.Cancelled { detail },
+        6i32 => Error.Failed { detail },
+        7i32 => Error.Format { detail },
+        _ => Error.UnknownStatus { code, detail },
+    }
+}
+
+priv fn status_name_or_unknown(code: i32) -> str needs { Native } {
+    match Native.status_name(code) {
+        .Some(c) => try { c.to_str()? } catch { std.Malformed { .. } => "unknown" },
+        .None => "unknown",
+    }
+}
+
+priv fn raw_piece_to_public(p: RawPiece) -> Piece {
+    Piece {
+        index: p.index,
+        start: p.start,
+        end: p.end,
+        has_overlap: p.has_overlap != 0i32,
+        reason: CutReason.from_i32(p.reason),
+    }
+}
+
+priv fn raw_timings_to_public(t: RawTimings) -> Timings {
+    Timings {
+        mel_ms: t.mel_ms,
+        encode_ms: t.encode_ms,
+        decode_ms: t.decode_ms,
+        total_ms: t.total_ms,
+    }
+}
+
+// ============================================================================
+// Log callback trampoline (`@c_fn("blood_roar_log_cb")`)
+//
+// `user` holds a generation-tagged `std.hot` shared handle (not a raw pointer).
+// `std.hot.try_box_lease` checks both slot state and 20-bit generation atomically,
+// so any callback still in flight after `LogSink.close()` observes `.Invalid` and
+// returns cleanly without dereferencing freed memory or trapping.
+// ============================================================================
+
+priv struct LogBuffer {
+    entries: Vec<LogEntry>,
+    head: u64,
+    cap: u64,
+    dropped: u64,
+}
+
+priv fn log_buffer_new(cap: u64) -> LogBuffer {
+    LogBuffer { entries: [], head: 0u64, cap, dropped: 0u64 }
+}
+
+priv fn log_buffer_push(mut buf: LogBuffer, move entry: LogEntry) {
+    if buf.cap == 0u64 {
+        buf.dropped += 1u64
+        return
+    }
+    if buf.entries.len() < buf.cap {
+        buf.entries.push(move entry)
+    } else {
+        let idx = buf.head
+        buf.entries[idx] = move entry
+        buf.head = (idx + 1u64) % buf.cap
+        buf.dropped += 1u64
+    }
+}
+
+priv fn log_buffer_drain(mut buf: LogBuffer) -> Vec<LogEntry> {
+    let n = buf.entries.len()
+    if n == 0u64 { return [] }
+    if buf.head == 0u64 {
+        return std.mem.take<Vec<LogEntry>>(mut buf.entries)
+    }
+    let raw = std.mem.take<Vec<LogEntry>>(mut buf.entries)
+    let start = buf.head
+    buf.head = 0u64
+    let out: Vec<LogEntry> = Vec.with_capacity(n)
+    for i in start..n { out.push(raw[i].clone()) }
+    for i in 0u64..start { out.push(raw[i].clone()) }
+    out
+}
+
+priv const LOG_BOX_KEY: std.hot.BoxKey<LogBuffer> = std.hot.box_key<LogBuffer>()
+
+@c_fn("blood_roar_log_cb")
+pub fn roar_log_trampoline(level: i32, line: Option<std.ffi.CStr>, user: Option<RawAddr>) {
+    let .Some(cstr) = line else { return }
+    let .Some(u) = user else { return }
+    let handle = u.raw
+    if handle == 0u64 { return }
+    let tries: u64 = 0u64
+    while tries < 256u64 {
+        match std.hot.try_box_lease<LogBuffer>(handle, LOG_BOX_KEY) {
+            .Claimed(pair) => {
+                let (lease, buf) = move pair
+                let decoded: Option<str> = try { Option<str>.Some(cstr.to_str()?) } catch { std.Malformed { .. } => .None }
+                if decoded is .Some(msg) {
+                    log_buffer_push(mut buf, move LogEntry { level: LogLevel.from_i32(level), message: msg })
+                }
+                std.hot.box_restore<LogBuffer>(move lease, move buf)
+                return
+            }
+            .Invalid => return,
+            .Busy => {
+                tries += 1u64
+            }
+        }
+    }
+}

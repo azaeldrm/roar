@@ -1,0 +1,1503 @@
+/// Tests for `verify_model`, `verify_file_sha256`, `transcribe_file`, streaming `Dictation`,
+/// `dictate_channel`, `DictationEvents` (Live/Fake/Noop), 25-round concurrency stress,
+/// `BLOOD_THREADS=1` / `Tasks.Deterministic` refusal, and real-model streaming + cancel.
+namespace roar
+
+// ============================================================================
+// Helpers & custom test layers for offline Dictation testing
+// ============================================================================
+
+priv struct ScriptedCall {
+    hints: Option<str>,
+    language: Option<str>,
+    sample_count: u64,
+}
+
+priv struct ScriptedState {
+    calls: Vec<ScriptedCall>,
+    replies: Vec<Transcript>,
+    fail_on_call: Option<u64>,
+    fail_error: Error,
+    delay_ms: u64,
+    next_job: i64,
+    cancelled_jobs: Vec<i64>,
+}
+
+priv fn scripted_state_new(replies: Vec<Transcript>) -> ScriptedState {
+    ScriptedState {
+        calls: [],
+        replies: replies.clone(),
+        fail_on_call: .None,
+        fail_error: Error.Failed { detail: "scripted failure" },
+        delay_ms: 0u64,
+        next_job: 1i64,
+        cancelled_jobs: [],
+    }
+}
+
+priv fn scripted_job_cancelled(st: ScriptedState, job: i64) -> bool {
+    for j in st.cancelled_jobs {
+        if j == job { return true }
+    }
+    false
+}
+
+priv fn release_scripted_state(move st: std.sync.Shared<std.sync.Mutex<ScriptedState>>) {
+    std.sync.Shared.release_mutex<ScriptedState>(move st)
+}
+
+priv fn release_shared_bool_atomic(move a: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic<bool>(move a)
+}
+
+priv fn scripted_run_job(
+    state: std.sync.Shared<std.sync.Mutex<ScriptedState>>,
+    cancel_flag: std.sync.Shared<std.sync.WaitFlag>,
+    samples: [f32],
+    options: RunOptions,
+    job: i64,
+) -> Transcript fails { Error } {
+    let (delay_ms, fail_now, fail_err, reply, was_cancelled): (u64, bool, Error, Transcript, bool) =
+        std.sync.Shared.with_mutex<ScriptedState, (u64, bool, Error, Transcript, bool)>(state) { mut st =>
+            let idx = st.calls.len()
+            st.calls.push(ScriptedCall {
+                hints: options.hints.clone(),
+                language: options.language.clone(),
+                sample_count: samples.len,
+            })
+            let should_fail = match st.fail_on_call {
+                .Some(target) => idx == target,
+                .None => false,
+            }
+            let rep = if idx < st.replies.len() {
+                st.replies[idx].clone()
+            } else if !st.replies.is_empty() {
+                st.replies[st.replies.len() - 1u64].clone()
+            } else {
+                Transcript.new("ok", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+            }
+            (st.delay_ms, should_fail, st.fail_error.clone(), rep, scripted_job_cancelled(st, job))
+        }
+    if was_cancelled {
+        fail Error.Cancelled { detail: "scripted cancelled" }
+    }
+    if delay_ms > 0u64 {
+        let elapsed: u64 = 0u64
+        while elapsed < delay_ms {
+            let step: u64 = if delay_ms - elapsed < 25u64 { delay_ms - elapsed } else { 25u64 }
+            wait_shared_wait_flag_ms(cancel_flag, step * 1_000_000u64)
+            let cancelled_now = std.sync.Shared.with_mutex<ScriptedState, bool>(state) { mut st => scripted_job_cancelled(st, job) }
+            if cancelled_now {
+                fail Error.Cancelled { detail: "scripted cancelled mid-run" }
+            }
+            elapsed += step
+        }
+    }
+    if fail_now {
+        fail fail_err
+    }
+    reply
+}
+
+/// Offline scripted `Roar` layer supporting per-call replies, call recording, injected
+/// failure on a chosen piece index, and per-job cancellable simulated latency via `WaitFlag`.
+priv layer Roar.Scripted(
+    move state: std.sync.Shared<std.sync.Mutex<ScriptedState>>,
+    move cancel_flag: std.sync.Shared<std.sync.WaitFlag>,
+    active_backend: Backend,
+): Roar {
+    defer close_shared_wait_flag(move cancel_flag)
+    defer release_scripted_state(move state)
+
+    fn transcribe(samples: [f32], options: RunOptions) -> Transcript fails { Error } {
+        let job = std.sync.Shared.with_mutex<ScriptedState, i64>(state) { mut st =>
+            let j = st.next_job
+            st.next_job += 1i64
+            j
+        }
+        scripted_run_job(state, cancel_flag, samples, options, job)?
+    }
+
+    fn transcribe_long(samples: [f32], _strict: bool, options: RunOptions) -> Transcript fails { Error } {
+        let job = std.sync.Shared.with_mutex<ScriptedState, i64>(state) { mut st =>
+            let j = st.next_job
+            st.next_job += 1i64
+            j
+        }
+        scripted_run_job(state, cancel_flag, samples, options, job)?
+    }
+
+    fn next_job() -> i64 {
+        std.sync.Shared.with_mutex<ScriptedState, i64>(state) { mut st =>
+            let j = st.next_job
+            st.next_job += 1i64
+            j
+        }
+    }
+
+    fn transcribe_job(samples: [f32], options: RunOptions, job: i64) -> Transcript fails { Error } {
+        scripted_run_job(state, cancel_flag, samples, options, job)?
+    }
+
+    fn transcribe_long_job(samples: [f32], _strict: bool, options: RunOptions, job: i64) -> Transcript fails { Error } {
+        scripted_run_job(state, cancel_flag, samples, options, job)?
+    }
+
+    fn cancel_job(job: i64) {
+        std.sync.Shared.with_mutex<ScriptedState, ()>(state) { mut st =>
+            if !scripted_job_cancelled(st, job) {
+                st.cancelled_jobs.push(job)
+            }
+        }
+        notify_shared_wait_flag(cancel_flag)
+    }
+
+    fn backend() -> Backend { active_backend }
+    fn decoder_backend() -> Backend { active_backend }
+}
+
+priv fn close_cancel_source(move c: std.tasks.CancelSource) {
+    c.close()
+}
+
+@derive(Copy)
+priv struct CancelTriggerCfg {
+    level_ms: i64,
+    on_piece: bool,
+}
+
+/// Custom `DictationEvents` layer that calls `cancel.cancel()` from inside `on_level` or
+/// `on_piece_done` to prove callback-initiated cancellation never deadlocks.
+priv layer DictationEvents.CancelOnTrigger(
+    move cancel: std.tasks.CancelSource,
+    cfg: CancelTriggerCfg,
+    move fired: std.sync.Shared<std.sync.Atomic<bool>>,
+): DictationEvents {
+    defer release_shared_bool_atomic(move fired)
+    defer close_cancel_source(move cancel)
+
+    fn on_level(_level: f32, elapsed_ms: i64) {
+        if cfg.level_ms >= 0i64 && elapsed_ms >= cfg.level_ms {
+            fired.with { a => a.store(true, std.sync.Ordering.Release) }
+            cancel.cancel()
+        }
+    }
+
+    fn on_muted() {}
+
+    fn on_piece_done(_piece: PieceDone) {
+        if cfg.on_piece {
+            fired.with { a => a.store(true, std.sync.Ordering.Release) }
+            cancel.cancel()
+        }
+    }
+
+    fn on_error(_error: Error) {}
+}
+
+priv fn append_tone_pcm16(mut dst: Vec<i16>, count: u64, amp: i16) {
+    for i in 0u64..count {
+        let v: i16 = if (i % 16u64) < 8u64 { amp } else { -amp }
+        dst.push(v)
+    }
+}
+
+priv fn append_silence_pcm16(mut dst: Vec<i16>, count: u64) {
+    for _ in 0u64..count { dst.push(0i16) }
+}
+
+priv fn floats_to_pcm16(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(samples.len)
+    for s in samples {
+        let scaled = s.to_f64() * 32767.0
+        let clamped = if scaled > 32767.0 {
+            32767.0
+        } else if scaled < -32768.0 {
+            -32768.0
+        } else {
+            scaled
+        }
+        out.push(clamped.to_i32().to_i16())
+    }
+    out
+}
+
+/// Builds a synthetic 2-piece PCM16 recording: 13 s loud + 1 s silence + 3 s loud (17 s total).
+priv fn make_two_piece_pcm16() -> Vec<i16> {
+    let pcm: Vec<i16> = Vec.with_capacity(272000u64)
+    append_tone_pcm16(mut pcm, 208000u64, 12000i16)
+    append_silence_pcm16(mut pcm, 16000u64)
+    append_tone_pcm16(mut pcm, 48000u64, 12000i16)
+    pcm
+}
+
+/// Builds a synthetic 3-piece PCM16 recording: (13 s loud + 1 s silence) x 2 + 3 s loud (31 s total).
+priv fn make_three_piece_pcm16() -> Vec<i16> {
+    let pcm: Vec<i16> = Vec.with_capacity(496000u64)
+    append_tone_pcm16(mut pcm, 208000u64, 12000i16)
+    append_silence_pcm16(mut pcm, 16000u64)
+    append_tone_pcm16(mut pcm, 208000u64, 12000i16)
+    append_silence_pcm16(mut pcm, 16000u64)
+    append_tone_pcm16(mut pcm, 48000u64, 12000i16)
+    pcm
+}
+
+// ============================================================================
+// 1. verify_file_sha256 & verify_model tests
+// ============================================================================
+
+test "verify_file_sha256 and verify_model check exact size, sha256, and error variants" {
+    provide { std.sys.Host, Native } {
+        assert abi_version() == ABI_VERSION
+        let ok: bool = std.r#test.with_temp_dir("roar-verify") { dir =>
+            let fpath = "$dir/sample.bin"
+            let payload: Vec<u8> = [114u8, 111u8, 97u8, 114u8] // "roar"
+            std.sys.Fs.write(fpath, payload)?
+
+            // Compute expected sha256 directly via std.crypto.Sha256 (no hardcoded model hash).
+            let h = std.crypto.Sha256.new()
+            h.update([114u8, 111u8, 97u8, 114u8])
+            let expected_hex = std.enc.hex_32(h.finish())
+
+            // Exact match succeeds
+            let verified_size = verify_file_sha256(fpath, .Some(4u64), expected_hex)?
+            assert verified_size == 4u64
+            let verified_no_size = verify_file_sha256(fpath, .None, expected_hex)?
+            assert verified_no_size == 4u64
+
+            // Size mismatch fails SizeMismatch
+            let bad_size = try {
+                let _ = verify_file_sha256(fpath, .Some(5u64), expected_hex)?
+                false
+            } catch {
+                Error.SizeMismatch { expected, actual } => expected == 5u64 && actual == 4u64
+                _ => ?
+            }
+            assert bad_size
+
+            // Same size, wrong checksum fails ChecksumMismatch
+            let wrong_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+            let bad_hash = try {
+                let _ = verify_file_sha256(fpath, .Some(4u64), wrong_hex)?
+                false
+            } catch {
+                Error.ChecksumMismatch { expected, actual } => expected == wrong_hex && actual == expected_hex
+                _ => ?
+            }
+            assert bad_hash
+
+            // Bad hash length fails InvalidArg
+            let bad_len = try {
+                let _ = verify_file_sha256(fpath, .None, "abcd")?
+                false
+            } catch {
+                Error.InvalidArg { .. } => true
+                _ => ?
+            }
+            assert bad_len
+
+            // Missing file fails Io
+            let missing = try {
+                let _ = verify_file_sha256("$dir/missing.gguf", .None, expected_hex)?
+                false
+            } catch {
+                Error.Io { detail } => !detail.is_empty()
+                _ => ?
+            }
+            assert missing
+
+            // verify_model unknown id fails InvalidArg
+            let bad_id = try {
+                let _ = verify_model(fpath, "does-not-exist")?
+                false
+            } catch {
+                Error.InvalidArg { .. } => true
+                _ => ?
+            }
+            assert bad_id
+
+            // verify_model on tiny file fails SizeMismatch against catalog entry
+            let model_size_err = try {
+                let _ = verify_model(fpath, "whisperSmall")?
+                false
+            } catch {
+                Error.SizeMismatch { expected, actual } => expected > 4u64 && actual == 4u64
+                _ => ?
+            }
+            assert model_size_err
+
+            // verify_model on missing file fails Io
+            let model_missing = try {
+                let _ = verify_model("$dir/no-model.gguf", "whisperSmall")?
+                false
+            } catch {
+                Error.Io { .. } => true
+                _ => ?
+            }
+            assert model_missing
+
+            true
+        }?
+        assert ok
+    }
+}
+
+// ============================================================================
+// 2. Dictation offline tests: regrouping, events, silent, muted, finish twice
+// ============================================================================
+
+test "Dictation regroups arbitrary blocks to 50 ms, emits ~20 Hz levels, flushes tail, hides text in Show" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP multi-thread dictation test: Tasks.width() < 2")
+            return
+        }
+
+        let secret = "private-dictation-words"
+        let fake = Transcript.new(
+            secret,
+            .Some("en"),
+            "ok",
+            Timings { mel_ms: 1.5, encode_ms: 2.5, decode_ms: 3.5, total_ms: 7.5 },
+        )
+        let ev_log = std.sync.Shared.new_mutex<Vec<DictationEvent>>([])
+        defer std.sync.Shared.release_mutex<Vec<DictationEvent>>(move ev_log)
+        let ev_log_layer = ev_log.share()
+        let res: DictationResult = provide { Roar.Fake(fake, .Cpu), DictationEvents.Fake(move ev_log_layer) } {
+            Dictation.open<DictationResult>(DictationConfig {}) { mut d =>
+                // Feed 2.0 s + 250 samples (32,250 samples = 40 full 50 ms blocks + 1 partial block)
+                // in irregular sizes: 1, 13, 333, 800, 1999, 4000...
+                let audio: Vec<i16> = []
+                append_tone_pcm16(mut audio, 32250u64, 12000i16)
+                let sizes: Vec<u64> = [1u64, 13u64, 333u64, 800u64, 1999u64, 4000u64, 777u64, 2500u64]
+                let pos: u64 = 0u64
+                let si: u64 = 0u64
+                while pos < audio.len() {
+                    let sz = sizes[si % sizes.len()]
+                    let rem = audio.len() - pos
+                    let take = if sz < rem { sz } else { rem }
+                    d.feed(audio.view_of()[pos..(pos + take)])?
+                    pos += take
+                    si += 1u64
+                }
+                assert d.elapsed_ms() == 2000i64
+                let fin = d.finish()?
+
+                // Second finish fails SessionClosed (never hangs)
+                let second_fin = try { let _ = d.finish()?; false } catch {
+                    Error.SessionClosed => true
+                    _ => ?
+                }
+                assert second_fin
+
+                // Feed after finish fails SessionClosed
+                let feed_after = try { d.feed([100i16, -100i16])?; false } catch {
+                    Error.SessionClosed => true
+                    _ => ?
+                }
+                assert feed_after
+
+                fin
+            }?
+        }
+        let events = std.sync.Shared.with_mutex<Vec<DictationEvent>, Vec<DictationEvent>>(ev_log) { mut v => std.mem.take<Vec<DictationEvent>>(mut v) }
+        let level_count: u64 = 0u64
+        let piece_done_count: u64 = 0u64
+        let prev_ms: i64 = 0i64
+        for ev in events {
+            match ev {
+                .Level { level, elapsed_ms } => {
+                    assert level >= 0.0f32 && level <= 1.0f32
+                    assert elapsed_ms >= prev_ms
+                    prev_ms = elapsed_ms
+                    level_count += 1u64
+                }
+                .PieceDone { .. } => piece_done_count += 1u64,
+                .Muted => assert false,
+                .Error { .. } => assert false,
+            }
+        }
+        // 40 full 50 ms blocks during feed + 1 partial 250-sample block flushed at finish = 41
+        assert level_count == 41u64
+        assert piece_done_count == 1u64
+        assert res.text() == secret
+        assert res.language == .Some("en")
+        assert res.pieces == 1u64
+        assert res.audio_ms > 0i64
+        assert res.wait_after_stop_ms >= 0i64
+        assert res.timings.total_ms == 7.5
+        // Privacy: Show must never reveal spoken words
+        let shown = std.text.show(res)
+        assert !shown.contains(secret)
+        assert !shown.contains("private")
+        assert shown.contains("bytes: ${secret.len()}")
+    }
+}
+
+test "Dictation reports Silent on quiet/empty audio and Muted on 1 s of exact zeros" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP multi-thread dictation test: Tasks.width() < 2")
+            return
+        }
+
+        let fake = Transcript.new("ignored", .None, "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+
+        // 1. Empty session -> Error.Silent
+        let silent_empty: bool = provide { Roar.Fake(fake, .Cpu), DictationEvents.Noop } {
+            Dictation.open<bool>(DictationConfig {}) { mut d =>
+                try { let _ = d.finish()?; false } catch {
+                    Error.Silent => true
+                    _ => ?
+                }
+            }?
+        }
+        assert silent_empty
+
+        // 2. Low-amplitude sub-threshold noise (not exact zeros) -> Error.Silent
+        let silent_quiet: bool = provide { Roar.Fake(fake, .Cpu), DictationEvents.Noop } {
+            Dictation.open<bool>(DictationConfig {}) { mut d =>
+                let quiet: Vec<i16> = []
+                append_tone_pcm16(mut quiet, 16000u64, 5i16) // rms ~0.00015 < 0.004
+                d.feed(quiet.view_of())?
+                try { let _ = d.finish()?; false } catch {
+                    Error.Silent => true
+                    _ => ?
+                }
+            }?
+        }
+        assert silent_quiet
+
+        // 2b. Speech detected, but engine returns empty/whitespace text -> Error.Silent (single & streamed)
+        {
+            let empty_reply = Transcript.new("   \n\t ", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+            let single_empty_silent: bool = provide { Roar.Fake(empty_reply, .Cpu), DictationEvents.Noop } {
+                Dictation.open<bool>(DictationConfig {}) { mut d =>
+                    let loud: Vec<i16> = []
+                    append_tone_pcm16(mut loud, 16000u64, 12000i16)
+                    d.feed(loud.view_of())?
+                    try { let _ = d.finish()?; false } catch {
+                        Error.Silent => true
+                        _ => ?
+                    }
+                }?
+            }
+            assert single_empty_silent
+
+            let two_piece_pcm = make_two_piece_pcm16()
+            let streamed_empty_silent: bool = provide { Roar.Fake(empty_reply, .Vulkan), DictationEvents.Noop } {
+                Dictation.open<bool>(DictationConfig {}) { mut d =>
+                    d.feed(two_piece_pcm.view_of())?
+                    try { let _ = d.finish()?; false } catch {
+                        Error.Silent => true
+                        _ => ?
+                    }
+                }?
+            }
+            assert streamed_empty_silent
+        }
+
+        // 3. Muted mic (1.5 s of exact zeros from start) -> on_muted + feed fails Muted + finish fails Muted
+        let ev_ch = std.sync.Channel.unbounded<DictationEvent>()
+        defer std.sync.Channel.release<DictationEvent>(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        let muted_ok: bool = provide { Roar.Fake(fake, .Cpu), DictationEvents.Live(move ev_sink) } {
+            Dictation.open<bool>(DictationConfig {}) { mut d =>
+                let zeros: Vec<i16> = []
+                append_silence_pcm16(mut zeros, 24000u64)
+                let feed_muted = try {
+                    d.feed(zeros.view_of())?
+                    false
+                } catch {
+                    Error.Muted => true
+                    _ => ?
+                }
+                assert feed_muted
+                assert d.is_muted()
+                let finish_muted = try {
+                    let _ = d.finish()?
+                    false
+                } catch {
+                    Error.Muted => true
+                    _ => ?
+                }
+                assert finish_muted
+                // Second finish fails SessionClosed
+                let finish_again = try {
+                    let _ = d.finish()?
+                    false
+                } catch {
+                    Error.SessionClosed => true
+                    _ => ?
+                }
+                finish_again
+            }?
+        }
+        assert muted_ok
+        let evs: Vec<DictationEvent> = []
+        let _ = ev_ch.drain(mut evs)
+        let saw_muted = false
+        for ev in evs {
+            if ev is .Muted { saw_muted = true }
+        }
+        assert saw_muted
+    }
+}
+
+// ============================================================================
+// 3. min_ms default (CPU=30s vs GPU=12s), catalog strict/hints, concurrent worker,
+//    language propagation, overlap merge, and piece failure stopping later pieces
+// ============================================================================
+
+test "Dictation defaults min_ms by backend, enforces catalog hints flag, runs worker concurrently, and propagates language" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP multi-thread dictation test: Tasks.width() < 2")
+            return
+        }
+
+        let two_piece_pcm = make_two_piece_pcm16()
+
+        // (a) Backend.Cpu default min_ms=30000 -> 17 s recording stays single piece
+        {
+            let st = std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new([
+                Transcript.new("single cpu", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 2.0, decode_ms: 3.0, total_ms: 6.0 }),
+            ]))
+            defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+            let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            defer close_shared_wait_flag(move wf)
+            let st_s = st.share()
+            let wf_s = wf.share()
+            let res: DictationResult = provide { Roar.Scripted(move st_s, move wf_s, .Cpu), DictationEvents.Noop } {
+                Dictation.open<DictationResult>(DictationConfig {
+                    model_id: .Some("nano"), // catalog: strict=true, hints=false
+                    hints: .Some("Roar, OpenCL"),
+                }) { mut d =>
+                    d.feed(two_piece_pcm.view_of())?
+                    d.finish()?
+                }?
+            }
+            let (call_len, first_hints): (u64, Option<str>) = std.sync.Shared.with_mutex<ScriptedState, (u64, Option<str>)>(st) { mut s =>
+                (s.calls.len(), s.calls[0].hints.clone())
+            }
+            assert res.pieces == 1u64
+            assert call_len == 1u64
+            // nano does not accept hints -> hints must NOT be passed to Roar
+            assert first_hints == .None
+        }
+
+        // (b) Backend.Vulkan default min_ms=12000 + whisperSmall (hints=true) -> cuts concurrently during feed!
+        {
+            let st = std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new([
+                Transcript.new("the quick brown fox", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 2.0, decode_ms: 3.0, total_ms: 6.0 }),
+                Transcript.new("brown fox jumps over", .None, "ok", Timings { mel_ms: 2.0, encode_ms: 3.0, decode_ms: 4.0, total_ms: 9.0 }),
+            ]))
+            defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+            let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            defer close_shared_wait_flag(move wf)
+            let ev_log = std.sync.Shared.new_mutex<Vec<DictationEvent>>([])
+            defer std.sync.Shared.release_mutex<Vec<DictationEvent>>(move ev_log)
+            let saw_background_before_finish = false
+
+            let st_s = st.share()
+            let wf_s = wf.share()
+            let ev_s = ev_log.share()
+            let res: DictationResult = provide { Roar.Scripted(move st_s, move wf_s, .Vulkan), DictationEvents.Fake(move ev_s) } {
+                Dictation.open<DictationResult>(DictationConfig {
+                    model_id: .Some("whisperSmall"), // catalog: strict=false, hints=true
+                    hints: .Some("Roar, OpenCL"),
+                }) { mut d =>
+                    // Feed first 14 s (13 s loud + 1 s pause) -> triggers cut 0
+                    d.feed(two_piece_pcm.view_of()[0u64..224000u64])?
+                    // Give background worker up to 500 ms to transcribe piece 0 WHILE capture continues!
+                    let poll_wf = std.sync.WaitFlag.new()
+                    defer poll_wf.close()
+                    let spins: u64 = 0u64
+                    while spins < 50u64 {
+                        let done_calls = std.sync.Shared.with_mutex<ScriptedState, u64>(st) { mut s => s.calls.len() }
+                        if done_calls >= 1u64 {
+                            saw_background_before_finish = true
+                            break
+                        }
+                        let _ = poll_wf.wait_timeout(10_000_000u64)
+                        spins += 1u64
+                    }
+                    // Now feed final 3 s loud and finish
+                    d.feed(two_piece_pcm.view_of()[224000u64..272000u64])?
+                    d.finish()?
+                }?
+            }
+            assert saw_background_before_finish
+            let (call_len, h0, h1, l0, l1): (u64, Option<str>, Option<str>, Option<str>, Option<str>) =
+                std.sync.Shared.with_mutex<ScriptedState, (u64, Option<str>, Option<str>, Option<str>, Option<str>)>(st) { mut s =>
+                    (s.calls.len(), s.calls[0].hints.clone(), s.calls[1].hints.clone(), s.calls[0].language.clone(), s.calls[1].language.clone())
+                }
+            let evs = std.sync.Shared.with_mutex<Vec<DictationEvent>, Vec<DictationEvent>>(ev_log) { mut v => std.mem.take<Vec<DictationEvent>>(mut v) }
+            assert call_len == 2u64
+            // whisperSmall accepts hints -> both pieces received them
+            assert h0 == .Some("Roar, OpenCL")
+            assert h1 == .Some("Roar, OpenCL")
+            // Piece 0 had no language (auto-detected "en"); piece 1 received "en"!
+            assert l0 == .None
+            assert l1 == .Some("en")
+            // Final result reports detected language, 2 pieces, summed timings, merged text
+            assert res.pieces == 2u64
+            assert res.language == .Some("en")
+            assert res.timings.mel_ms == 3.0
+            assert res.timings.encode_ms == 5.0
+            assert res.timings.decode_ms == 7.0
+            assert res.timings.total_ms == 15.0
+            assert res.text().contains("quick") && res.text().contains("jumps")
+            let piece_events: u64 = 0u64
+            for ev in evs {
+                if ev is .PieceDone { .. } { piece_events += 1u64 }
+            }
+            assert piece_events == 2u64
+        }
+
+        // (c) Explicit language passed to ALL pieces and returned in DictationResult.language
+        {
+            let st = std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new([
+                Transcript.new("hola mundo", .None, "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+                Transcript.new("otra frase", .None, "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+            ]))
+            defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+            let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            defer close_shared_wait_flag(move wf)
+            let st_s = st.share()
+            let wf_s = wf.share()
+            let res: DictationResult = provide { Roar.Scripted(move st_s, move wf_s, .Cpu), DictationEvents.Noop } {
+                Dictation.open<DictationResult>(DictationConfig {
+                    min_ms: .Some(12000i32),
+                    language: .Some("es"),
+                }) { mut d =>
+                    d.feed(two_piece_pcm.view_of())?
+                    d.finish()?
+                }?
+            }
+            let (call_len, l0, l1): (u64, Option<str>, Option<str>) =
+                std.sync.Shared.with_mutex<ScriptedState, (u64, Option<str>, Option<str>)>(st) { mut s =>
+                    (s.calls.len(), s.calls[0].language.clone(), s.calls[1].language.clone())
+                }
+            assert call_len == 2u64
+            assert l0 == .Some("es")
+            assert l1 == .Some("es")
+            assert res.language == .Some("es")
+        }
+    }
+}
+
+test "Dictation failed piece stops later pieces and surfaces error in finish and event stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP multi-thread dictation test: Tasks.width() < 2")
+            return
+        }
+
+        let pcm3 = make_three_piece_pcm16()
+        let init = scripted_state_new([
+            Transcript.new("first piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+            Transcript.new("second piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+            Transcript.new("third piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+        ])
+        init.fail_on_call = .Some(1u64)
+        init.fail_error = Error.Failed { detail: "piece-1-boom" }
+        let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
+        defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+        let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer close_shared_wait_flag(move wf)
+        let ev_ch = std.sync.Channel.unbounded<DictationEvent>()
+        defer std.sync.Channel.release<DictationEvent>(move ev_ch)
+
+        let st_s = st.share()
+        let wf_s = wf.share()
+        let ev_sink = ev_ch.sink()
+        let failed_ok: bool = provide { Roar.Scripted(move st_s, move wf_s, .Cpu), DictationEvents.Live(move ev_sink) } {
+            Dictation.open<bool>(DictationConfig { min_ms: .Some(12000i32) }) { mut d =>
+                d.feed(pcm3.view_of())?
+                try {
+                    let _ = d.finish()?
+                    false
+                } catch {
+                    Error.Failed { detail } => detail == "piece-1-boom"
+                    _ => ?
+                }
+            }?
+        }
+        assert failed_ok
+        let call_len = std.sync.Shared.with_mutex<ScriptedState, u64>(st) { mut s => s.calls.len() }
+        // Piece 0 succeeded, piece 1 failed, piece 2 was NEVER attempted
+        assert call_len == 2u64
+        let evs: Vec<DictationEvent> = []
+        let _ = ev_ch.drain(mut evs)
+        let saw_err = false
+        for ev in evs {
+            if ev is .Error { error: Error.Failed { detail } } && detail == "piece-1-boom" {
+                saw_err = true
+            }
+        }
+        assert saw_err
+    }
+}
+
+// ============================================================================
+// 4. Cancellation (callback-triggered, cross-thread during finish, early drop)
+//    + 25-round concurrency stress + Tasks.Deterministic / BLOOD_THREADS=1 refusal
+// ============================================================================
+
+test "Dictation callback cancel, cross-thread cancel during finish, early drop, and SchedulerWidth refusal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+
+        // (a) Under Tasks.Deterministic (width == 1), Dictation.open refuses up front without hanging
+        let dummy_t = Transcript.new("x", .None, "ok", Timings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 })
+        let dummy_b = Backend.Cpu
+        let det_refused: bool = provide {
+            std.tasks.Tasks.Deterministic,
+            Roar.Fake(dummy_t, dummy_b),
+            DictationEvents.Noop,
+        } {
+            try {
+                let _ = Dictation.open<u64>(DictationConfig {}) { mut _d => 1u64 }?
+                false
+            } catch {
+                Error.SchedulerWidth { width, required } => width == 1u64 && required == 2u64
+                _ => ?
+            }
+        }
+        assert det_refused
+
+        // (b) Under BLOOD_THREADS=1 (PoolTasks.width() < 2), Dictation.open refuses up front cleanly
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP multi-thread dictation cancel test: Tasks.width() < 2 (verifying SchedulerWidth refusal)")
+            let pool_refused: bool = provide {
+                Roar.Fake(dummy_t, dummy_b),
+                DictationEvents.Noop,
+            } {
+                try {
+                    let _ = Dictation.open<u64>(DictationConfig {}) { mut _d => 1u64 }?
+                    false
+                } catch {
+                    Error.SchedulerWidth { width, required } => width < 2u64 && required == 2u64
+                    _ => ?
+                }
+            }
+            assert pool_refused
+            return
+        }
+
+        let two_piece_pcm = make_two_piece_pcm16()
+
+        // (c) Callback calling cancel.cancel() inside on_level -> no deadlock, Cancelled
+        {
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            let fired = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic<bool>(move fired)
+            let fake = Transcript.new("x", .None, "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+            let c_s = cancel.share()
+            let f_s = fired.share()
+            let tcfg = CancelTriggerCfg { level_ms: 250i64, on_piece: false }
+            let cancelled_in_cb: bool = provide {
+                Roar.Fake(fake, .Cpu),
+                DictationEvents.CancelOnTrigger(move c_s, tcfg, move f_s),
+            } {
+                Dictation.open_with_cancel<bool>(DictationConfig {}, cancel) { mut d =>
+                    let feed_c = try {
+                        d.feed(two_piece_pcm.view_of()[0u64..16000u64])?
+                        false
+                    } catch {
+                        Error.Cancelled { .. } => true
+                        _ => ?
+                    }
+                    let fin_c = try {
+                        let _ = d.finish()?
+                        false
+                    } catch {
+                        Error.Cancelled { .. } => true
+                        _ => ?
+                    }
+                    feed_c && fin_c
+                }?
+            }
+            assert cancelled_in_cb
+            assert fired.with { a => a.load(std.sync.Ordering.Acquire) }
+        }
+
+        // (d) Callback calling cancel.cancel() inside on_piece_done -> no deadlock, Cancelled
+        // Note: because Roar.Fake answers immediately, on_piece_done can cancel while `d.feed`
+        // is still feeding the remaining blocks after the cut, so either `feed` or `finish`
+        // rightly fails with `Error.Cancelled`.
+        {
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            let fired = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic<bool>(move fired)
+            let fake = Transcript.new("piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+            let c_s = cancel.share()
+            let f_s = fired.share()
+            let tcfg = CancelTriggerCfg { level_ms: -1i64, on_piece: true }
+            let cancelled_on_piece: bool = provide {
+                Roar.Fake(fake, .Vulkan),
+                DictationEvents.CancelOnTrigger(move c_s, tcfg, move f_s),
+            } {
+                Dictation.open_with_cancel<bool>(DictationConfig {}, cancel) { mut d =>
+                    let feed_cancelled = try {
+                        d.feed(two_piece_pcm.view_of()[0u64..224000u64])?
+                        false
+                    } catch {
+                        Error.Cancelled { .. } => true
+                        _ => ?
+                    }
+                    if !feed_cancelled {
+                        // Wait briefly for piece 0 on_piece_done to cancel before finish
+                        let poll_wf = std.sync.WaitFlag.new()
+                        defer poll_wf.close()
+                        let spins: u64 = 0u64
+                        while spins < 50u64 && !cancel.is_cancelled() {
+                            let _ = poll_wf.wait_timeout(10_000_000u64)
+                            spins += 1u64
+                        }
+                    }
+                    try {
+                        let _ = d.finish()?
+                        false
+                    } catch {
+                        Error.Cancelled { .. } => true
+                        _ => ?
+                    }
+                }?
+            }
+            assert cancelled_on_piece
+            assert fired.with { a => a.load(std.sync.Ordering.Acquire) }
+        }
+    }
+}
+
+test "Dictation cross-thread cancel during finish stops running piece promptly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP cross-thread cancel during finish: Tasks.width() < 2")
+            return
+        }
+        let init = scripted_state_new([
+            Transcript.new("slow piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+        ])
+        init.delay_ms = 5000u64
+        let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
+        defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+        let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer close_shared_wait_flag(move wf)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+
+        let st_s = st.share()
+        let wf_s = wf.share()
+        let ready_to_cancel = std.sync.WaitFlag.new()
+        defer ready_to_cancel.close()
+        let gate = std.sync.WaitFlag.new()
+        defer gate.close()
+        let t0 = std.sys.Clock.now()
+        let cancelled_in_finish: bool = provide { Roar.Scripted(move st_s, move wf_s, .Cpu), DictationEvents.Noop } {
+            scope {
+                let killer = fork {
+                    let _ = ready_to_cancel.wait_timeout(2_000_000_000u64)
+                    let _ = gate.wait_timeout(30_000_000u64)
+                    cancel.cancel()
+                }
+                defer std.tasks.Task.join_ok(move killer)
+                Dictation.open_with_cancel<bool>(DictationConfig {}, cancel) { mut d =>
+                    let short_tone: Vec<i16> = []
+                    append_tone_pcm16(mut short_tone, 16000u64, 12000i16)
+                    try {
+                        d.feed(short_tone.view_of())?
+                        ready_to_cancel.notify_all()
+                        let _ = d.finish()?
+                        false
+                    } catch {
+                        Error.Cancelled { .. } => true
+                        _ => ?
+                    }
+                }?
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert cancelled_in_finish
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "Dictation early exit without finish cancels running background piece cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP early exit dictation test: Tasks.width() < 2")
+            return
+        }
+        let two_piece_pcm = make_two_piece_pcm16()
+        let init = scripted_state_new([
+            Transcript.new("slow bg", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+        ])
+        init.delay_ms = 5000u64
+        let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
+        defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+        let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer close_shared_wait_flag(move wf)
+        let st_s = st.share()
+        let wf_s = wf.share()
+        let gate = std.sync.WaitFlag.new()
+        defer gate.close()
+        let t0 = std.sys.Clock.now()
+        let exited: bool = provide { Roar.Scripted(move st_s, move wf_s, .Vulkan), DictationEvents.Noop } {
+            Dictation.open<bool>(DictationConfig {}) { mut d =>
+                d.feed(two_piece_pcm.view_of()[0u64..224000u64])?
+                let _ = gate.wait_timeout(20_000_000u64)
+                // Return without calling finish() -> must auto-cancel & join promptly
+                true
+            }?
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert exited
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "Dictation.open_with_cancel never cancels caller CancelSource on normal finish, d.cancel, or early exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP caller CancelSource reuse test: Tasks.width() < 2")
+            return
+        }
+
+        let fake = Transcript.new("reusable ok", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 })
+        let tone: Vec<i16> = []
+        append_tone_pcm16(mut tone, 16000u64, 12000i16)
+        let caller_cancel = std.tasks.CancelSource.new()
+        defer caller_cancel.close()
+
+        provide { Roar.Fake(fake, .Cpu), DictationEvents.Noop } {
+            // 1. Normal finish leaves caller_cancel uncancelled
+            let r1: DictationResult = Dictation.open_with_cancel<DictationResult>(DictationConfig {}, caller_cancel) { mut d =>
+                d.feed(tone.view_of())?
+                d.finish()?
+            }?
+            assert r1.text() == "reusable ok"
+            assert !caller_cancel.is_cancelled()
+
+            // 2. Internal d.cancel() cancels only the session, leaving caller_cancel uncancelled
+            let c2: bool = Dictation.open_with_cancel<bool>(DictationConfig {}, caller_cancel) { mut d =>
+                d.cancel()
+                assert d.is_cancelled()
+                try { let _ = d.finish()?; false } catch {
+                    Error.Cancelled { .. } => true
+                    _ => ?
+                }
+            }?
+            assert c2
+            assert !caller_cancel.is_cancelled()
+
+            // 3. Early exit without finish leaves caller_cancel uncancelled
+            let e3: bool = Dictation.open_with_cancel<bool>(DictationConfig {}, caller_cancel) { mut d =>
+                d.feed(tone.view_of())?
+                true
+            }?
+            assert e3
+            assert !caller_cancel.is_cancelled()
+
+            // 4. Caller can still reuse caller_cancel for a fourth successful session
+            let r4: DictationResult = Dictation.open_with_cancel<DictationResult>(DictationConfig {}, caller_cancel) { mut d =>
+                d.feed(tone.view_of())?
+                d.finish()?
+            }?
+            assert r4.text() == "reusable ok"
+            assert !caller_cancel.is_cancelled()
+        }
+    }
+}
+
+priv fn run_dictation_finish_helper(
+    cfg: DictationConfig,
+    pcm: [i16],
+    cancel: std.tasks.CancelSource,
+) -> DictationResult needs { Native, Roar, DictationEvents, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    Dictation.open_with_cancel<DictationResult>(cfg, cancel) { mut d =>
+        d.feed(pcm)?
+        d.finish()?
+    }?
+}
+
+priv fn run_dictation_finish_notify_helper(
+    cfg: DictationConfig,
+    pcm: [i16],
+    cancel: std.tasks.CancelSource,
+    started: std.sync.WaitFlag,
+) -> DictationResult needs { Native, Roar, DictationEvents, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    Dictation.open_with_cancel<DictationResult>(cfg, cancel) { mut d =>
+        d.feed(pcm)?
+        started.notify_all()
+        d.finish()?
+    }?
+}
+
+priv fn run_dictation_expect_cancel_helper(
+    cfg: DictationConfig,
+    pcm: [i16],
+    cancel: std.tasks.CancelSource,
+) -> (bool, u64) needs { Native, Roar, DictationEvents, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let open_t0 = std.sys.Clock.now()
+    let opened_ms: u64 = 0u64
+    let cancelled = Dictation.open_with_cancel<bool>(cfg, cancel) { mut d =>
+        opened_ms = (std.sys.Clock.now() - open_t0) / 1_000_000u64
+        try {
+            d.feed(pcm)?
+            let _ = d.finish()?
+            false
+        } catch {
+            Error.Cancelled { .. } => true
+            _ => ?
+        }
+    }?
+    (cancelled, opened_ms)
+}
+
+test "Two concurrent Dictations sharing one scripted Roar provider: cancelling B does not cancel A" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP two-session isolation test: Tasks.width() < 2")
+            return
+        }
+
+        let init = scripted_state_new([
+            Transcript.new("session completed", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
+        ])
+        init.delay_ms = 200u64
+        let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
+        defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+        let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer close_shared_wait_flag(move wf)
+        let st_s = st.share()
+        let wf_s = wf.share()
+
+        let tone: Vec<i16> = []
+        append_tone_pcm16(mut tone, 16000u64, 12000i16)
+        let cancel_a = std.tasks.CancelSource.new()
+        defer cancel_a.close()
+        let cancel_b = std.tasks.CancelSource.new()
+        defer cancel_b.close()
+        let gate_b = std.sync.WaitFlag.new()
+        defer gate_b.close()
+
+        let (a_res, b_cancelled): (DictationResult, bool) = provide {
+            Roar.Scripted(move st_s, move wf_s, .Cpu),
+            DictationEvents.Noop,
+        } {
+            scope {
+                let task_a = fork {
+                    run_dictation_finish_helper(DictationConfig { language: .Some("en") }, tone.view_of(), cancel_a)?
+                }
+                let task_b = fork {
+                    let (ok_b, _dt) = run_dictation_expect_cancel_helper(DictationConfig { language: .Some("fr") }, tone.view_of(), cancel_b)?
+                    ok_b
+                }
+                let killer_b = fork {
+                    let _ = gate_b.wait_timeout(30_000_000u64)
+                    cancel_b.cancel()
+                }
+                defer std.tasks.Task.join_ok(move killer_b)
+                let b_ok: bool = {
+                    errdefer std.tasks.Task.cancel(move task_a)
+                    match std.tasks.Task.join(move task_b) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                }
+                let a_val: DictationResult = match std.tasks.Task.join(move task_a) {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                (a_val, b_ok)
+            }
+        }
+
+        assert b_cancelled
+        assert a_res.text() == "session completed"
+        assert a_res.language == .Some("en")
+        assert !cancel_a.is_cancelled()
+    }
+}
+
+test "Dictation 25-round concurrency stress (streaming, dictate_channel, mid-run cancel, early exit)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP 25-round concurrency stress: Tasks.width() < 2")
+            return
+        }
+
+        let two_piece_pcm = make_two_piece_pcm16()
+        let fake = Transcript.new("hello world", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 2.0, decode_ms: 1.0, total_ms: 4.0 })
+
+        for round in 0u64..25u64 {
+            let mode = round % 3u64
+            if mode == 0u64 {
+                // Full streamed dictation via dictate_channel with concurrent producer task
+                let blocks = std.sync.Channel.unbounded<Vec<i16>>()
+                let cancel = std.tasks.CancelSource.new()
+                defer cancel.close()
+                defer std.sync.Channel.release<Vec<i16>>(move blocks)
+                let res: DictationResult = provide { Roar.Fake(fake, .Vulkan), DictationEvents.Noop } {
+                    scope {
+                        let producer = fork {
+                            let step: u64 = 3200u64
+                            let pos: u64 = 0u64
+                            while pos < two_piece_pcm.len() {
+                                let rem = two_piece_pcm.len() - pos
+                                let take = if step < rem { step } else { rem }
+                                let chunk: Vec<i16> = Vec.with_capacity(take)
+                                for i in 0u64..take { chunk.push(two_piece_pcm[pos + i]) }
+                                let _ = blocks.try_send(move chunk)
+                                pos += take
+                            }
+                            std.sync.Channel.close<Vec<i16>>(blocks)
+                        }
+                        defer std.tasks.Task.join_ok(move producer)
+                        dictate_channel(DictationConfig {}, blocks, cancel)?
+                    }
+                }
+                assert res.pieces == 2u64
+                assert res.language == .Some("en")
+                assert !res.is_empty()
+            } else if mode == 1u64 {
+                // Concurrent cross-thread cancel against delayed scripted Roar
+                let init = scripted_state_new([fake.clone(), fake.clone()])
+                init.delay_ms = 2000u64
+                let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
+                defer std.sync.Shared.release_mutex<ScriptedState>(move st)
+                let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                defer close_shared_wait_flag(move wf)
+                let cancel = std.tasks.CancelSource.new()
+                defer cancel.close()
+                let st_s = st.share()
+                let wf_s = wf.share()
+                let gate = std.sync.WaitFlag.new()
+                defer gate.close()
+                let cancelled: bool = provide { Roar.Scripted(move st_s, move wf_s, .Vulkan), DictationEvents.Noop } {
+                    scope {
+                        let killer = fork {
+                            let _ = gate.wait_timeout(10_000_000u64)
+                            cancel.cancel()
+                        }
+                        defer std.tasks.Task.join_ok(move killer)
+                        Dictation.open_with_cancel<bool>(DictationConfig {}, cancel) { mut d =>
+                            let r = try {
+                                d.feed(two_piece_pcm.view_of())?
+                                let _ = d.finish()?
+                                false
+                            } catch {
+                                Error.Cancelled { .. } => true
+                                _ => ?
+                            }
+                            r
+                        }?
+                    }
+                }
+                assert cancelled
+            } else {
+                // Early drop of unfinished session with live worker
+                let dropped_ok: bool = provide { Roar.Fake(fake, .Vulkan), DictationEvents.Noop } {
+                    Dictation.open<bool>(DictationConfig {}) { mut d =>
+                        d.feed(two_piece_pcm.view_of()[0u64..224000u64])?
+                        true
+                    }?
+                }
+                assert dropped_ok
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Real-model tests: verify_model, transcribe_file (short + >30s),
+//    streaming Dictation > 30s compared with transcribe_long, and cancel rounds
+// ============================================================================
+
+test "real model: verify_model and transcribe_file (short and >30s long form)" {
+    provide { std.sys.Host, Native } {
+        assert abi_version() == ABI_VERSION
+        let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
+
+        // If the test model matches catalog `whisperSmall` size, verify exact size + SHA-256
+        let ws = find_model("whisperSmall")?
+        let model_size: u64 = {
+            let fd = std.sys.Fs.open(model_path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.size(fd)?
+        }
+        if model_size == ws.size {
+            let verified = verify_model(model_path, "whisperSmall")?
+            assert verified.id == "whisperSmall"
+        }
+
+        // One-call short WAV (<= 30 s)
+        let short_res = transcribe_file(model_path, wav_path, TranscribeFileOptions {
+            model_id: .Some("whisperSmall"),
+            backend: .Auto,
+            threads: 2i32,
+        })?
+        assert !short_res.is_empty()
+        assert short_res.timings.total_ms > 0.0
+        assert contains_ascii_ci(short_res.text(), "country")
+
+        // One-call long WAV (> 30 s) written to temp dir
+        let wav_bytes = std.sys.Fs.read(wav_path)?
+        let samples = wav_read(wav_bytes.view_of())?
+        let long_samples = repeat_audio(samples.view_of(), 3u64)
+        assert long_samples.len() > MAX_PIECE_SAMPLES
+        let long_wav = wav_write_pcm16(long_samples.view_of())?
+
+        let long_ok: bool = std.r#test.with_temp_dir("roar-long-wav") { dir =>
+            let long_path = "$dir/long.wav"
+            std.sys.Fs.write(long_path, long_wav.clone())?
+            let long_res = transcribe_file(model_path, long_path, TranscribeFileOptions {
+                model_id: .Some("whisperSmall"),
+                backend: .Auto,
+                threads: 2i32,
+            })?
+            assert !long_res.is_empty()
+            assert long_res.timings.total_ms > 0.0
+            contains_ascii_ci(long_res.text(), "country")
+        }?
+        assert long_ok
+    }
+}
+
+test "real model: streaming Dictation > 30s with silences compared with transcribe_long" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP real-model streaming dictation: Tasks.width() < 2")
+            return
+        }
+
+        let wav_bytes = std.sys.Fs.read(wav_path)?
+        let base_f32 = wav_read(wav_bytes.view_of())?
+        let base_pcm = floats_to_pcm16(base_f32.view_of())
+
+        // Loop test WAV past 30 s with 1.0 s silences between repetitions (~35 s total)
+        let stream_pcm: Vec<i16> = []
+        let long_f32: Vec<f32> = []
+        for rep in 0u64..3u64 {
+            for s in base_pcm { stream_pcm.push(s) }
+            for s in base_f32 { long_f32.push(s) }
+            if rep < 2u64 {
+                append_silence_pcm16(mut stream_pcm, 16000u64)
+                for _ in 0u64..16000u64 { long_f32.push(0.0f32) }
+            }
+        }
+        assert stream_pcm.len() > MAX_PIECE_SAMPLES
+
+        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        let ev_ch = std.sync.Channel.unbounded<DictationEvent>()
+        defer std.sync.Channel.release<DictationEvent>(move ev_ch)
+
+        let ev_sink = ev_ch.sink()
+        let (dict_res, long_res): (DictationResult, Transcript) = provide {
+            DictationEvents.Live(move ev_sink),
+        } {
+            provide { Roar.Live(live_cfg) } {
+                let d_res = Dictation.open<DictationResult>(DictationConfig {
+                    model_id: .Some("whisperSmall"),
+                    min_ms: .Some(12000i32),
+                }) { mut d =>
+                    // Feed in real-size blocks (e.g. 640 / 800 / 1280 samples = 40..80 ms), faster than real time
+                    let pos: u64 = 0u64
+                    let step_idx: u64 = 0u64
+                    while pos < stream_pcm.len() {
+                        let blk_sz: u64 = match step_idx % 3u64 {
+                            0u64 => 640u64,
+                            1u64 => 800u64,
+                            _ => 1280u64,
+                        }
+                        let rem = stream_pcm.len() - pos
+                        let take = if blk_sz < rem { blk_sz } else { rem }
+                        d.feed(stream_pcm.view_of()[pos..(pos + take)])?
+                        pos += take
+                        step_idx += 1u64
+                    }
+                    d.finish()?
+                }?
+                let l_res = Roar.transcribe_long(long_f32.view_of(), false, RunOptions {})?
+                (d_res, l_res)
+            }
+        }
+
+        // Compare without printing spoken words
+        assert !dict_res.is_empty() && !long_res.is_empty()
+        assert dict_res.pieces >= 2u64
+        assert dict_res.audio_ms > 30000i64
+        assert dict_res.timings.total_ms > 0.0
+        assert dict_res.language == .Some("en")
+        assert contains_ascii_ci(dict_res.text(), "country")
+        assert contains_ascii_ci(long_res.text(), "country")
+        assert !std.text.show(dict_res).contains(dict_res.text_view())
+
+        let evs: Vec<DictationEvent> = []
+        let _ = ev_ch.drain(mut evs)
+        let saw_levels: u64 = 0u64
+        let saw_pieces: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Level { .. } => saw_levels += 1u64,
+                .PieceDone { .. } => saw_pieces += 1u64,
+                .Muted => assert false,
+                .Error { .. } => assert false,
+            }
+        }
+        assert saw_levels > 600u64
+        assert saw_pieces == dict_res.pieces
+    }
+}
+
+test "real model: streaming Dictation concurrent cancel (3 rounds) and engine recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP real-model dictation cancel: Tasks.width() < 2")
+            return
+        }
+
+        let wav_bytes = std.sys.Fs.read(wav_path)?
+        let base_f32 = wav_read(wav_bytes.view_of())?
+        let base_pcm = floats_to_pcm16(base_f32.view_of())
+
+        // 4x jfk.wav with 1 s silences (~47 s) so multiple pieces queue
+        let long_pcm: Vec<i16> = []
+        for rep in 0u64..4u64 {
+            for s in base_pcm { long_pcm.push(s) }
+            if rep < 3u64 { append_silence_pcm16(mut long_pcm, 16000u64) }
+        }
+
+        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        provide { Roar.Live(live_cfg), DictationEvents.Noop } {
+            for round in 0u64..3u64 {
+                let delay_ns: u64 = 120_000_000u64 + round * 100_000_000u64
+                let cancel = std.tasks.CancelSource.new()
+                defer cancel.close()
+                let gate = std.sync.WaitFlag.new()
+                defer gate.close()
+                let cancelled: bool = scope {
+                    let killer = fork {
+                        let _ = gate.wait_timeout(delay_ns)
+                        cancel.cancel()
+                    }
+                    defer std.tasks.Task.join_ok(move killer)
+                    Dictation.open_with_cancel<bool>(DictationConfig {
+                        model_id: .Some("whisperSmall"),
+                        min_ms: .Some(12000i32),
+                    }, cancel) { mut d =>
+                        try {
+                            d.feed(long_pcm.view_of())?
+                            let _ = d.finish()?
+                            false
+                        } catch {
+                            Error.Cancelled { .. } => true
+                            _ => ?
+                        }
+                    }?
+                }
+                assert cancelled
+            }
+
+            // Engine behind Roar.Live stays completely usable after 3 cancellations
+            let recovered = Roar.transcribe(base_f32.view_of(), RunOptions {})?
+            assert !recovered.is_empty()
+            assert contains_ascii_ci(recovered.text(), "country")
+        }
+    }
+}
+
+test "real model: two concurrent Dictations on one Roar.Live — cancelling B never cancels A and open does not block" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        assert abi_version() == ABI_VERSION
+        let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
+        if std.tasks.Tasks.width() < 2u64 {
+            std.sys.Stdio.eprintln("SKIP real-model two-session isolation test: Tasks.width() < 2")
+            return
+        }
+
+        let wav_bytes = std.sys.Fs.read(wav_path)?
+        let base_f32 = wav_read(wav_bytes.view_of())?
+        let base_pcm = floats_to_pcm16(base_f32.view_of())
+
+        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        let cancel_a = std.tasks.CancelSource.new()
+        defer cancel_a.close()
+        let cancel_b = std.tasks.CancelSource.new()
+        defer cancel_b.close()
+        let a_started = std.sync.WaitFlag.new()
+        defer a_started.close()
+        let b_wait = std.sync.WaitFlag.new()
+        defer b_wait.close()
+
+        let (a_res, b_cancelled, b_open_ms): (DictationResult, bool, u64) = provide {
+            Roar.Live(live_cfg),
+            DictationEvents.Noop,
+        } {
+            scope {
+                let task_a = fork {
+                    run_dictation_finish_notify_helper(
+                        DictationConfig { model_id: .Some("whisperSmall") },
+                        base_pcm.view_of(),
+                        cancel_a,
+                        a_started,
+                    )?
+                }
+                let task_b = fork {
+                    // Wait until A has entered finish() and holds the engine lock.
+                    let _ = a_started.wait_timeout(5_000_000_000u64)
+                    let _ = b_wait.wait_timeout(80_000_000u64)
+                    run_dictation_expect_cancel_helper(
+                        DictationConfig { model_id: .Some("whisperSmall") },
+                        base_pcm.view_of(),
+                        cancel_b,
+                    )?
+                }
+                let killer_b = fork {
+                    let _ = a_started.wait_timeout(5_000_000_000u64)
+                    let _ = b_wait.wait_timeout(200_000_000u64)
+                    cancel_b.cancel()
+                }
+                defer std.tasks.Task.join_ok(move killer_b)
+                let (b_ok, b_dt): (bool, u64) = {
+                    errdefer std.tasks.Task.cancel(move task_a)
+                    match std.tasks.Task.join(move task_b) {
+                        .Ok(pair) => pair,
+                        .Err(_) => (false, 99999u64),
+                    }
+                }
+                let a_val: DictationResult = match std.tasks.Task.join(move task_a) {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                (a_val, b_ok, b_dt)
+            }
+        }
+
+        // B was cancelled while waiting for A, B's Dictation.open did not block on A's engine lock,
+        // and A finished completely with its full transcript and uncancelled CancelSource!
+        assert b_cancelled
+        assert b_open_ms < 500u64
+        assert !a_res.is_empty()
+        assert contains_ascii_ci(a_res.text(), "country")
+        assert !cancel_a.is_cancelled()
+    }
+}

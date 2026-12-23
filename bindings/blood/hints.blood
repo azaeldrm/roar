@@ -1,0 +1,521 @@
+/// Prompt / vocabulary hints builder (exact port of Roar's `src/hints.ts`).
+///
+/// Builds a `", "`-separated prompt ordered **most important last** (over its
+/// token budget Whisper keeps the tail of the prompt), stripped of control-token
+/// syntax (`<|…|>`) and trimmed to `budget` tokens (default [[HINT_BUDGET]] = 200).
+namespace roar
+
+/// Conservative token budget for Whisper's 223-token prompt (`HINT_BUDGET`).
+pub const HINT_BUDGET: u64 = 200u64
+
+/// Builder / inputs for [[build_hints]].
+///
+/// Fields can be populated directly via struct literal (with sensible empty defaults)
+/// or via fluent builder methods (`Hints.new().with_priority(...).build()`).
+@derive(std.Eq, std.Show)
+pub struct Hints {
+    /// Highest-priority terms (placed last in the prompt where Whisper keeps them).
+    pub priority: Vec<str> = [],
+    /// Alias for `priority` (e.g. machine names in multi-host apps).
+    pub machines: Vec<str> = [],
+    /// Optional active folder path (its leaf segment is kept near the end).
+    pub folder: Option<str> = .None,
+    /// Secondary named entities (projects, containers, contacts, vocabulary).
+    pub names: Vec<str> = [],
+    /// Additional explicit domain terms (same tier as `names`).
+    pub terms: Vec<str> = [],
+    /// Recent conversation/document texts scanned for technical identifiers via [[tech_words]].
+    pub recent: Vec<str> = [],
+    /// Maximum token budget (defaults to [[HINT_BUDGET]] = 200).
+    pub budget: u64 = HINT_BUDGET,
+}
+
+/// Creates an empty [[Hints]] builder with default budget (`HINT_BUDGET = 200`).
+pub fn Hints.new() -> Hints {
+    Hints {}
+}
+
+/// Appends one high-priority term (fluent builder).
+pub fn Hints.add_priority(move h: Hints, word: str) -> Hints {
+    let out = move h
+    out.priority.push(word.clone())
+    out
+}
+
+/// Replaces `priority` terms (fluent builder).
+pub fn Hints.with_priority(move h: Hints, words: Vec<str>) -> Hints {
+    let out = move h
+    out.priority = words.clone()
+    out
+}
+
+/// Replaces `machines` terms (fluent builder).
+pub fn Hints.with_machines(move h: Hints, words: Vec<str>) -> Hints {
+    let out = move h
+    out.machines = words.clone()
+    out
+}
+
+/// Sets the active `folder` path (fluent builder).
+pub fn Hints.with_folder(move h: Hints, path: str) -> Hints {
+    let out = move h
+    out.folder = .Some(path.clone())
+    out
+}
+
+/// Appends one secondary name (fluent builder).
+pub fn Hints.add_name(move h: Hints, word: str) -> Hints {
+    let out = move h
+    out.names.push(word.clone())
+    out
+}
+
+/// Replaces `names` (fluent builder).
+pub fn Hints.with_names(move h: Hints, words: Vec<str>) -> Hints {
+    let out = move h
+    out.names = words.clone()
+    out
+}
+
+/// Appends one domain term (fluent builder).
+pub fn Hints.add_term(move h: Hints, word: str) -> Hints {
+    let out = move h
+    out.terms.push(word.clone())
+    out
+}
+
+/// Replaces `terms` (fluent builder).
+pub fn Hints.with_terms(move h: Hints, words: Vec<str>) -> Hints {
+    let out = move h
+    out.terms = words.clone()
+    out
+}
+
+/// Appends one recent text snippet to scan for technical words (fluent builder).
+pub fn Hints.add_recent(move h: Hints, text: str) -> Hints {
+    let out = move h
+    out.recent.push(text.clone())
+    out
+}
+
+/// Replaces `recent` text snippets (fluent builder).
+pub fn Hints.with_recent(move h: Hints, texts: Vec<str>) -> Hints {
+    let out = move h
+    out.recent = texts.clone()
+    out
+}
+
+/// Overrides the token budget (fluent builder).
+pub fn Hints.with_budget(move h: Hints, budget: u64) -> Hints {
+    let out = move h
+    out.budget = budget
+    out
+}
+
+/// Builds the final `", "`-separated hints string (or `""` when nothing fits).
+pub fn Hints.build(h: Hints) -> str {
+    build_hints(h)
+}
+
+/// Builds the hints string as `Option<str>` (`.None` when empty, ready for [[RunOptions]]).
+pub fn Hints.build_opt(h: Hints) -> Option<str> {
+    let s = build_hints(h)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+// ============================================================================
+// UTF-8 / ECMAScript character helpers (matching JS UTF-16 regex semantics)
+// ============================================================================
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_upper(b) || is_ascii_lower(b) }
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_ascii_word(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 }
+
+/// Decodes one UTF-8 scalar from `s` starting at byte index `at`, returning `(codepoint, next_index)`.
+priv fn decode_utf8_at(s: str, at: u64) -> (u32, u64) {
+    let n = s.len()
+    let b0 = s.byte(at)
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), at + 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && at + 1u64 < n {
+        let b1 = s.byte(at + 1u64)
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp, at + 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && at + 2u64 < n {
+        let b1 = s.byte(at + 1u64)
+        let b2 = s.byte(at + 2u64)
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        return (cp, at + 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && at + 3u64 < n {
+        let b1 = s.byte(at + 1u64)
+        let b2 = s.byte(at + 2u64)
+        let b3 = s.byte(at + 3u64)
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        return (cp, at + 4u64)
+    }
+    (b0.to_u32(), at + 1u64)
+}
+
+/// True for ECMAScript `\s` (WhiteSpace and LineTerminator code points).
+priv fn is_js_whitespace(cp: u32) -> bool {
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) { return true }
+    if cp == 0x00A0u32 || cp == 0x1680u32 || cp == 0xFEFFu32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200Au32 { return true }
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn trim_js(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let (cp, next) = decode_utf8_at(s, start)
+        if !is_js_whitespace(cp) { break }
+        start = next
+    }
+    if start == n { return "" }
+    // Scan forward from `start` to track the end of the last non-whitespace scalar.
+    let end: u64 = start
+    let pos: u64 = start
+    while pos < n {
+        let (cp, next) = decode_utf8_at(s, pos)
+        if !is_js_whitespace(cp) {
+            end = next
+        }
+        pos = next
+    }
+    let slice: view str = s[start..end]
+    slice.to_owned()
+}
+
+/// Lowercases ASCII and Latin-1 uppercase letters (matching JS `toLowerCase` for hint dedup keys).
+priv fn to_lower_key(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            let lb = if is_ascii_upper(b) { b + 32u8 } else { b }
+            if lb < 0x80u8 { out.push_byte(lb) }
+            i += 1u64
+        } else {
+            let (cp, next) = decode_utf8_at(s, i)
+            let lcp = if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+                cp + 32u32
+            } else {
+                cp
+            }
+            out.push_scalar(lcp)
+            i = next
+        }
+    }
+    out
+}
+
+/// Conservative Whisper token count matching `tokensIn` in `src/hints.ts`.
+///
+/// Mirrors JS `/[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d|[^\sA-Za-z\d]/g` over UTF-16 code units
+/// (so astral-plane scalars such as emoji count as 2).
+pub fn tokens_in(text: str) -> u64 {
+    let n = text.len()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if is_ascii_lower(b) {
+            let j = i + 1u64
+            while j < n && is_ascii_lower(text.byte(j)) { j += 1u64 }
+            let run = j - i
+            total += (run + 2u64) / 3u64
+            i = j
+        } else if is_ascii_upper(b) {
+            let j = i + 1u64
+            while j < n && is_ascii_upper(text.byte(j)) { j += 1u64 }
+            let upper_len = j - i
+            if j < n && is_ascii_lower(text.byte(j)) {
+                if upper_len > 1u64 {
+                    total += (upper_len - 1u64 + 2u64) / 3u64
+                }
+                let k = j + 1u64
+                while k < n && is_ascii_lower(text.byte(k)) { k += 1u64 }
+                let word_len = 1u64 + (k - j)
+                total += (word_len + 2u64) / 3u64
+                i = k
+            } else {
+                total += (upper_len + 2u64) / 3u64
+                i = j
+            }
+        } else if is_ascii_digit(b) {
+            total += 1u64
+            i += 1u64
+        } else if b < 0x80u8 {
+            if !is_js_whitespace(b.to_u32()) {
+                total += 1u64
+            }
+            i += 1u64
+        } else {
+            let (cp, next) = decode_utf8_at(text, i)
+            if cp > 0xFFFFu32 {
+                // Astral-plane scalar encodes as 2 UTF-16 surrogate code units.
+                total += 2u64
+            } else if !is_js_whitespace(cp) {
+                total += 1u64
+            }
+            i = next
+        }
+    }
+    total
+}
+
+priv fn is_tech_prefix_char(b: u8) -> bool {
+    // [~./\w@:+-]
+    is_ascii_word(b) || b == 126u8 || b == 46u8 || b == 47u8 || b == 64u8 || b == 58u8 || b == 43u8 || b == 45u8
+}
+
+priv fn is_tech_suffix_char(b: u8) -> bool {
+    // [\w./@:+-]
+    is_ascii_word(b) || b == 46u8 || b == 47u8 || b == 64u8 || b == 58u8 || b == 43u8 || b == 45u8
+}
+
+priv fn is_stop_word(lower: str) -> bool {
+    match lower {
+        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "have" | "will" | "your" | "you" | "are" | "was" | "were" | "what" | "when" | "where" | "which" | "while" | "would" | "could" | "should" | "there" | "their" | "them" | "then" | "than" | "into" | "about" | "after" | "before" | "because" | "just" | "like" | "only" | "also" | "some" | "more" | "most" | "other" | "been" | "being" | "does" | "done" | "here" | "make" | "made" | "over" | "such" | "very" | "want" | "need" | "sure" | "okay" | "yes" | "not" | "can" | "its" | "it's" => true,
+        _ => false,
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_tech_token(w: str) -> bool {
+    let n = w.len()
+    let has_digit = false
+    let has_letter = false
+    let all_upper = n >= 2u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = w.byte(i)
+        // [./_@-]
+        if b == 46u8 || b == 47u8 || b == 95u8 || b == 64u8 || b == 45u8 {
+            return true
+        }
+        // [a-z][A-Z]
+        if is_ascii_lower(b) && i + 1u64 < n && is_ascii_upper(w.byte(i + 1u64)) {
+            return true
+        }
+        if is_ascii_digit(b) { has_digit = true }
+        if is_ascii_alpha(b) { has_letter = true }
+        if !is_ascii_upper(b) { all_upper = false }
+        i += 1u64
+    }
+    (has_digit && has_letter) || all_upper
+}
+
+priv fn last_path_segment(s: str) -> Option<str> {
+    let n = s.len()
+    let end = n
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    let start = end
+    while start > 0u64 && s.byte(start - 1u64) != 47u8 {
+        start -= 1u64
+    }
+    let seg: view str = s[start..end]
+    .Some(seg.to_owned())
+}
+
+/// Extracts domain-specific identifiers (filenames, commands, flags, camelCase/snake_case
+/// symbols, acronyms, mixed alphanumeric tokens) from recent text, newest first.
+/// Matches `techWords` in `src/hints.ts`.
+pub fn tech_words(texts: [str]) -> Vec<str> {
+    let seen: std.Map<str, bool> = std.Map.new()
+    let out: Vec<str> = []
+    let t_idx = texts.len
+    while t_idx > 0u64 {
+        t_idx -= 1u64
+        let text = texts[t_idx]
+        let n = text.len()
+        // Collect all matches of `/[~./\w@:+-]*\w[\w./@:+-]*/g` in order.
+        let spans_start: Vec<u64> = []
+        let spans_end: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < n {
+            if !is_tech_prefix_char(text.byte(i)) {
+                i += 1u64
+                continue
+            }
+            let start = i
+            let last_w: u64 = n
+            while i < n && is_tech_prefix_char(text.byte(i)) {
+                if is_ascii_word(text.byte(i)) {
+                    last_w = i
+                }
+                i += 1u64
+            }
+            let run_end = i
+            if last_w < n {
+                let end = last_w + 1u64
+                while end < run_end && is_tech_suffix_char(text.byte(end)) {
+                    end += 1u64
+                }
+                spans_start.push(start)
+                spans_end.push(end)
+            }
+        }
+        // Walk matched words in reverse order.
+        let m_idx = spans_start.len()
+        while m_idx > 0u64 {
+            m_idx -= 1u64
+            let s0 = spans_start[m_idx]
+            let s1 = spans_end[m_idx]
+            // Strip leading `[./:]+` and trailing `[.:]+`.
+            while s0 < s1 {
+                let b = text.byte(s0)
+                if b == 46u8 || b == 47u8 || b == 58u8 {
+                    s0 += 1u64
+                } else {
+                    break
+                }
+            }
+            while s1 > s0 {
+                let b = text.byte(s1 - 1u64)
+                if b == 46u8 || b == 58u8 {
+                    s1 -= 1u64
+                } else {
+                    break
+                }
+            }
+            let w_len = s1 - s0
+            if w_len < 3u64 || w_len > 40u64 { continue }
+            let w_view: view str = text[s0..s1]
+            let w: str = w_view.to_owned()
+            if is_all_digits(w) || w.starts_with("http:") || w.starts_with("https:") { continue }
+            if !is_tech_token(w) { continue }
+            let lower_w = to_lower_key(w)
+            if is_stop_word(lower_w) { continue }
+            let leaf: str = if w.contains("/") {
+                last_path_segment(w) ?? w.clone()
+            } else {
+                w.clone()
+            }
+            if leaf.len() < 3u64 { continue }
+            let key = to_lower_key(leaf)
+            if seen.contains_str(key) { continue }
+            let _ = seen.insert(key, true)
+            out.push(leaf)
+        }
+    }
+    out
+}
+
+/// Strips Whisper control-token syntax (`<|`, `<`, `|>`, `>`) and trims JS whitespace.
+priv fn clean_hint(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 60u8 {
+            // `<` or `<|`
+            if i + 1u64 < n && s.byte(i + 1u64) == 124u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 124u8 && i + 1u64 < n && s.byte(i + 1u64) == 62u8 {
+            // `|>`
+            i += 2u64
+        } else if b == 62u8 {
+            // `>`
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let (cp, next) = decode_utf8_at(s, i)
+            out.push_scalar(cp)
+            i = next
+        }
+    }
+    trim_js(out)
+}
+
+/// Builds a `", "`-separated prompt / vocabulary hint string ordered **most important last**:
+/// recent technical words -> `names` / `terms` -> `folder` leaf -> `priority` / `machines`.
+///
+/// Matches `buildHints` in `src/hints.ts`. Returns `""` when nothing fits within `budget`.
+pub fn build_hints(h: Hints) -> str {
+    let ranked: Vec<str> = []
+    for w in h.priority {
+        let c = clean_hint(w)
+        if !c.is_empty() { ranked.push(c) }
+    }
+    for w in h.machines {
+        let c = clean_hint(w)
+        if !c.is_empty() { ranked.push(c) }
+    }
+    if h.folder is .Some(f) {
+        let cf = clean_hint(f)
+        if last_path_segment(cf) is .Some(seg) {
+            let cs = clean_hint(seg)
+            if !cs.is_empty() { ranked.push(cs) }
+        }
+    }
+    for w in h.names {
+        let c = clean_hint(w)
+        if !c.is_empty() { ranked.push(c) }
+    }
+    for w in h.terms {
+        let c = clean_hint(w)
+        if !c.is_empty() { ranked.push(c) }
+    }
+    let tw = tech_words(h.recent.view_of())
+    for w in move tw {
+        let c = clean_hint(w)
+        if !c.is_empty() { ranked.push(c) }
+    }
+
+    let seen: std.Map<str, bool> = std.Map.new()
+    let kept: Vec<str> = []
+    let used: u64 = 0u64
+    for word in move ranked {
+        let key = to_lower_key(word)
+        if seen.contains_str(key) { continue }
+        let cost = tokens_in(word) + 1u64
+        if used + cost > h.budget { continue }
+        let _ = seen.insert(key, true)
+        kept.push(word)
+        used += cost
+    }
+
+    if kept.is_empty() { return "" }
+    let out = std.text.with_capacity(used * 4u64)
+    let k = kept.len()
+    let first = true
+    while k > 0u64 {
+        k -= 1u64
+        if !first {
+            out.push(", ")
+        }
+        out.push(kept[k])
+        first = false
+    }
+    out
+}

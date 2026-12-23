@@ -1,6 +1,6 @@
 // Repository invariants for Roar: generated catalog freshness, zero proprietary QNN/ORT/AI-Hub references,
 // single-source-of-truth pins (core/models.json), doc/notice agreement, core & android-core isolation,
-// no prebuilt binaries under core/ or android-core/, tracked-file hygiene, and npm packlist verification.
+// connector headers and versions, no prebuilt binaries under core/ or android-core/, tracked-file hygiene, and npm packlist verification.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -37,6 +37,7 @@ test("nothing private or generated is tracked in git", () => {
     [/^core\/build\//, "generated core C++ build output"],
     [/^jvm\/(?:build|\.gradle|\.kotlin)\//, "generated JVM build output"],
     [/^dist\//, "generated TypeScript build output"],
+    [/^bindings\/(?:.*\/)?(?:build|target|\.dart_tool|\.blood|\.gradle|\.kotlin|\.cxx|ephemeral)\//, "generated connector build output"],
   ];
   const found = tracked.flatMap((f) => never.filter(([p]) => p.test(f)).map(([, why]) => `${f} (${why})`));
   assert.deepEqual(found, []);
@@ -297,6 +298,52 @@ test("core/ does not include jni.h, android/, or expo", () => {
   assert.deepEqual(violations, []);
 });
 
+test("core/ and android-core/ never reference bindings/", () => {
+  const files = listRepoFiles().filter((f) => /^(?:core|android-core)\//.test(f) && !f.endsWith(".jar"));
+  assert.ok(files.length > 0, "expected files under core/ and android-core/");
+  assert.deepEqual(files.filter((f) => /\bbindings[\\/]/.test(read(f))), []);
+});
+
+test("connector copies of roar.h match core/include/roar.h byte for byte", () => {
+  const header = readFileSync(join(root, "core/include/roar.h"));
+  for (const copy of ["bindings/go/roar.h", "bindings/flutter/roar_dart/src/roar.h"]) {
+    assert.ok(header.equals(readFileSync(join(root, copy))), `${copy} differs: copy core/include/roar.h over it`);
+  }
+});
+
+test("connector copies of hints-golden.json are identical", () => {
+  const [first, ...rest] = [
+    "bindings/go/testdata/hints-golden.json",
+    "bindings/rust/roar/tests/data/hints-golden.json",
+    "bindings/flutter/roar_dart/test/fixtures/hints-golden.json",
+    "bindings/blood/testdata/hints-golden.json",
+  ];
+  for (const copy of rest) assert.ok(read(first) === read(copy), `${copy} differs from ${first}`);
+});
+
+test("connector versions match package.json", () => {
+  const { version } = JSON.parse(read("package.json"));
+  const yaml = /^version:\s*(\S+)/m;
+  const blood = /^\s*version:\s*"([^"]+)"/m;
+  const stated = [
+    ["bindings/rust/Cargo.toml", /^\[workspace\.package\]\s*\nversion\s*=\s*"([^"]+)"/m],
+    ["bindings/rust/roar/Cargo.toml", /^roar-sys\s*=\s*\{[^}\n]*\bversion\s*=\s*"([^"]+)"/m],
+    ["bindings/flutter/roar_dart/pubspec.yaml", yaml],
+    ["bindings/flutter/roar_flutter/pubspec.yaml", yaml],
+    ["bindings/flutter/roar_flutter/example/pubspec.yaml", yaml],
+    ["bindings/blood/package.blood", blood],
+    ["bindings/blood/example/package.blood", blood],
+    ["bindings/go/errors.go", /^\s*Version\s*=\s*"([^"]+)"/m],
+    ["bindings/go/README.md", /^Version:\s*`([^`]+)`/m],
+  ];
+  for (const [file, re] of stated) assert.equal(read(file).match(re)?.[1], version, `${file} must state version ${version}`);
+  // Both crates take their own version from the workspace.
+  for (const crate of ["roar-sys", "roar"]) {
+    const file = `bindings/rust/${crate}/Cargo.toml`;
+    assert.match(read(file), /^version\.workspace\s*=\s*true$/m, `${file} must inherit the workspace version`);
+  }
+});
+
 test("core/hexagon/ ships no binaries and mentions no Qualcomm Hexagon SDK headers or proprietary notices", () => {
   const hexFiles = listRepoFiles().filter((f) => f.startsWith("core/hexagon/"));
   assert.ok(hexFiles.length > 0, "expected files under core/hexagon/");
@@ -500,6 +547,7 @@ test("npm pack list includes every file a consumer build needs and no build, tes
     [/^jvm\//, "JVM test harness"],
     [/^site\//, "website assets"],
     [/^bench\//, "benchmark harness"],
+    [/^bindings\//, "language connectors"],
     [/^scripts\/(?:build-aar|verify-aar|package-release|consumer-smoke)\.sh$/, "release-only script"],
     [/\.test\.(?:ts|js|mjs)$/, "JS/TS test files"],
     [/\.(?:jks|keystore|p12)$|(^|\/)\.env(\.(?!example$)[^/]*)?$/, "private/local file"],

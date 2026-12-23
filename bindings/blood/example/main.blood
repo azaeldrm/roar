@@ -1,0 +1,95 @@
+/// Consumer CLI demonstrating `roar` from outside the `roar` package.
+///
+/// Usage:
+///   roar-example                                # prints ABI version and catalog (URL + file_name)
+///   roar-example <model.gguf> <audio.wav> <out> # transcribes WAV and writes transcript to <out>
+///
+/// Privacy: never prints spoken words to stdout or logs; writes the transcript only to the
+/// output file named by the caller.
+namespace roar_example
+
+/// Formats a `roar.Error` safely for stderr (never contains spoken words).
+priv fn format_roar_error(err: roar.Error) -> str {
+    match err {
+        roar.Error.AbiMismatch { expected, actual } => "abi mismatch: expected $expected, got $actual",
+        roar.Error.SchedulerWidth { width, required } => "scheduler width $width < required $required",
+        roar.Error.InvalidArg { detail } => "invalid argument: $detail",
+        roar.Error.OutOfMemory { detail } => "out of memory: $detail",
+        roar.Error.Load { detail } => "model load failed: $detail",
+        roar.Error.Backend { detail } => "backend unavailable: $detail",
+        roar.Error.Cancelled { detail } => "cancelled: $detail",
+        roar.Error.Failed { detail } => "transcription failed: $detail",
+        roar.Error.Format { detail } => "invalid audio format: $detail",
+        roar.Error.InteriorNul => "interior NUL byte in string argument",
+        roar.Error.InvalidUtf8 { at } => "invalid UTF-8 at byte $at",
+        roar.Error.UnknownStatus { code, detail } => "unknown status $code: $detail",
+        roar.Error.Silent => "no speech detected",
+        roar.Error.Muted => "microphone appears muted",
+        roar.Error.SessionClosed => "dictation session already closed",
+        roar.Error.Io { detail } => "i/o error: $detail",
+        roar.Error.SizeMismatch { expected, actual } => "model size mismatch: expected $expected, got $actual",
+        roar.Error.ChecksumMismatch { .. } => "model SHA-256 checksum mismatch",
+    }
+}
+
+/// Business logic that depends only on `service roar.Roar` (testable offline via `roar.Roar.Fake`).
+priv fn transcribe_via_service(samples: [f32]) -> str needs { roar.Roar } fails { roar.Error } {
+    let t = roar.Roar.transcribe(samples, roar.RunOptions {})?
+    t.into_text()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, roar.Native } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            try {
+                let abi = roar.abi_version()
+                let list = roar.models()?
+                std.sys.Stdio.write_out("roar abi=$abi models=${list.len()}\n")?
+                for m in list {
+                    std.sys.Stdio.write_out("  ${m.id}: ${m.name} file=${m.file_name} size=${m.size} gpu=${m.gpu} npu=${m.npu} hints=${m.hints} strict=${m.strict}\n")?
+                }
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("io error writing stdout")
+                    return 1u8
+                }
+                e => {
+                    std.sys.Stdio.eprintln("roar error: ${format_roar_error(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: roar-example [<model.gguf> <audio.wav> <output.txt>]")
+            return 2u8
+        }
+        let model_path = args[0].clone()
+        let wav_path = args[1].clone()
+        let out_path = args[2].clone()
+        try {
+            let transcript = roar.transcribe_file(
+                model_path,
+                wav_path,
+                roar.TranscribeFileOptions {
+                    backend: .Auto,
+                    threads: 4i32,
+                },
+            )?
+            let summary = std.text.show(transcript)
+            std.sys.write_text(out_path, transcript.into_text())?
+            std.sys.Stdio.write_out("$summary\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("io error writing output file")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("roar error: ${format_roar_error(e)}")
+                1u8
+            }
+        }
+    }
+}

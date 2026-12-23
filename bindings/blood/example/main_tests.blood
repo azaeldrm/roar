@@ -1,0 +1,278 @@
+/// External consumer tests proving `roar` works across the package boundary AND
+/// compiling every code pattern shown in `README.md` (with zero lint warnings).
+namespace roar_example
+
+// Helper matching README's `with_timeout` + `Mutex<Engine>` + `transcribe_long_scoped` snippet.
+priv fn run_long_with_mutex(
+    eng: std.sync.Mutex<roar.Engine>,
+    samples: [f32],
+    strict: bool,
+    opts: roar.RunOptions,
+) -> roar.Transcript needs { roar.Native, std.tasks.Tasks } fails { roar.Error } {
+    eng.with { mut e => e.transcribe_long_scoped(samples, strict, opts)? }
+}
+
+// Compiles README Quick Start one-call file transcription + catalog lookup snippet.
+priv fn readme_quick_start(model_path: str, wav_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, roar.Native } {
+    try {
+        let info = roar.find_model("whisperSmall")?
+        std.sys.Stdio.write_out("download ${info.url} -> ${info.file_name} (${info.size} bytes)\n")?
+        let _verified = roar.verify_model(model_path, "whisperSmall")?
+        let hints = roar.Hints.new()
+            .add_priority("Roar")
+            .add_term("OpenCL")
+            .build_opt()
+        let res = roar.transcribe_file(
+            model_path,
+            wav_path,
+            roar.TranscribeFileOptions {
+                model_id: .Some("whisperSmall"),
+                backend: .Auto,
+                hints,
+            },
+        )?
+        let summary = std.text.show(res)
+        std.sys.write_text(out_path, res.into_text())?
+        std.sys.Stdio.write_out("$summary\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("i/o error")
+            1u8
+        }
+        roar.Error.Load { detail } => {
+            std.sys.Stdio.eprintln("model load failed: $detail")
+            1u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("roar error: ${std.text.show(e)}")
+            1u8
+        }
+    }
+}
+
+// Compiles README Canceller + with_timeout snippet.
+priv fn readme_cancel_helpers(
+    mut engine: roar.Engine,
+    samples: [f32],
+) -> roar.Transcript needs { roar.Native, std.tasks.Tasks } fails { roar.Error } {
+    let canceller = roar.Canceller.new()?
+    defer canceller.close()
+    scope {
+        let killer = fork {
+            canceller.cancel(1i64)?
+        }
+        let res = {
+            errdefer std.tasks.Task.cancel(move killer)
+            try {
+                Option<roar.Transcript>.Some(engine.transcribe_with_canceller(samples, roar.RunOptions {}, canceller, 1i64)?)
+            } catch {
+                roar.Error.Cancelled { .. } => .None
+                e => fail e
+            }
+        }
+        let _ = std.tasks.Task.join(move killer)
+        match res {
+            .Some(t) => t,
+            .None => fail roar.Error.Cancelled { detail: "cancelled" },
+        }
+    }
+}
+
+// Compiles README with_timeout + Mutex<Engine> + transcribe_long_scoped snippet.
+priv fn readme_with_timeout_helper(
+    move engine: roar.Engine,
+    samples: [f32],
+) -> (roar.Engine, bool) needs { roar.Native, std.tasks.Tasks } {
+    let shared = std.sync.Mutex.new<roar.Engine>(move engine)
+    let timed_out: bool = try {
+        let _ = with_timeout(std.time.millis(500)) {
+            run_long_with_mutex(shared, samples, false, roar.RunOptions {})?
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+        roar.Error.Cancelled { .. } => true
+        roar.Error.SchedulerWidth { .. } => true
+        roar.Error.InvalidArg { .. } | roar.Error.OutOfMemory { .. } | roar.Error.Load { .. } | roar.Error.Backend { .. } | roar.Error.Failed { .. } | roar.Error.Format { .. } | roar.Error.InteriorNul | roar.Error.InvalidUtf8 { .. } | roar.Error.AbiMismatch { .. } | roar.Error.UnknownStatus { .. } | roar.Error.Silent | roar.Error.Muted | roar.Error.SessionClosed | roar.Error.Io { .. } | roar.Error.SizeMismatch { .. } | roar.Error.ChecksumMismatch { .. } => false
+    }
+    (std.sync.Mutex.into_inner<roar.Engine>(move shared), timed_out)
+}
+
+test "consumer logic runs offline against roar.Roar.Fake and roar.Roar.Failing" {
+    let fake_transcript = roar.Transcript.new(
+        "synthetic-check",
+        .Some("en"),
+        "ok",
+        roar.Timings { mel_ms: 0.5, encode_ms: 1.0, decode_ms: 1.0, total_ms: 2.5 },
+    )
+    let samples: Vec<f32> = [0.0f32, 0.25f32, -0.25f32]
+    let out = provide { roar.Roar.Fake(fake_transcript, .Cpu) } {
+        assert roar.Roar.backend() == roar.Backend.Cpu
+        assert roar.Roar.decoder_backend() == roar.Backend.Cpu
+        let job = roar.Roar.next_job()
+        let job_t = roar.Roar.transcribe_job(samples, roar.RunOptions {}, job)?
+        assert job_t.text_len() == 15u64
+        roar.Roar.cancel_job(job)
+        let long_t = roar.Roar.transcribe_long(samples, false, roar.RunOptions {})?
+        assert long_t.text_len() == 15u64
+        transcribe_via_service(samples)?
+    }
+    assert out == "synthetic-check"
+
+    let failing_ok = provide { roar.Roar.Failing(roar.Error.Backend { detail: "offline" }) } {
+        try {
+            let _ = transcribe_via_service(samples)?
+            false
+        } catch {
+            roar.Error.Backend { detail } => detail == "offline"
+            _ => ?
+        }
+    }
+    assert failing_ok
+}
+
+test "consumer uses Hints, Dictation, DictationEvents, Chunker, Pieces, WAV, and LogSink across package boundary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, roar.Native } {
+        // 1. ABI, catalog, threads_for, Hints
+        assert roar.abi_version() == roar.ABI_VERSION
+        let all_models = roar.models()?
+        assert all_models.len() == 4u64
+        let ws = roar.find_model("whisperSmall")?
+        assert !ws.url.is_empty() && !ws.file_name.is_empty()
+        let t_count = roar.threads_for([1800000i64, 2400000i64, 3000000i64], 4i32)?
+        assert t_count >= 2i32 && t_count <= 6i32
+
+        let hint_str = roar.Hints.new()
+            .add_priority("RoarVoice")
+            .add_term("OpenCL")
+            .add_term("Hexagon")
+            .with_folder("/workspace/code/roar/")
+            .add_recent("check npu_encoder.cpp")
+            .build()
+        assert hint_str == "npu_encoder.cpp, Hexagon, OpenCL, roar, RoarVoice"
+
+        // 2. WAV write + read round-trip
+        let tone: Vec<f32> = [0.0f32, 0.5f32, -0.5f32, 0.25f32]
+        assert roar.wav_size_pcm16(tone.len())? == 44u64 + tone.len() * 2u64
+        let wav = roar.wav_write_pcm16(tone)?
+        assert roar.wav_samples(wav)? == tone.len()
+        let back = roar.wav_read(wav)?
+        assert back.len() == tone.len()
+
+        // 2b. Live chunker walk-through (capture, muted, pcm16_to_float, merge_texts, finish, speech_span, describe)
+        {
+            let chunker = roar.Chunker.new()?
+            defer chunker.close()
+            let pcm_buf: Vec<i16> = []
+            let offset: i32 = 0i32
+            for i in 0u64..16000u64 {
+                pcm_buf.push(if (i % 16u64) < 8u64 { 12000i16 } else { -12000i16 })
+            }
+            let blk = chunker.capture(pcm_buf.view_of(), offset, 16000i32)?
+            if blk.muted {
+                pcm_buf.truncate(offset.to_u64())
+            } else {
+                offset += 16000i32
+                if blk.piece is .Some(piece) {
+                    let _flt = roar.pcm16_to_float(pcm_buf.view_of(), piece.start, piece.end)?
+                }
+            }
+            let fin = chunker.finish(pcm_buf.view_of(), false)?
+            assert fin.kind == roar.FinishKind.Single
+            let flt = roar.pcm16_to_float(pcm_buf.view_of(), fin.start, fin.end)?
+            assert flt.len() <= roar.MAX_PIECE_SAMPLES
+            assert chunker.speech_span(false) is .Some(_)
+            assert !chunker.describe()?.is_empty()
+            let merged = roar.merge_texts("hello world", "world works", true, .None)?
+            assert merged.contains("hello") && merged.contains("works")
+        }
+
+        // 3. LogSink install, drain, close
+        let sink = roar.LogSink.install_with_capacity(16u64)?
+        let load_failed = try {
+            let e = roar.Engine.load(roar.EngineConfig { model_path: "nonexistent-consumer-model.gguf" })?
+            e.close()
+            false
+        } catch {
+            roar.Error.Load { .. } => true
+            e => {
+                let _ = format_roar_error(e)
+                false
+            }
+        }
+        let entries = sink.close()
+        assert load_failed
+        assert entries.len() >= 1u64
+        assert !entries[0].message.is_empty()
+        roar.clear_log()
+
+        // 4. Pieces.split empty + short padding
+        let empty_p = roar.Pieces.split(Vec.new<f32>(), false)?
+        defer empty_p.close()
+        assert empty_p.len() == 0i32
+
+        // 5. Streaming Dictation across package boundary (offline via Roar.Fake + DictationEvents.Fake)
+        if std.tasks.Tasks.width() >= 2u64 {
+            let fake = roar.Transcript.new(
+                "consumer streamed",
+                .Some("en"),
+                "ok",
+                roar.Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 },
+            )
+            let ev_log = std.sync.Shared.new_mutex<Vec<roar.DictationEvent>>([])
+            defer std.sync.Shared.release_mutex<Vec<roar.DictationEvent>>(move ev_log)
+            let ev_log_s = ev_log.share()
+            let pcm: Vec<i16> = Vec.with_capacity(16000u64)
+            for i in 0u64..16000u64 {
+                pcm.push(if (i % 16u64) < 8u64 { 12000i16 } else { -12000i16 })
+            }
+            let res: roar.DictationResult = provide {
+                roar.Roar.Fake(fake, .Cpu),
+                roar.DictationEvents.Fake(move ev_log_s),
+            } {
+                roar.Dictation.open<roar.DictationResult>(roar.DictationConfig {
+                    model_id: .Some("whisperSmall"),
+                }) { mut d =>
+                    d.feed(pcm.view_of())?
+                    d.finish()?
+                }?
+            }
+            assert res.pieces == 1u64
+            assert res.language == .Some("en")
+            assert res.text_len() == 17u64
+        }
+
+        // Exercise README quick-start helper cleanly (fails Load on missing file -> exit 1)
+        let rc = readme_quick_start("missing-model.gguf", "missing.wav", "/tmp/roar-unused.txt")
+        assert rc == 1u8
+    }
+}
+
+test "consumer compiles README Canceller and with_timeout helpers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, roar.Native } {
+        assert roar.abi_version() == roar.ABI_VERSION
+        let model_opt = std.sys.Env.var("ROAR_TEST_MODEL")
+        let wav_opt = std.sys.Env.var("ROAR_TEST_WAV")
+        match (model_opt, wav_opt) {
+            (.Some(mp), .Some(wp)) if !mp.is_empty() && !wp.is_empty() => {
+                let wav = std.sys.Fs.read(wp)?
+                let samples = roar.wav_read(wav.view_of())?
+                let eng = roar.Engine.load(roar.EngineConfig { model_path: mp, backend: .Auto, threads: 2i32 })?
+                let _cancelled = try {
+                    let _ = readme_cancel_helpers(mut eng, samples.view_of())?
+                    false
+                } catch {
+                    roar.Error.Cancelled { .. } => true
+                    e => {
+                        let _ = format_roar_error(e)
+                        false
+                    }
+                }
+                let (eng_back, _timed_out) = readme_with_timeout_helper(move eng, samples.view_of())
+                eng_back.close()
+            }
+            _ => ()
+        }
+    }
+}

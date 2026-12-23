@@ -1,0 +1,431 @@
+/// Public types, constants, and errors for the `roar` speech-to-text connector.
+namespace roar
+
+/// C ABI revision this connector targets (`ROAR_ABI_VERSION`).
+pub const ABI_VERSION: i32 = 2i32
+
+/// Required audio sample rate in Hz (`ROAR_SAMPLE_RATE`).
+pub const SAMPLE_RATE: i32 = 16000i32
+
+/// Shortest sample buffer given to a model: 1.1 s (`ROAR_MIN_PIECE_SAMPLES`).
+pub const MIN_PIECE_SAMPLES: u64 = 17600u64
+
+/// Longest single piece: 30 s (`ROAR_MAX_PIECE_SAMPLES`).
+pub const MAX_PIECE_SAMPLES: u64 = 480000u64
+
+/// Default ring-buffer capacity for [[LogSink.install]] (keeps the newest entries).
+pub const DEFAULT_LOG_CAPACITY: u64 = 1024u64
+
+/// Raw status codes from `roar.h` (`roar_status`).
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_INVALID_ARG: i32 = 1i32
+pub const STATUS_OOM: i32 = 2i32
+pub const STATUS_LOAD: i32 = 3i32
+pub const STATUS_BACKEND: i32 = 4i32
+pub const STATUS_CANCELLED: i32 = 5i32
+pub const STATUS_FAILED: i32 = 6i32
+pub const STATUS_FORMAT: i32 = 7i32
+
+/// Execution backend (`roar_backend`).
+///
+/// Note: on Android, `libroar_opencl.so` exports only JNI symbols, so `Backend.OpenCl`
+/// cannot be reached over the C ABI on Android.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Backend {
+    Cpu,
+    Gpu,
+    Hexagon,
+    OpenCl,
+    Vulkan,
+    Auto,
+    Unknown { code: i32 },
+}
+
+pub fn Backend.from_i32(code: i32) -> Backend {
+    match code {
+        0i32 => .Cpu,
+        1i32 => .Gpu,
+        2i32 => .Hexagon,
+        3i32 => .OpenCl,
+        4i32 => .Vulkan,
+        5i32 => .Auto,
+        _ => .Unknown { code },
+    }
+}
+
+pub fn Backend.to_i32(b: Backend) -> i32 {
+    match b {
+        .Cpu => 0i32,
+        .Gpu => 1i32,
+        .Hexagon => 2i32,
+        .OpenCl => 3i32,
+        .Vulkan => 4i32,
+        .Auto => 5i32,
+        .Unknown { code } => code,
+    }
+}
+
+/// Why a live chunker cut a piece (`roar_cut_reason`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CutReason {
+    Pause,
+    Edge,
+    Stop,
+    Unknown { code: i32 },
+}
+
+pub fn CutReason.from_i32(code: i32) -> CutReason {
+    match code {
+        0i32 => .Pause,
+        1i32 => .Edge,
+        2i32 => .Stop,
+        _ => .Unknown { code },
+    }
+}
+
+pub fn CutReason.to_i32(r: CutReason) -> i32 {
+    match r {
+        .Pause => 0i32,
+        .Edge => 1i32,
+        .Stop => 2i32,
+        .Unknown { code } => code,
+    }
+}
+
+/// Outcome of finishing a live recording (`roar_finish_kind`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum FinishKind {
+    Silent,
+    Single,
+    Streamed,
+    Unknown { code: i32 },
+}
+
+pub fn FinishKind.from_i32(code: i32) -> FinishKind {
+    match code {
+        0i32 => .Silent,
+        1i32 => .Single,
+        2i32 => .Streamed,
+        _ => .Unknown { code },
+    }
+}
+
+/// Log severity emitted by `libroar` (`roar_log_level`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum LogLevel {
+    Info,
+    Warn,
+    Unknown { code: i32 },
+}
+
+pub fn LogLevel.from_i32(code: i32) -> LogLevel {
+    match code {
+        0i32 => .Info,
+        1i32 => .Warn,
+        _ => .Unknown { code },
+    }
+}
+
+/// One log line emitted by `libroar` (statuses and timings only; never spoken words).
+@derive(std.Eq, std.Show)
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: str,
+}
+
+/// Recoverable errors returned by `roar` operations.
+///
+/// Error details never contain spoken words; they hold only Roar status names,
+/// WAV format diagnostics, I/O or checksum verification details, or argument/ABI
+/// validation context.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidArg { detail: str },
+    OutOfMemory { detail: str },
+    Load { detail: str },
+    Backend { detail: str },
+    Cancelled { detail: str },
+    Failed { detail: str },
+    Format { detail: str },
+    InteriorNul,
+    InvalidUtf8 { at: u64 },
+    AbiMismatch { expected: i32, actual: i32 },
+    SchedulerWidth { width: u64, required: u64 },
+    UnknownStatus { code: i32, detail: str },
+    /// Live dictation finished without detecting speech.
+    Silent,
+    /// Microphone produced a full second of exact zeros from the start (dead/muted mic).
+    Muted,
+    /// Operation called on a dictation session that has already finished or closed.
+    SessionClosed,
+    /// File system error while reading a WAV or verifying a model file.
+    Io { detail: str },
+    /// File size did not match the catalog or expected byte count.
+    SizeMismatch { expected: u64, actual: u64 },
+    /// SHA-256 digest did not match the catalog or expected hex hash.
+    ChecksumMismatch { expected: str, actual: str },
+}
+
+/// One entry from Roar's compiled model catalog (`roar_model_info`).
+@derive(std.Eq, std.Show)
+pub struct ModelInfo {
+    pub id: str,
+    pub name: str,
+    pub file_name: str,
+    pub size: u64,
+    pub sha256: str,
+    pub url: str,
+    pub gpu: bool,
+    pub hints: bool,
+    pub strict: bool,
+    pub npu: bool,
+    pub npu_decoder: Backend,
+    pub gpu_backend: Backend,
+}
+
+/// One chunk boundary `[start, end)` in 16 kHz samples (`roar_piece`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Piece {
+    pub index: i32,
+    pub start: i32,
+    pub end: i32,
+    pub has_overlap: bool,
+    pub reason: CutReason,
+}
+
+/// Configuration for a live [[Chunker]] (`roar_chunker_params`).
+@derive(Copy, std.Eq, std.Show)
+pub struct ChunkerParams {
+    pub rate: i32 = 16000i32,
+    pub min_ms: i32 = 12000i32,
+    pub max_ms: i32 = 30000i32,
+    pub pause_ms: i32 = 350i32,
+    pub fallback_window_ms: i32 = 5000i32,
+    pub fallback_overlap_ms: i32 = 1000i32,
+    pub voice_rms: f64 = 0.004,
+}
+
+/// Measurement and optional cut produced by [[Chunker.capture]] (`roar_block`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Block {
+    pub rms: f64,
+    pub level: f32,
+    pub muted: bool,
+    pub piece: Option<Piece>,
+}
+
+/// Final summary of a live recording (`roar_finish`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Finish {
+    pub kind: FinishKind,
+    pub start: i32,
+    pub end: i32,
+    pub tail: Option<Piece>,
+    pub audio_ms: i64,
+}
+
+/// Speech span `[start, end)` reported by [[Chunker.speech_span]].
+@derive(Copy, std.Eq, std.Show)
+pub struct SpeechSpan {
+    pub start: i32,
+    pub end: i32,
+}
+
+/// Parameters for loading a transcription [[Engine]] (`roar_engine_params`).
+///
+/// `threads` should be in `1..=8` (the C core silently raises `0` to `1`).
+@derive(std.Eq, std.Show)
+pub struct EngineConfig {
+    pub model_path: str,
+    pub backend: Backend = .Cpu,
+    pub threads: i32 = 4i32,
+    pub decoder_backend: Backend = .Cpu,
+    pub dsp_lib_dir: Option<str> = .None,
+    pub pipeline_cache_dir: Option<str> = .None,
+    pub low_priority: bool = false,
+}
+
+/// Per-call transcription options (`roar_run_params`).
+///
+/// `hints` is a `", "`-separated string ordered most important last (use [[Hints]]).
+/// `language` is an optional short BCP-47 code (e.g. `"en"`).
+@derive(std.Eq, std.Show)
+pub struct RunOptions {
+    pub hints: Option<str> = .None,
+    pub language: Option<str> = .None,
+}
+
+/// Breakdown of one transcription run in milliseconds (`roar_timings`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Timings {
+    pub mel_ms: f64,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Result of a primitive transcription run (`roar_result`).
+///
+/// `language` is the language detected by the model, or the explicit language
+/// passed in [[RunOptions]] when the model used it, and `.None` when neither.
+///
+/// Privacy invariant: `Transcript` intentionally has NO `std.Show` implementation
+/// that exposes spoken words; `std.Show` prints only metadata (byte length,
+/// language presence, detail, timings).
+@derive(std.Eq)
+pub struct Transcript {
+    priv text: str,
+    pub language: Option<str>,
+    pub detail: str,
+    pub timings: Timings,
+}
+
+pub fn Transcript.new(text: str, language: Option<str>, detail: str, timings: Timings) -> Transcript {
+    Transcript { text: text.clone(), language: language.clone(), detail: detail.clone(), timings }
+}
+
+/// Owned copy of the transcribed text.
+pub fn Transcript.text(t: Transcript) -> str { t.text.clone() }
+
+/// Read-only view of the transcribed text without copying.
+pub fn Transcript.text_view(t: Transcript) -> view str { t.text }
+
+/// Consumes the transcript and returns its owned text buffer without copying.
+pub fn Transcript.into_text(move t: Transcript) -> str { t.text }
+
+/// Byte length of the transcribed text.
+pub fn Transcript.text_len(t: Transcript) -> u64 { t.text.len() }
+
+/// True when the transcribed text is empty.
+pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() }
+
+impl std.Show for Transcript {
+    fn show(t: Self, mut s: str) {
+        let has_lang = if t.language is .Some(_) { "true" } else { "false" }
+        s.push("Transcript { bytes: ${t.text.len()}, has_language: $has_lang, detail: \"${t.detail}\", total_ms: ${t.timings.total_ms} }")
+    }
+}
+
+// ============================================================================
+// High-level plug-and-play types (transcribe_file, Dictation, DictationEvents)
+// ============================================================================
+
+/// 50 ms block size in 16 kHz mono samples (`16000 / 20 = 800`).
+pub const DICTATION_BLOCK_SAMPLES: u64 = 800u64
+
+/// Options for one-call [[transcribe_file]].
+///
+/// When `model_id` is `.Some(id)`, `strict` and `accepts_hints` are read from
+/// Roar's catalog entry (`find_model(id)`), never guessed. When `model_id` is
+/// `.None` (custom GGUF model), `strict` (default `false`) and `accepts_hints`
+/// (default `true`) are used. Hints are never sent to a model that does not
+/// accept them.
+@derive(std.Eq, std.Show)
+pub struct TranscribeFileOptions {
+    pub model_id: Option<str> = .None,
+    pub backend: Backend = .Auto,
+    pub threads: i32 = 4i32,
+    pub decoder_backend: Backend = .Auto,
+    pub dsp_lib_dir: Option<str> = .None,
+    pub pipeline_cache_dir: Option<str> = .None,
+    pub low_priority: bool = false,
+    pub strict: bool = false,
+    pub accepts_hints: bool = true,
+    pub hints: Option<str> = .None,
+    pub language: Option<str> = .None,
+}
+
+/// Configuration for a streaming [[Dictation]] session.
+///
+/// - When `model_id` is `.Some(id)`, `strict` and `accepts_hints` come from the
+///   compiled catalog entry (`find_model(id)`).
+/// - When `model_id` is `.None` (custom model), `strict` (default `false`) and
+///   `accepts_hints` (default `true`) apply.
+/// - `min_ms` defaults to `30000` when `Roar.backend() == Backend.Cpu`, otherwise `12000`.
+@derive(std.Eq, std.Show)
+pub struct DictationConfig {
+    pub model_id: Option<str> = .None,
+    pub strict: bool = false,
+    pub accepts_hints: bool = true,
+    pub min_ms: Option<i32> = .None,
+    pub hints: Option<str> = .None,
+    pub language: Option<str> = .None,
+}
+
+/// Metadata emitted when one streaming piece finishes transcribing (never holds spoken words).
+@derive(Copy, std.Eq, std.Show)
+pub struct PieceDone {
+    pub index: i32,
+    pub start: i32,
+    pub end: i32,
+    pub has_overlap: bool,
+    pub reason: CutReason,
+    pub timings: Timings,
+}
+
+/// Typed event record emitted by [[DictationEvents]] layers (never holds spoken words).
+@derive(std.Eq, std.Show)
+pub enum DictationEvent {
+    Level { level: f32, elapsed_ms: i64 },
+    Muted,
+    PieceDone { piece: PieceDone },
+    Error { error: Error },
+}
+
+/// Final result of a completed streaming [[Dictation]] session.
+///
+/// `language` reports the language used (the caller's explicit language, or the
+/// language detected in the first piece that reported one).
+///
+/// Privacy invariant: `std.Show` prints only metadata (byte length, language
+/// presence, audio duration, piece count, wait time after stop, total timings)
+/// and never exposes spoken words.
+@derive(std.Eq)
+pub struct DictationResult {
+    priv text: str,
+    pub language: Option<str>,
+    pub audio_ms: i64,
+    pub pieces: u64,
+    pub timings: Timings,
+    pub wait_after_stop_ms: i64,
+}
+
+pub fn DictationResult.new(
+    text: str,
+    language: Option<str>,
+    audio_ms: i64,
+    pieces: u64,
+    timings: Timings,
+    wait_after_stop_ms: i64,
+) -> DictationResult {
+    DictationResult {
+        text: text.clone(),
+        language: language.clone(),
+        audio_ms,
+        pieces,
+        timings,
+        wait_after_stop_ms,
+    }
+}
+
+/// Owned copy of the final merged dictation transcript.
+pub fn DictationResult.text(r: DictationResult) -> str { r.text.clone() }
+
+/// Read-only view of the final merged dictation transcript without copying.
+pub fn DictationResult.text_view(r: DictationResult) -> view str { r.text }
+
+/// Consumes the dictation result and returns its owned text buffer without copying.
+pub fn DictationResult.into_text(move r: DictationResult) -> str { r.text }
+
+/// Byte length of the final dictation transcript.
+pub fn DictationResult.text_len(r: DictationResult) -> u64 { r.text.len() }
+
+/// True when the final dictation transcript is empty.
+pub fn DictationResult.is_empty(r: DictationResult) -> bool { r.text.is_empty() }
+
+impl std.Show for DictationResult {
+    fn show(r: Self, mut s: str) {
+        let has_lang = if r.language is .Some(_) { "true" } else { "false" }
+        s.push("DictationResult { bytes: ${r.text.len()}, has_language: $has_lang, audio_ms: ${r.audio_ms}, pieces: ${r.pieces}, wait_after_stop_ms: ${r.wait_after_stop_ms}, total_ms: ${r.timings.total_ms} }")
+    }
+}

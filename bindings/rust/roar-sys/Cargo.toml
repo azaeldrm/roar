@@ -1,0 +1,20 @@
+[package]
+name = "roar-sys"
+description = "Low-level C FFI bindings to the Roar on-device speech-to-text engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["external-ffi-bindings", "multimedia::audio"]
+links = "roar"
+build = "build.rs"
+
+[features]
+default = []
+# Compile Roar's C++ core out-of-tree via CMake into OUT_DIR and link it statically.
+vendored = []
+
+[package.metadata.docs.rs]
+no-default-features = true

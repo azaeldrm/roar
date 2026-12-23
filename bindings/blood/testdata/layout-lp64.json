@@ -1,0 +1,13 @@
+{
+  "abi_version": 2,
+  "structs": {
+    "roar_model_info": {"size": 80, "align": 8, "fields": {"struct_size": [0, 8], "id": [8, 8], "name": [16, 8], "file_name": [24, 8], "size": [32, 8], "sha256": [40, 8], "url": [48, 8], "gpu": [56, 4], "hints": [60, 4], "strict": [64, 4], "npu": [68, 4], "npu_decoder": [72, 4], "gpu_backend": [76, 4]}},
+    "roar_piece": {"size": 20, "align": 4, "fields": {"index": [0, 4], "start": [4, 4], "end": [8, 4], "has_overlap": [12, 4], "reason": [16, 4]}},
+    "roar_chunker_params": {"size": 40, "align": 8, "fields": {"struct_size": [0, 8], "rate": [8, 4], "min_ms": [12, 4], "max_ms": [16, 4], "pause_ms": [20, 4], "fallback_window_ms": [24, 4], "fallback_overlap_ms": [28, 4], "voice_rms": [32, 8]}},
+    "roar_block": {"size": 48, "align": 8, "fields": {"struct_size": [0, 8], "rms": [8, 8], "level": [16, 4], "muted": [20, 4], "has_piece": [24, 4], "piece": [28, 20]}},
+    "roar_finish": {"size": 56, "align": 8, "fields": {"struct_size": [0, 8], "kind": [8, 4], "start": [12, 4], "end": [16, 4], "has_tail": [20, 4], "tail": [24, 20], "audio_ms": [48, 8]}},
+    "roar_engine_params": {"size": 56, "align": 8, "fields": {"struct_size": [0, 8], "model_path": [8, 8], "backend": [16, 4], "threads": [20, 4], "decoder_backend": [24, 4], "dsp_lib_dir": [32, 8], "pipeline_cache_dir": [40, 8], "low_priority": [48, 4]}},
+    "roar_run_params": {"size": 40, "align": 8, "fields": {"struct_size": [0, 8], "hints": [8, 8], "language": [16, 8], "canceller": [24, 8], "job": [32, 8]}},
+    "roar_timings": {"size": 32, "align": 8, "fields": {"mel_ms": [0, 8], "encode_ms": [8, 8], "decode_ms": [16, 8], "total_ms": [24, 8]}}
+  }
+}

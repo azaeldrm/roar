@@ -1,0 +1,37 @@
+[package]
+name = "roar-stt"
+description = "Safe Rust bindings to the Roar on-device speech-to-text engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "roar"
+path = "src/lib.rs"
+
+[dependencies]
+roar-sys = { version = "0.2.0", path = "../roar-sys" }
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+fs4 = { version = "0.13", optional = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+# Enable blocking HTTPS model downloads (ureq + rustls) in ModelStore.
+download = ["dep:ureq", "dep:fs4"]
+# Compile Roar's C++ core out-of-tree via CMake and link it statically.
+vendored = ["roar-sys/vendored"]
+
+[package.metadata.docs.rs]
+no-default-features = true

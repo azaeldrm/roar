@@ -1,0 +1,32 @@
+name: roar_flutter
+description: Flutter plugin for Roar on-device speech-to-text across Android (CPU, Vulkan, Hexagon NPU) and desktop.
+version: 0.2.0
+publish_to: none
+repository: https://github.com/azaeldrm/roar
+
+environment:
+  sdk: ^3.10.0
+  flutter: '>=3.38.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  meta: ^1.15.0
+  roar_dart:
+    path: ../roar_dart
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: dev.azaeldrm.roar.flutter
+        pluginClass: RoarFlutterPlugin
+      linux:
+        ffiPlugin: true
+      windows:
+        ffiPlugin: true

@@ -14,7 +14,7 @@
   new IntersectionObserver(([e]) => (seen = e.isIntersecting), { threshold: .6 }).observe($(".stage")[0]);
   setInterval(() => { if (seen && !mine && d.motion === "on" && !document.hidden) show((at + 1) % 4); }, 4500);
   const tabs = $("[role=tab]"), pick = (t) => tabs.forEach((x) => { const on = x === t; x.classList.toggle("on", on); x.setAttribute("aria-selected", on); x.tabIndex = on ? 0 : -1; document.getElementById(x.getAttribute("aria-controls")).hidden = !on; });
-  tabs.forEach((t, i) => { t.onclick = () => pick(t); t.onkeydown = (e) => { const m = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (m) { const n = tabs[(i + m + tabs.length) % tabs.length]; pick(n); n.focus(); } }; });
+  tabs.forEach((t, i) => { t.onclick = () => pick(t); t.onkeydown = (e) => { const idx = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i - 1 + tabs.length) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key]; if (idx !== undefined) { e.preventDefault(); const n = tabs[idx]; pick(n); n.focus(); } }; });
   const copy = async (s) => { try { await navigator.clipboard.writeText(s); return true; } catch { const t = document.createElement("textarea"); t.value = s; t.style.cssText = "position:fixed;top:0;opacity:0"; document.body.append(t); t.select(); const ok = document.execCommand("copy"); t.remove(); return ok; } };
   $("[data-copy]").forEach((b) => (b.onclick = async () => { b.textContent = (await copy(b.previousElementSibling.textContent)) ? "Copied" : "Select it"; setTimeout(() => (b.textContent = "Copy"), 1600); }));
 })();

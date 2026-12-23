@@ -1,0 +1,14 @@
+/// Example CLI consuming `roar` from an external package boundary.
+Package {
+    name: "roar-example"
+    version: "0.2.0"
+    entry: "roar_example.main"
+    deps: [
+        Dep {
+            name: "roar"
+            source: .Path { path: ".." }
+            caps: [.Clock, .Fs, .Scheduler]
+            allow_ffi: true
+        }
+    ]
+}

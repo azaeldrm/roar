@@ -38,3 +38,59 @@ jobs:
           key: core-downloads-${{ runner.os }}-${{ hashFiles('core/models.json') }}
       - run: npm ci
       - run: npm run check
+
+  # Each leg builds its own libroar.so: host builds use the machine's CPU features, so runners can't share one.
+  # ROAR_TEST_MODEL is unset, so real-model tests skip. Blood is pre-alpha and not part of CI.
+  connectors:
+    name: connector (${{ matrix.language }})
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, rust, dart]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ROAR_LIB_DIR: ${{ github.workspace }}/core/build/host
+      ROAR_INCLUDE_DIR: ${{ github.workspace }}/core/include
+      LIBRARY_PATH: ${{ github.workspace }}/core/build/host
+      LD_LIBRARY_PATH: ${{ github.workspace }}/core/build/host
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CMake and Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Build libroar.so
+        run: |
+          cmake -S core -B core/build/host -G Ninja -DROAR_BUILD_TESTS=OFF
+          cmake --build core/build/host --target roar
+
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Go vet and tests
+        if: matrix.language == 'go'
+        working-directory: bindings/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Rust tests
+        if: matrix.language == 'rust'
+        working-directory: bindings/rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --workspace --all-features
+        env:
+          CARGO_TERM_COLOR: always
+
+      - if: matrix.language == 'dart'
+        uses: dart-lang/setup-dart@v1
+      - name: Dart analyze and tests
+        if: matrix.language == 'dart'
+        working-directory: bindings/flutter/roar_dart
+        run: |
+          dart pub get
+          dart analyze --fatal-infos
+          dart test

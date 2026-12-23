@@ -1,0 +1,401 @@
+/// Public typed services for dependency-injected and offline-testable Roar applications:
+/// - [[Roar]]: speech-to-text service (`Roar.Live`, `Roar.Fake`, `Roar.Failing`) with
+///   per-call job cancellation (`next_job`, `transcribe_job`, `transcribe_long_job`,
+///   `cancel_job`) so cancelling one session never interrupts another session sharing
+///   the same provider.
+/// - [[DictationEvents]]: live/fake event sink for streaming [[Dictation]] (`DictationEvents.Live`,
+///   `DictationEvents.Fake`, `DictationEvents.Noop`).
+///
+/// Both services are `shareable` so scoped `std.tasks.PoolTasks` workers (including
+/// [[Dictation]]'s background transcription worker) can call them safely.
+namespace roar
+
+/// High-level speech-to-text service for dependency-injected Blood applications.
+pub shareable service Roar {
+    fn transcribe(samples: [f32], options: RunOptions) -> Transcript fails { Error }
+    fn transcribe_long(samples: [f32], strict: bool, options: RunOptions) -> Transcript fails { Error }
+    /// Allocates a unique non-zero job id for one cancellable call on this provider.
+    fn next_job() -> i64
+    /// Transcribes one piece under a caller-owned `job` id from [[Roar.next_job]].
+    fn transcribe_job(samples: [f32], options: RunOptions, job: i64) -> Transcript fails { Error }
+    /// Transcribes audio of any length under a caller-owned `job` id from [[Roar.next_job]].
+    fn transcribe_long_job(samples: [f32], strict: bool, options: RunOptions, job: i64) -> Transcript fails { Error }
+    /// Cancels only `job` (from [[Roar.next_job]]), never affecting any other call on this provider.
+    fn cancel_job(job: i64)
+    fn backend() -> Backend
+    fn decoder_backend() -> Backend
+}
+
+priv struct CancelRegistry {
+    active_job: i64,
+    cancelled: Vec<i64>,
+}
+
+priv fn cancel_registry_new() -> CancelRegistry {
+    CancelRegistry { active_job: 0i64, cancelled: [] }
+}
+
+priv fn cancel_reg_contains(reg: CancelRegistry, job: i64) -> bool {
+    for j in reg.cancelled {
+        if j == job { return true }
+    }
+    false
+}
+
+priv fn cancel_reg_remove(mut reg: CancelRegistry, job: i64) {
+    let i: u64 = 0u64
+    while i < reg.cancelled.len() {
+        if reg.cancelled[i] == job {
+            let last = reg.cancelled.len() - 1u64
+            if i != last {
+                reg.cancelled[i] = reg.cancelled[last]
+            }
+            reg.cancelled.truncate(last)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn cancel_reg_take_cancelled(m: std.sync.Mutex<CancelRegistry>, job: i64) -> bool {
+    m.with { mut reg =>
+        if cancel_reg_contains(reg, job) {
+            cancel_reg_remove(mut reg, job)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+priv fn cancel_reg_begin(m: std.sync.Mutex<CancelRegistry>, job: i64) -> bool {
+    m.with { mut reg =>
+        if cancel_reg_contains(reg, job) {
+            cancel_reg_remove(mut reg, job)
+            false
+        } else {
+            reg.active_job = job
+            true
+        }
+    }
+}
+
+priv fn cancel_reg_end(m: std.sync.Mutex<CancelRegistry>, job: i64) {
+    m.with { mut reg =>
+        if reg.active_job == job {
+            reg.active_job = 0i64
+        }
+        cancel_reg_remove(mut reg, job)
+    }
+}
+
+priv struct LiveRoarState {
+    engine: std.sync.Mutex<Engine>,
+    canceller: Canceller,
+    cancel_reg: std.sync.Mutex<CancelRegistry>,
+    engine_free: std.sync.WaitFlag,
+    next_job: std.sync.Atomic<i64>,
+    enc_backend: Backend,
+    dec_backend: Backend,
+}
+
+priv fn open_live_roar(config: EngineConfig) -> LiveRoarState needs { Native } fails { Error } {
+    let eng = Engine.load(config)?
+    let enc_backend = eng.backend()
+    let dec_backend = eng.decoder_backend()
+    let canceller = {
+        errdefer eng.close()
+        Canceller.new()?
+    }
+    LiveRoarState {
+        engine: std.sync.Mutex.new<Engine>(move eng),
+        canceller,
+        cancel_reg: std.sync.Mutex.new<CancelRegistry>(cancel_registry_new()),
+        engine_free: std.sync.WaitFlag.new(),
+        next_job: std.sync.Atomic.new<i64>(1i64),
+        enc_backend,
+        dec_backend,
+    }
+}
+
+priv fn close_live_roar(move st: LiveRoarState) needs { Native } {
+    let LiveRoarState { engine, canceller, cancel_reg, engine_free, next_job, .. } = move st
+    let eng = std.sync.Mutex.into_inner<Engine>(move engine)
+    eng.close()
+    canceller.close()
+    let _ = std.sync.Mutex.into_inner<CancelRegistry>(move cancel_reg)
+    engine_free.close()
+    let _ = std.sync.Atomic.into_inner<i64>(move next_job)
+}
+
+priv fn close_live_engine(move m: std.sync.Mutex<Engine>) needs { Native } {
+    let eng = std.sync.Mutex.into_inner<Engine>(move m)
+    eng.close()
+}
+
+priv fn next_live_job(state: LiveRoarState) -> i64 {
+    let job = state.next_job.fetch_add(1i64, std.sync.Ordering.Relaxed)
+    if job <= 0i64 { 1i64 } else { job }
+}
+
+priv fn live_run_job(
+    state: LiveRoarState,
+    samples: [f32],
+    long_mode: bool,
+    strict: bool,
+    options: RunOptions,
+    job: i64,
+) -> Transcript needs { Native } fails { Error } {
+    if job == 0i64 {
+        fail Error.InvalidArg { detail: "job id must be non-zero" }
+    }
+    loop {
+        if cancel_reg_take_cancelled(state.cancel_reg, job) {
+            fail Error.Cancelled { detail: "cancelled" }
+        }
+        let attempt: Option<std.Result<Transcript, Error>> = state.engine.try_with { mut e =>
+            if !cancel_reg_begin(state.cancel_reg, job) {
+                std.Result<Transcript, Error>.Err(Error.Cancelled { detail: "cancelled" })
+            } else {
+                defer cancel_reg_end(state.cancel_reg, job)
+                try {
+                    if long_mode {
+                        std.Result<Transcript, Error>.Ok(e.transcribe_long_with_canceller(samples, strict, options, state.canceller, job)?)
+                    } else {
+                        std.Result<Transcript, Error>.Ok(e.transcribe_with_canceller(samples, options, state.canceller, job)?)
+                    }
+                } catch {
+                    err => std.Result<Transcript, Error>.Err(err)
+                }
+            }
+        }
+        match attempt {
+            .Some(res) => {
+                state.engine_free.notify_all()
+                match res {
+                    .Ok(t) => return t,
+                    .Err(err) => fail err,
+                }
+            }
+            .None => {
+                let _ = state.engine_free.wait_timeout(5_000_000u64)
+            }
+        }
+    }
+}
+
+/// Live provider for [[Roar]] backed by a real [[Engine]] and per-call job cancellation.
+///
+/// Caches encoder/decoder backends at load time so [[Roar.backend]] and [[Roar.decoder_backend]]
+/// never block behind an active transcription. Cancelling one job cancels only that job (or
+/// wakes it immediately while waiting for the engine lock) without disturbing any other caller.
+/// Automatically closes the underlying engine and canceller when the `provide` block exits.
+pub layer Roar.Live(config: EngineConfig): Roar needs { Native } fails { Error } {
+    let state: LiveRoarState = open_live_roar(config)?
+    defer close_live_roar(move state)
+
+    fn transcribe(samples: [f32], options: RunOptions) -> Transcript fails { Error } {
+        let job = next_live_job(state)
+        live_run_job(state, samples, false, false, options, job)?
+    }
+
+    fn transcribe_long(samples: [f32], strict: bool, options: RunOptions) -> Transcript fails { Error } {
+        let job = next_live_job(state)
+        live_run_job(state, samples, true, strict, options, job)?
+    }
+
+    fn next_job() -> i64 {
+        next_live_job(state)
+    }
+
+    fn transcribe_job(samples: [f32], options: RunOptions, job: i64) -> Transcript fails { Error } {
+        live_run_job(state, samples, false, false, options, job)?
+    }
+
+    fn transcribe_long_job(samples: [f32], strict: bool, options: RunOptions, job: i64) -> Transcript fails { Error } {
+        live_run_job(state, samples, true, strict, options, job)?
+    }
+
+    fn cancel_job(job: i64) {
+        if job == 0i64 { return }
+        state.cancel_reg.with { mut reg =>
+            if !cancel_reg_contains(reg, job) {
+                if reg.cancelled.len() >= 256u64 {
+                    // Drop the oldest stale entry if a caller cancelled without running.
+                    let kept: Vec<i64> = Vec.with_capacity(128u64)
+                    for i in 128u64..reg.cancelled.len() {
+                        kept.push(reg.cancelled[i])
+                    }
+                    reg.cancelled = kept
+                }
+                reg.cancelled.push(job)
+            }
+            if reg.active_job == job {
+                canceller_cancel_raw(state.canceller, job)
+            }
+        }
+        state.engine_free.notify_all()
+    }
+
+    fn backend() -> Backend {
+        state.enc_backend
+    }
+
+    fn decoder_backend() -> Backend {
+        state.dec_backend
+    }
+}
+
+/// Deterministic in-memory fake provider for [[Roar]] (no FFI, no model file).
+pub layer Roar.Fake(reply: Transcript, active_backend: Backend): Roar {
+    fn transcribe(_samples: [f32], _options: RunOptions) -> Transcript fails { Error } {
+        reply.clone()
+    }
+
+    fn transcribe_long(_samples: [f32], _strict: bool, _options: RunOptions) -> Transcript fails { Error } {
+        reply.clone()
+    }
+
+    fn next_job() -> i64 { 1i64 }
+
+    fn transcribe_job(_samples: [f32], _options: RunOptions, _job: i64) -> Transcript fails { Error } {
+        reply.clone()
+    }
+
+    fn transcribe_long_job(_samples: [f32], _strict: bool, _options: RunOptions, _job: i64) -> Transcript fails { Error } {
+        reply.clone()
+    }
+
+    fn cancel_job(_job: i64) {}
+
+    fn backend() -> Backend {
+        active_backend
+    }
+
+    fn decoder_backend() -> Backend {
+        active_backend
+    }
+}
+
+/// Fake provider for [[Roar]] that always fails with `err` (for testing error handling paths).
+pub layer Roar.Failing(err: Error): Roar {
+    fn transcribe(_samples: [f32], _options: RunOptions) -> Transcript fails { Error } {
+        fail err.clone()
+    }
+
+    fn transcribe_long(_samples: [f32], _strict: bool, _options: RunOptions) -> Transcript fails { Error } {
+        fail err.clone()
+    }
+
+    fn next_job() -> i64 { 1i64 }
+
+    fn transcribe_job(_samples: [f32], _options: RunOptions, _job: i64) -> Transcript fails { Error } {
+        fail err.clone()
+    }
+
+    fn transcribe_long_job(_samples: [f32], _strict: bool, _options: RunOptions, _job: i64) -> Transcript fails { Error } {
+        fail err.clone()
+    }
+
+    fn cancel_job(_job: i64) {}
+
+    fn backend() -> Backend {
+        Backend.Cpu
+    }
+
+    fn decoder_backend() -> Backend {
+        Backend.Cpu
+    }
+}
+
+// ============================================================================
+// Streaming DictationEvents service (level, muted, piece-done, error — never text)
+// ============================================================================
+
+/// Swappable event sink for streaming [[Dictation]] sessions.
+///
+/// None of these callbacks ever receive spoken words. Because methods declare no
+/// `fails`, callbacks cannot unwind across C or corrupt session state, and because
+/// [[Dictation]] invokes them outside every internal lock, a custom layer may
+/// safely call `CancelSource.cancel()` inside any callback without deadlocking.
+pub shareable service DictationEvents {
+    /// Emitted ~20 times per second of captured audio on the feeding thread (`level` in `0..=1`).
+    fn on_level(level: f32, elapsed_ms: i64)
+    /// Emitted once on the feeding thread when a full second of exact zeros from start is detected.
+    fn on_muted()
+    /// Emitted when one transcribed piece finishes (metadata and timings only, no text).
+    fn on_piece_done(piece: PieceDone)
+    /// Emitted if a background piece transcription fails.
+    fn on_error(error: Error)
+}
+
+priv fn release_event_sink(move sink: std.sync.Sink<DictationEvent>) {
+    std.sync.Sink.release<DictationEvent>(move sink)
+}
+
+priv fn release_event_log(move log: std.sync.Shared<std.sync.Mutex<Vec<DictationEvent>>>) {
+    std.sync.Shared.release_mutex<Vec<DictationEvent>>(move log)
+}
+
+/// Live provider for [[DictationEvents]] streaming events non-blockingly into a channel sink.
+///
+/// Uses `try_send` so a full or closed consumer channel never blocks audio feeding
+/// or the background transcription worker. Releases `sink` automatically when the
+/// `provide` block exits.
+pub layer DictationEvents.Live(move sink: std.sync.Sink<DictationEvent>): DictationEvents {
+    defer release_event_sink(move sink)
+
+    fn on_level(level: f32, elapsed_ms: i64) {
+        let _ = sink.try_send(move DictationEvent.Level { level, elapsed_ms })
+    }
+
+    fn on_muted() {
+        let _ = sink.try_send(move DictationEvent.Muted)
+    }
+
+    fn on_piece_done(piece: PieceDone) {
+        let _ = sink.try_send(move DictationEvent.PieceDone { piece })
+    }
+
+    fn on_error(error: Error) {
+        let _ = sink.try_send(move DictationEvent.Error { error: error.clone() })
+    }
+}
+
+/// Offline fake provider for [[DictationEvents]] recording every event into a shared mutex list.
+/// Releases its `Shared` handle automatically when the `provide` block exits.
+pub layer DictationEvents.Fake(move log: std.sync.Shared<std.sync.Mutex<Vec<DictationEvent>>>): DictationEvents {
+    defer release_event_log(move log)
+
+    fn on_level(level: f32, elapsed_ms: i64) {
+        std.sync.Shared.with_mutex<Vec<DictationEvent>, ()>(log) { mut v =>
+            v.push(DictationEvent.Level { level, elapsed_ms })
+        }
+    }
+
+    fn on_muted() {
+        std.sync.Shared.with_mutex<Vec<DictationEvent>, ()>(log) { mut v =>
+            v.push(DictationEvent.Muted)
+        }
+    }
+
+    fn on_piece_done(piece: PieceDone) {
+        std.sync.Shared.with_mutex<Vec<DictationEvent>, ()>(log) { mut v =>
+            v.push(DictationEvent.PieceDone { piece })
+        }
+    }
+
+    fn on_error(error: Error) {
+        std.sync.Shared.with_mutex<Vec<DictationEvent>, ()>(log) { mut v =>
+            v.push(DictationEvent.Error { error: error.clone() })
+        }
+    }
+}
+
+/// Silent no-op provider for [[DictationEvents]] when callers do not need progress events.
+pub layer DictationEvents.Noop: DictationEvents {
+    fn on_level(_level: f32, _elapsed_ms: i64) {}
+    fn on_muted() {}
+    fn on_piece_done(_piece: PieceDone) {}
+    fn on_error(_error: Error) {}
+}

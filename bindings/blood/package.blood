@@ -1,0 +1,63 @@
+/// `roar`: Blood bindings for Roar's C ABI (ABI 2, on-device speech-to-text).
+Package {
+    name: "roar"
+    version: "0.2.0"
+    caps: [.Clock, .Fs, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "roar_abi_version",
+            "roar_status_name",
+            "roar_string_free",
+            "roar_log_set",
+            "roar_model_count",
+            "roar_model_at",
+            "roar_model_find",
+            "roar_model_info_init_sized",
+            "roar_wav_samples",
+            "roar_wav_read",
+            "roar_wav_size_pcm16",
+            "roar_wav_write_pcm16",
+            "roar_chunker_params_init",
+            "roar_chunker_create",
+            "roar_chunker_free",
+            "roar_chunker_feed",
+            "roar_block_init",
+            "roar_chunker_capture",
+            "roar_finish_init",
+            "roar_chunker_finish",
+            "roar_chunker_speech_span",
+            "roar_chunker_describe",
+            "roar_piece_samples",
+            "roar_pcm16_to_float",
+            "roar_split",
+            "roar_pieces_count",
+            "roar_pieces_get",
+            "roar_pieces_free",
+            "roar_merge_texts",
+            "roar_threads_for",
+            "roar_canceller_create",
+            "roar_cancel",
+            "roar_canceller_free",
+            "roar_engine_params_init_sized",
+            "roar_engine_load",
+            "roar_engine_free",
+            "roar_engine_backend",
+            "roar_engine_decoder_backend",
+            "roar_run_params_init",
+            "roar_transcribe",
+            "roar_transcribe_long",
+            "roar_result_text",
+            "roar_result_language",
+            "roar_result_detail",
+            "roar_result_timings",
+            "roar_result_free",
+            "blood_roar_log_cb",
+            "strlen",
+            "memcpy",
+        ]
+        common: Link {
+            libs: ["roar"]
+        }
+    }
+}

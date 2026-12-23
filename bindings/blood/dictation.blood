@@ -1,0 +1,907 @@
+/// Plug-and-play high-level layer on top of Roar's primitives:
+/// - [[verify_model]] / [[verify_file_sha256]]: streaming exact-size + SHA-256 verification
+/// - [[transcribe_file]]: one-call 16 kHz WAV file transcription (auto single vs long-form,
+///   catalog-driven `strict` and `accepts_hints`)
+/// - [[Dictation]] (`Dictation.open`, `Dictation.open_with_cancel`, [[dictate_channel]]):
+///   streaming dictation with 50 ms block regrouping, live chunking, ONE background
+///   transcription worker running while capture continues, overlap merging, language
+///   propagation, and swappable [[Roar]] + [[DictationEvents]] services.
+///
+/// Why scoped `Dictation.open` instead of a returned `Dictation.start()` handle?
+/// Blood's structured concurrency pins `ScopeFrame` on the stack and requires every
+/// `fork`ed task to be joined before its enclosing `scope { ... }` returns; a single
+/// struct cannot outlive `scope` holding a running background task. `Dictation.open`
+/// creates the `scope`, spawns the single background worker, hands `mut Dictation` to
+/// the caller's block (`feed`, `finish`, `cancel`), and guarantees cancellation, worker
+/// join, and linear handle release on every exit path — with zero `std.Unsafe`.
+namespace roar
+
+priv fn io_error_detail(op: str, path: str) -> str {
+    "$op failed for $path"
+}
+
+priv fn check_str_no_nul(v: str) fails { Error } {
+    for i in 0u64..v.len() {
+        if v.byte(i) == 0u8 {
+            fail Error.InteriorNul
+        }
+    }
+}
+
+priv fn check_opt_no_nul(s: Option<str>) fails { Error } {
+    if s is .Some(v) {
+        check_str_no_nul(v)?
+    }
+}
+
+priv fn non_empty_trimmed(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => {
+            let t = std.text.trim(v)
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+    }
+    true
+}
+
+// ============================================================================
+// Model file verification (exact size + streaming SHA-256)
+// ============================================================================
+
+/// Streams `path` in 64 KiB chunks, checking optional exact byte size and SHA-256 hex digest.
+/// Returns the verified file size in bytes.
+pub fn verify_file_sha256(
+    path: str,
+    expected_size: Option<u64>,
+    expected_sha256: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    check_str_no_nul(path)?
+    check_str_no_nul(expected_sha256)?
+    if expected_sha256.len() != 64u64 {
+        fail Error.InvalidArg { detail: "expected sha256 must be 64 hex characters" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: io_error_detail("open", path) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let stat_size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: io_error_detail("stat", path) }
+    }
+    if expected_size is .Some(want_size) {
+        if stat_size != want_size {
+            fail Error.SizeMismatch { expected: want_size, actual: stat_size }
+        }
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let total_read: u64 = 0u64
+    loop {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => fail Error.Io { detail: io_error_detail("read", path) }
+        }
+        if n == 0u64 { break }
+        hasher.update(buf.view_of())
+        total_read += n
+    }
+    if expected_size is .Some(want_size) {
+        if total_read != want_size {
+            fail Error.SizeMismatch { expected: want_size, actual: total_read }
+        }
+    }
+    let digest = hasher.finish()
+    let actual_hex = std.enc.hex_32(digest)
+    if !ascii_eq_ignore_case(actual_hex, expected_sha256) {
+        fail Error.ChecksumMismatch { expected: expected_sha256.clone(), actual: actual_hex }
+    }
+    total_read
+}
+
+/// Verifies a local model file at `path` against Roar's catalog entry `id` (exact size and SHA-256).
+///
+/// Looks up size and SHA-256 from `libroar`'s compiled catalog at run time (`find_model(id)`)
+/// and streams the file in 64 KiB chunks using `std.crypto.Sha256`. Returns the verified [[ModelInfo]].
+pub fn verify_model(path: str, id: str) -> ModelInfo needs { Native, std.sys.Fs } fails { Error } {
+    let info = find_model(id)?
+    let _ = verify_file_sha256(path, .Some(info.size), info.sha256)?
+    info
+}
+
+// ============================================================================
+// One-call WAV file transcription
+// ============================================================================
+
+/// Resolves `(strict, accepts_hints)` from the catalog when `model_id` is `.Some(id)`,
+/// or from the caller's custom flags otherwise.
+priv fn resolve_model_flags(
+    model_id: Option<str>,
+    custom_strict: bool,
+    custom_accepts_hints: bool,
+) -> (bool, bool) needs { Native } fails { Error } {
+    match model_id {
+        .Some(id) => {
+            let info = find_model(id)?
+            (info.strict, info.hints)
+        }
+        .None => (custom_strict, custom_accepts_hints),
+    }
+}
+
+/// One-call file transcription: reads a 16 kHz mono WAV from `wav_path`, loads the model at
+/// `model_path`, and transcribes it (single piece up to 30 s, otherwise long-form split+merge).
+///
+/// `strict` and `accepts_hints` come from the catalog when `options.model_id` is `.Some(id)`,
+/// or from `options.strict` (default `false`) and `options.accepts_hints` (default `true`) for
+/// custom models. Hints are dropped when the model does not accept hints.
+pub fn transcribe_file(
+    model_path: str,
+    wav_path: str,
+    options: TranscribeFileOptions,
+) -> Transcript needs { Native, std.sys.Fs } fails { Error } {
+    require_abi()?
+    check_opt_no_nul(options.hints)?
+    check_opt_no_nul(options.language)?
+    let (strict, accepts_hints) = resolve_model_flags(options.model_id, options.strict, options.accepts_hints)?
+    let wav_bytes: Vec<u8> = try {
+        std.sys.Fs.read(wav_path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: io_error_detail("read", wav_path) }
+    }
+    let samples = wav_read(wav_bytes.view_of())?
+
+    let engine = Engine.load(EngineConfig {
+        model_path: model_path.clone(),
+        backend: options.backend,
+        threads: options.threads,
+        decoder_backend: options.decoder_backend,
+        dsp_lib_dir: options.dsp_lib_dir.clone(),
+        pipeline_cache_dir: options.pipeline_cache_dir.clone(),
+        low_priority: options.low_priority,
+    })?
+    defer engine.close()
+
+    let raw_hints = non_empty_trimmed(options.hints)
+    let eff_hints: Option<str> = if accepts_hints { raw_hints } else { .None }
+    let eff_lang = non_empty_trimmed(options.language)
+    let run_opts = RunOptions { hints: eff_hints, language: eff_lang }
+
+    if samples.len() <= MAX_PIECE_SAMPLES {
+        engine.transcribe(samples.view_of(), run_opts)?
+    } else {
+        engine.transcribe_long(samples.view_of(), strict, run_opts)?
+    }
+}
+
+// ============================================================================
+// Streaming Dictation (scoped concurrent worker + 50 ms live chunking)
+// ============================================================================
+
+priv struct QueuedPiece {
+    piece: Piece,
+    audio: Vec<f32>,
+}
+
+priv struct WorkerState {
+    assembled: str,
+    locked_lang: Option<str>,
+    pieces: u64,
+    timings: Timings,
+    err: Option<Error>,
+    done: bool,
+}
+
+priv fn worker_state_new(initial_lang: Option<str>) -> WorkerState {
+    WorkerState {
+        assembled: "",
+        locked_lang: initial_lang.clone(),
+        pieces: 0u64,
+        timings: Timings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 },
+        err: .None,
+        done: false,
+    }
+}
+
+priv fn add_timings(a: Timings, b: Timings) -> Timings {
+    Timings {
+        mel_ms: a.mel_ms + b.mel_ms,
+        encode_ms: a.encode_ms + b.encode_ms,
+        decode_ms: a.decode_ms + b.decode_ms,
+        total_ms: a.total_ms + b.total_ms,
+    }
+}
+
+priv fn close_shared_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    let to_close: Option<std.sync.WaitFlag> = .None
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move f) { move wf => to_close = .Some(wf) }
+    if to_close is .Some(wf) {
+        wf.close()
+    }
+}
+
+priv fn notify_shared_wait_flag(f: std.sync.Shared<std.sync.WaitFlag>) {
+    f.with { wf => wf.notify_all() }
+}
+
+priv fn wait_shared_wait_flag_ms(f: std.sync.Shared<std.sync.WaitFlag>, timeout_ns: u64) {
+    let _ = f.with { wf => wf.wait_timeout(timeout_ns) }
+}
+
+/// Active streaming dictation handle passed to the closure of [[Dictation.open]] /
+/// [[Dictation.open_with_cancel]].
+///
+/// Keeps the full recording's 16 kHz mono int16 PCM (~115 MB per hour) so chunker
+/// offsets remain valid for piece extraction and overlap cuts. Regroups arbitrary-size
+/// `feed` calls into 50 ms (800-sample) blocks, emits ~20 Hz level events outside all
+/// locks, and queues cut pieces to a single background worker transcribing concurrently.
+pub struct Dictation {
+    priv chunker: Chunker,
+    priv pcm: Vec<i16>,
+    priv pending: Vec<i16>,
+    priv piece_tx: std.sync.Sink<QueuedPiece>,
+    priv session_cancel: std.tasks.CancelSource,
+    priv caller_cancel: std.tasks.CancelSource,
+    priv worker_state: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    priv worker_done: std.sync.Shared<std.sync.WaitFlag>,
+    priv strict: bool,
+    priv model_hints: Option<str>,
+    priv explicit_language: Option<str>,
+    priv elapsed_ms: i64,
+    priv muted: bool,
+    priv finished: bool,
+}
+
+priv fn dictation_close_inner(move d: Dictation) needs { Native } {
+    let Dictation {
+        chunker,
+        pcm,
+        pending,
+        piece_tx,
+        session_cancel,
+        caller_cancel,
+        worker_state,
+        worker_done,
+        ..
+    } = move d
+    std.sync.Sink.release<QueuedPiece>(move piece_tx)
+    session_cancel.close()
+    caller_cancel.close()
+    std.sync.Shared.release_mutex<WorkerState>(move worker_state)
+    close_shared_wait_flag(move worker_done)
+    chunker.close()
+    let _ = pcm
+    let _ = pending
+}
+
+priv fn dictation_any_cancelled(d: Dictation) -> bool {
+    d.session_cancel.is_cancelled() || d.caller_cancel.is_cancelled()
+}
+
+priv fn dictation_wait_worker(d: Dictation) {
+    loop {
+        let is_done = std.sync.Shared.with_mutex<WorkerState, bool>(d.worker_state) { mut st => st.done }
+        if is_done { return }
+        wait_shared_wait_flag_ms(d.worker_done, 5_000_000u64)
+    }
+}
+
+priv fn dictation_worker_has_error(d: Dictation) -> bool {
+    std.sync.Shared.with_mutex<WorkerState, bool>(d.worker_state) { mut st => st.err is .Some(_) }
+}
+
+priv fn dictation_capture_block(mut d: Dictation, block: [i16]) needs { Native, DictationEvents } fails { Error } {
+    if block.len == 0u64 { return }
+    if dictation_any_cancelled(d) {
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        fail Error.Cancelled { detail: "dictation cancelled" }
+    }
+    let offset = d.pcm.len().to_i32()
+    for s in block {
+        d.pcm.push(s)
+    }
+    let blk = d.chunker.capture(d.pcm.view_of(), offset, block.len.to_i32())?
+    if blk.muted {
+        d.pcm.truncate(offset.to_u64())
+        d.pending.clear()
+        d.muted = true
+        d.session_cancel.cancel()
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        DictationEvents.on_muted()
+        fail Error.Muted
+    }
+    d.elapsed_ms = (d.pcm.len().to_i64() * 1000i64) / SAMPLE_RATE.to_i64()
+    if blk.piece is .Some(piece) {
+        let audio = pcm16_to_float(d.pcm.view_of(), piece.start, piece.end)?
+        let _ = d.piece_tx.try_send(move QueuedPiece { piece, audio })
+    }
+    DictationEvents.on_level(blk.level, d.elapsed_ms)
+    if dictation_any_cancelled(d) {
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        fail Error.Cancelled { detail: "dictation cancelled" }
+    }
+}
+
+/// Feeds 16 kHz mono signed 16-bit PCM samples of any length into the session.
+///
+/// Samples are regrouped into 50 ms (800-sample) blocks; any trailing partial block is
+/// held until enough samples arrive or [[Dictation.finish]] flushes it. Cut pieces are
+/// copied out and queued to the background worker without waiting for transcription.
+///
+/// Fails `Error.Muted` immediately if the microphone produces a full second of exact
+/// zeros from the start, `Error.Cancelled` if cancelled, or `Error.SessionClosed` if
+/// called after [[Dictation.finish]].
+pub fn Dictation.feed(mut d: Dictation, samples: [i16]) needs { Native, DictationEvents } fails { Error } {
+    if d.finished { fail Error.SessionClosed }
+    if d.muted { fail Error.Muted }
+    if dictation_any_cancelled(d) {
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        fail Error.Cancelled { detail: "dictation cancelled" }
+    }
+    if samples.len == 0u64 { return }
+
+    let pos: u64 = 0u64
+    let n = samples.len
+
+    // Complete an existing partial 50 ms block first if one is buffered.
+    if !d.pending.is_empty() {
+        let need = DICTATION_BLOCK_SAMPLES - d.pending.len()
+        let take = if n < need { n } else { need }
+        for i in 0u64..take {
+            d.pending.push(samples[i])
+        }
+        pos = take
+        if d.pending.len() == DICTATION_BLOCK_SAMPLES {
+            let full = std.mem.take<Vec<i16>>(mut d.pending)
+            dictation_capture_block(mut d, full.view_of())?
+        }
+    }
+
+    // Feed complete 50 ms (800-sample) slices directly.
+    while n - pos >= DICTATION_BLOCK_SAMPLES {
+        let next = pos + DICTATION_BLOCK_SAMPLES
+        dictation_capture_block(mut d, samples[pos..next])?
+        pos = next
+    }
+
+    // Buffer trailing partial block (< 800 samples) for next `feed` or `finish`.
+    while pos < n {
+        d.pending.push(samples[pos])
+        pos += 1u64
+    }
+}
+
+/// Cancels this dictation session immediately, stopping only this session's in-flight piece
+/// without cancelling the caller's external `CancelSource` or any other session sharing [[Roar]].
+/// Safe to call multiple times or from inside a [[DictationEvents]] handler.
+pub fn Dictation.cancel(mut d: Dictation) {
+    d.session_cancel.cancel()
+    std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+}
+
+/// Elapsed audio captured so far in milliseconds.
+pub fn Dictation.elapsed_ms(d: Dictation) -> i64 { d.elapsed_ms }
+
+/// True if the session (or its external `CancelSource`) has been cancelled.
+pub fn Dictation.is_cancelled(d: Dictation) -> bool { dictation_any_cancelled(d) }
+
+/// True if the microphone was detected as muted (1 s of exact zeros from start).
+pub fn Dictation.is_muted(d: Dictation) -> bool { d.muted }
+
+/// Runs one [[Roar]] transcription call under its own job id while forwarding `session_cancel`,
+/// `caller_cancel`, or enclosing scope cancellation into `Roar.cancel_job(job)` only.
+priv fn roar_run_with_cancel(
+    samples: [f32],
+    long_mode: bool,
+    strict: bool,
+    options: RunOptions,
+    session_cancel: std.tasks.CancelSource,
+    caller_cancel: std.tasks.CancelSource,
+) -> Transcript needs { Roar, std.tasks.Tasks } fails { Error } {
+    if session_cancel.is_cancelled() || caller_cancel.is_cancelled() {
+        fail Error.Cancelled { detail: "dictation cancelled" }
+    }
+    let job = Roar.next_job()
+    let done = std.tasks.CancelSource.new()
+    defer done.close()
+    scope {
+        let watcher = fork {
+            scope {
+                let child_tok = std.tasks.scope_token()
+                let done_tok = done.token()
+                let sent_cancel = false
+                loop {
+                    if done_tok.is_cancelled() {
+                        break
+                    }
+                    if !sent_cancel && (session_cancel.is_cancelled() || caller_cancel.is_cancelled() || child_tok.is_cancelled()) {
+                        Roar.cancel_job(job)
+                        sent_cancel = true
+                        break
+                    }
+                    let _ = done_tok.wait_timeout(5_000_000u64)
+                }
+            }
+        }
+        defer std.tasks.Task.join_ok(move watcher)
+        defer done.cancel()
+        if long_mode {
+            Roar.transcribe_long_job(samples, strict, options, job)?
+        } else {
+            Roar.transcribe_job(samples, options, job)?
+        }
+    }
+}
+
+/// Finishes the recording, waits for any queued pieces, transcribes single/tail speech,
+/// merges piece texts, and returns [[DictationResult]].
+///
+/// Fails:
+/// - `Error.SessionClosed` if called a second time
+/// - `Error.Muted` if the session ended because the microphone was muted
+/// - `Error.Cancelled` if cancelled before or during `finish`
+/// - `Error.Silent` if no speech was detected or the merged transcript is empty
+/// - Any transcription error from a failed piece (which stops later pieces)
+pub fn Dictation.finish(mut d: Dictation) -> DictationResult needs { Native, Roar, DictationEvents, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    if d.finished { fail Error.SessionClosed }
+    d.finished = true
+
+    if d.muted {
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        dictation_wait_worker(d)
+        fail Error.Muted
+    }
+    if dictation_any_cancelled(d) {
+        std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+        dictation_wait_worker(d)
+        fail Error.Cancelled { detail: "dictation cancelled" }
+    }
+
+    let stop_t0 = std.sys.Clock.now()
+
+    // Flush any remaining partial block (< 800 samples) before finishing the chunker.
+    if !d.pending.is_empty() {
+        let rem = std.mem.take<Vec<i16>>(mut d.pending)
+        try {
+            dictation_capture_block(mut d, rem.view_of())?
+        } catch {
+            e => {
+                std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+                dictation_wait_worker(d)
+                fail e
+            }
+        }
+    }
+
+    let fin = try {
+        d.chunker.finish(d.pcm.view_of(), d.strict)?
+    } catch {
+        e => {
+            std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+            dictation_wait_worker(d)
+            fail e
+        }
+    }
+
+    match fin.kind {
+        .Silent => {
+            std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+            dictation_wait_worker(d)
+            if dictation_any_cancelled(d) {
+                fail Error.Cancelled { detail: "dictation cancelled" }
+            }
+            fail Error.Silent
+        }
+        .Single => {
+            std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+            dictation_wait_worker(d)
+            if dictation_any_cancelled(d) {
+                fail Error.Cancelled { detail: "dictation cancelled" }
+            }
+            let audio = pcm16_to_float(d.pcm.view_of(), fin.start, fin.end)?
+            let run_opts = RunOptions {
+                hints: d.model_hints.clone(),
+                language: d.explicit_language.clone(),
+            }
+            let res: Transcript = try {
+                roar_run_with_cancel(
+                    audio.view_of(),
+                    audio.len() > MAX_PIECE_SAMPLES,
+                    d.strict,
+                    run_opts,
+                    d.session_cancel,
+                    d.caller_cancel,
+                )?
+            } catch {
+                e => {
+                    if !(e is Error.Cancelled { .. }) {
+                        DictationEvents.on_error(e.clone())
+                    }
+                    fail e
+                }
+            }
+            if dictation_any_cancelled(d) {
+                fail Error.Cancelled { detail: "dictation cancelled" }
+            }
+            DictationEvents.on_piece_done(PieceDone {
+                index: 0i32,
+                start: fin.start,
+                end: fin.end,
+                has_overlap: false,
+                reason: CutReason.Stop,
+                timings: res.timings,
+            })
+            let text = std.text.trim(res.text_view())
+            if text.is_empty() {
+                fail Error.Silent
+            }
+            let used_lang: Option<str> = match d.explicit_language {
+                .Some(l) => .Some(l.clone()),
+                .None => res.language.clone(),
+            }
+            let wait_ms = ((std.sys.Clock.now() - stop_t0) / 1_000_000u64).to_i64()
+            DictationResult.new(text, used_lang, fin.audio_ms, 1u64, res.timings, wait_ms)
+        }
+        .Streamed | .Unknown { .. } => {
+            // Only queue the tail if the worker has not already stopped with an error/cancel.
+            if !dictation_any_cancelled(d) && !dictation_worker_has_error(d) {
+                if fin.tail is .Some(tail) {
+                    let tail_audio = pcm16_to_float(d.pcm.view_of(), tail.start, tail.end)?
+                    let _ = d.piece_tx.try_send(move QueuedPiece { piece: tail, audio: tail_audio })
+                }
+            }
+            std.sync.Sink.close<QueuedPiece>(d.piece_tx)
+            dictation_wait_worker(d)
+
+            let (assembled, locked_lang, pieces, timings, worker_err): (str, Option<str>, u64, Timings, Option<Error>) =
+                std.sync.Shared.with_mutex<WorkerState, (str, Option<str>, u64, Timings, Option<Error>)>(d.worker_state) { mut st =>
+                    (st.assembled.clone(), st.locked_lang.clone(), st.pieces, st.timings, st.err.clone())
+                }
+            if worker_err is .Some(e) {
+                fail e
+            }
+            if dictation_any_cancelled(d) {
+                fail Error.Cancelled { detail: "dictation cancelled" }
+            }
+            let trimmed = std.text.trim(assembled)
+            if trimmed.is_empty() {
+                fail Error.Silent
+            }
+            let wait_ms = ((std.sys.Clock.now() - stop_t0) / 1_000_000u64).to_i64()
+            DictationResult.new(trimmed, locked_lang, fin.audio_ms, pieces, timings, wait_ms)
+        }
+    }
+}
+
+/// Single background worker loop: transcribes queued pieces strictly in order while capture
+/// continues, propagating detected language from piece 0 to later pieces, merging texts via
+/// `merge_texts`, and stopping immediately on the first error or cancellation.
+priv fn dictation_worker_loop(
+    piece_ch: std.sync.Channel<QueuedPiece>,
+    session_cancel: std.tasks.CancelSource,
+    caller_cancel: std.tasks.CancelSource,
+    worker_state: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    worker_done: std.sync.Shared<std.sync.WaitFlag>,
+    model_hints: Option<str>,
+    merge_hints: Option<str>,
+    initial_lang: Option<str>,
+) needs { Native, Roar, DictationEvents, std.tasks.Tasks } {
+    let assembled = ""
+    let locked_lang = initial_lang.clone()
+    let pieces: u64 = 0u64
+    let timings = Timings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 }
+    let worker_err: Option<Error> = .None
+
+    loop {
+        if session_cancel.is_cancelled() || caller_cancel.is_cancelled() {
+            worker_err = .Some(Error.Cancelled { detail: "dictation cancelled" })
+            break
+        }
+        match piece_ch.recv_timeout(15_000_000u64) {
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+            .Ok(item) => {
+                if session_cancel.is_cancelled() || caller_cancel.is_cancelled() {
+                    worker_err = .Some(Error.Cancelled { detail: "dictation cancelled" })
+                    break
+                }
+                let run_opts = RunOptions {
+                    hints: model_hints.clone(),
+                    language: locked_lang.clone(),
+                }
+                let res_opt: Option<Transcript> = try {
+                    Option<Transcript>.Some(roar_run_with_cancel(
+                        item.audio.view_of(),
+                        false,
+                        false,
+                        run_opts,
+                        session_cancel,
+                        caller_cancel,
+                    )?)
+                } catch {
+                    e => {
+                        worker_err = .Some(e.clone())
+                        std.sync.Shared.with_mutex<WorkerState, ()>(worker_state) { mut st =>
+                            st.err = .Some(e.clone())
+                        }
+                        if !(e is Error.Cancelled { .. }) {
+                            DictationEvents.on_error(e)
+                        }
+                        .None
+                    }
+                }
+                let .Some(res) = res_opt else { break }
+
+                if locked_lang is .None {
+                    if res.language is .Some(det) {
+                        let clean_det = std.text.trim(det)
+                        if !clean_det.is_empty() {
+                            locked_lang = .Some(clean_det)
+                        }
+                    }
+                }
+
+                let piece_text = std.text.trim(res.text_view())
+                if !piece_text.is_empty() {
+                    if assembled.is_empty() {
+                        assembled = piece_text
+                    } else {
+                        let merged_opt: Option<str> = try {
+                            Option<str>.Some(merge_texts(assembled, piece_text, item.piece.has_overlap, merge_hints)?)
+                        } catch {
+                            e => {
+                                worker_err = .Some(e.clone())
+                                std.sync.Shared.with_mutex<WorkerState, ()>(worker_state) { mut st =>
+                                    st.err = .Some(e.clone())
+                                }
+                                DictationEvents.on_error(e)
+                                .None
+                            }
+                        }
+                        let .Some(merged) = merged_opt else { break }
+                        assembled = merged
+                    }
+                }
+
+                pieces += 1u64
+                timings = add_timings(timings, res.timings)
+                DictationEvents.on_piece_done(PieceDone {
+                    index: item.piece.index,
+                    start: item.piece.start,
+                    end: item.piece.end,
+                    has_overlap: item.piece.has_overlap,
+                    reason: item.piece.reason,
+                    timings: res.timings,
+                })
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex<WorkerState, ()>(worker_state) { mut st =>
+        st.assembled = assembled
+        st.locked_lang = locked_lang
+        st.pieces = pieces
+        st.timings = timings
+        st.err = worker_err
+        st.done = true
+    }
+    notify_shared_wait_flag(worker_done)
+}
+
+priv struct DictationBundle {
+    session: Dictation,
+    piece_ch: std.sync.Channel<QueuedPiece>,
+    worker_state: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    worker_done: std.sync.Shared<std.sync.WaitFlag>,
+    model_hints: Option<str>,
+    merge_hints: Option<str>,
+    explicit_lang: Option<str>,
+}
+
+priv fn dictation_setup(
+    config: DictationConfig,
+    session_cancel: std.tasks.CancelSource,
+    caller_cancel: std.tasks.CancelSource,
+) -> DictationBundle needs { Native, Roar, std.tasks.Tasks } fails { Error } {
+    require_abi()?
+    require_cancel_scheduler()?
+    check_opt_no_nul(config.hints)?
+    check_opt_no_nul(config.language)?
+    if session_cancel.is_cancelled() || caller_cancel.is_cancelled() {
+        fail Error.Cancelled { detail: "cancelled before start" }
+    }
+
+    let (strict, accepts_hints) = resolve_model_flags(config.model_id, config.strict, config.accepts_hints)?
+    let raw_hints = non_empty_trimmed(config.hints)
+    let model_hints: Option<str> = if accepts_hints { raw_hints.clone() } else { .None }
+    let merge_hints: Option<str> = raw_hints
+    let explicit_lang = non_empty_trimmed(config.language)
+
+    let min_ms: i32 = match config.min_ms {
+        .Some(v) => v,
+        .None => if Roar.backend() == Backend.Cpu { 30000i32 } else { 12000i32 },
+    }
+    let def_params = Chunker.default_params()?
+    let chunker = Chunker.with_params(ChunkerParams { min_ms, ..def_params })?
+
+    let piece_ch = std.sync.Channel.unbounded<QueuedPiece>()
+    let piece_tx = piece_ch.sink()
+    let worker_state = std.sync.Shared.new_mutex<WorkerState>(worker_state_new(explicit_lang))
+    let worker_done = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+
+    let session = Dictation {
+        chunker,
+        pcm: [],
+        pending: [],
+        piece_tx,
+        session_cancel: session_cancel.share(),
+        caller_cancel: caller_cancel.share(),
+        worker_state: worker_state.share(),
+        worker_done: worker_done.share(),
+        strict,
+        model_hints: model_hints.clone(),
+        explicit_language: explicit_lang.clone(),
+        elapsed_ms: 0i64,
+        muted: false,
+        finished: false,
+    }
+
+    DictationBundle {
+        session,
+        piece_ch,
+        worker_state,
+        worker_done,
+        model_hints,
+        merge_hints,
+        explicit_lang,
+    }
+}
+
+/// Opens a scoped streaming [[Dictation]] session linked to an external `std.tasks.CancelSource`.
+///
+/// Any thread (or a [[DictationEvents]] layer holding `cancel.share()`) may call `cancel.cancel()`
+/// at any time, including during [[Dictation.finish]], to abort only this session's running piece
+/// through its per-call job canceller.
+///
+/// The caller's `cancel` source is NEVER cancelled by `Dictation` on exit (neither on normal
+/// finish nor on `d.cancel()` or early return), so it remains reusable across sequential sessions.
+///
+/// Requires `std.tasks.Tasks.width() >= 2` (such as `std.tasks.PoolTasks` with >= 2 threads) so
+/// the background piece worker runs concurrently while capture continues; under `BLOOD_THREADS=1`
+/// or `Tasks.Deterministic` this fails up front with `Error.SchedulerWidth` rather than hanging.
+@inline
+pub fn Dictation.open_with_cancel<R: ?Discard>(
+    config: DictationConfig,
+    cancel: std.tasks.CancelSource,
+    body: |mut Dictation| -> R from { body } fails E,
+) -> R needs { Native, Roar, DictationEvents, std.tasks.Tasks } fails { Error, E } {
+    let session_cancel = std.tasks.CancelSource.new()
+    defer session_cancel.close()
+    let DictationBundle {
+        session,
+        piece_ch,
+        worker_state,
+        worker_done,
+        model_hints,
+        merge_hints,
+        explicit_lang,
+    } = dictation_setup(config, session_cancel, cancel)?
+
+    defer close_shared_wait_flag(move worker_done)
+    defer std.sync.Shared.release_mutex<WorkerState>(move worker_state)
+    defer std.sync.Channel.release<QueuedPiece>(move piece_ch)
+    defer dictation_close_inner(move session)
+
+    scope {
+        let worker = fork {
+            dictation_worker_loop(
+                piece_ch,
+                session_cancel,
+                cancel,
+                worker_state,
+                worker_done,
+                model_hints,
+                merge_hints,
+                explicit_lang,
+            )
+        }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close<QueuedPiece>(piece_ch)
+        defer session_cancel.cancel()
+
+        body(mut session)?
+    }
+}
+
+/// Opens a scoped streaming [[Dictation]] session with an internal `CancelSource`.
+///
+/// Inside `body`, call `d.feed(samples)?` for each int16 PCM block, `d.cancel()` to abort,
+/// and `d.finish()?` to obtain [[DictationResult]]. To cancel from another task or from a
+/// [[DictationEvents]] handler, use [[Dictation.open_with_cancel]].
+@inline
+pub fn Dictation.open<R: ?Discard>(
+    config: DictationConfig,
+    body: |mut Dictation| -> R from { body } fails E,
+) -> R needs { Native, Roar, DictationEvents, std.tasks.Tasks } fails { Error, E } {
+    let session_cancel = std.tasks.CancelSource.new()
+    defer session_cancel.close()
+    let DictationBundle {
+        session,
+        piece_ch,
+        worker_state,
+        worker_done,
+        model_hints,
+        merge_hints,
+        explicit_lang,
+    } = dictation_setup(config, session_cancel, session_cancel)?
+
+    defer close_shared_wait_flag(move worker_done)
+    defer std.sync.Shared.release_mutex<WorkerState>(move worker_state)
+    defer std.sync.Channel.release<QueuedPiece>(move piece_ch)
+    defer dictation_close_inner(move session)
+
+    scope {
+        let worker = fork {
+            dictation_worker_loop(
+                piece_ch,
+                session_cancel,
+                session_cancel,
+                worker_state,
+                worker_done,
+                model_hints,
+                merge_hints,
+                explicit_lang,
+            )
+        }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close<QueuedPiece>(piece_ch)
+        defer session_cancel.cancel()
+
+        body(mut session)?
+    }
+}
+
+/// Convenience helper that drives a [[Dictation]] session from a channel of int16 PCM blocks.
+///
+/// Reads `Vec<i16>` blocks from `blocks` until the channel closes, feeds each into the live
+/// chunker while cut pieces transcribe concurrently in the background, and returns the final
+/// [[DictationResult]]. Cancelling `cancel` stops reading and aborts any in-flight piece.
+pub fn dictate_channel(
+    config: DictationConfig,
+    blocks: std.sync.Channel<Vec<i16>>,
+    cancel: std.tasks.CancelSource,
+) -> DictationResult needs { Native, Roar, DictationEvents, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let out: DictationResult = Dictation.open_with_cancel<DictationResult>(config, cancel) { mut session =>
+        loop {
+            if cancel.is_cancelled() {
+                session.cancel()
+                fail Error.Cancelled { detail: "dictation cancelled" }
+            }
+            match blocks.recv_timeout(15_000_000u64) {
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+                .Ok(chunk) => session.feed(chunk.view_of())?,
+            }
+        }
+        session.finish()?
+    }?
+    out
+}

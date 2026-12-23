@@ -110,6 +110,7 @@ After loading a model on an NPU or Vulkan route, Roar runs a short cancellable b
 | [`core/`](core/) | Platform-neutral C++17: live chunking, splitting, text merging, WAV, model catalog, zero-SDK Hexagon host/DSP runtime (`core/hexagon/`), and the engine over patched `transcribe.cpp`. Public C ABI in [`core/include/roar.h`](core/include/roar.h). | `transcribe.cpp` only |
 | [`android-core/`](android-core/) | Plain Android library (no Expo, no React): JNI bridge, microphone, downloads, DSP asset extraction, NPU/GPU/CPU routing and fallback, and the Kotlin class `Roar`. | `core/` |
 | [`android/`](android/) + `src/` | Expo module `RoarVoice` and the TypeScript SDK: a thin adapter over `Roar`. | `android-core/` |
+| [`bindings/`](bindings/) | Language connectors: Go, Rust, Dart/Flutter, and Blood. See [Language Connectors](#language-connectors). | C ABI of `core/`; the Flutter plugin also uses `android-core/` |
 
 [`core/models.json`](core/models.json) is the only place where models, hashes, sizes, and pinned source commits are written. `npm run gen:catalog` writes the C++, Kotlin, and TypeScript copies from it.
 
@@ -465,7 +466,9 @@ roar_engine *engine = NULL;
 if (roar_engine_load(&ep, &engine, NULL) != ROAR_OK) return 1;
 
 roar_result *result = NULL;
-if (roar_transcribe_long(engine, samples, count, 1, NULL, &result) == ROAR_OK) puts(roar_result_text(result));
+if (roar_transcribe_long(engine, samples, count, 1, NULL, &result) == ROAR_OK) {
+  /* use roar_result_text(result); don't log it */
+}
 roar_result_free(result);
 roar_engine_free(engine);
 ```
@@ -476,6 +479,22 @@ roar_engine_free(engine);
 
 - **Whisper can end a piece early.** After a pause or a change of speaker inside one piece, Whisper sometimes ends its text and leaves out the rest, and the status is still `ok`. OpenAI's own `whisper-small` weights do the same on the same audio (seen with an 8 s sentence after another reader's), so this is the model, not the engine. Pieces longer than 30 s make it more likely: use `roar_transcribe_long`, not `roar_transcribe`, for them.
 - **Cancelling waits for the encoder.** `roar_cancel` stops a run between encoder and decoder steps, so on a slow CPU it can take a few seconds.
+
+---
+
+## Language Connectors
+
+Each connector starts with a three-step quick start (install, link or set up, transcribe) and also exports the low-level functions (engine, chunker, splitting, merging, WAV, catalog) for custom audio pipelines.
+
+| Connector | Transcribe a file | Live dictation | Model download | Read this |
+|---|---|---|---|---|
+| **Flutter** (Android) | yes | microphone, permission, controller, and widget | yes | [`bindings/flutter/roar_flutter`](bindings/flutter/roar_flutter/README.md) |
+| **Dart** | yes | you supply the audio | yes | [`bindings/flutter/roar_dart`](bindings/flutter/roar_dart/README.md) |
+| **Rust** | yes | you supply the audio | yes (`download` feature) | [`bindings/rust`](bindings/rust/README.md) |
+| **Go** | yes | you supply the audio | yes | [`bindings/go`](bindings/go/README.md) |
+| **Blood** (pre-alpha, `0.0.19`) | yes | you supply the audio | no, it only verifies a file | [`bindings/blood`](bindings/blood/README.md) |
+
+They are tested on Linux x86-64. Windows and running the Flutter plugin on a phone are untested, and the core has no macOS build yet. The connectors aren't on crates.io or pub.dev yet, so their READMEs install them from this repository. There is no iOS support.
 
 ---
 
@@ -583,17 +602,19 @@ It needs JDK 17, CMake 3.22+ with Ninja (the Android SDK's copy works), `unzip`,
 8. AAR verification tests (`scripts/verify-aar.test.mjs`, synthetic and tampered-AAR checks)
 9. Release packaging tests (`scripts/package-release.test.mjs`, layout and determinism checks)
 10. Native contract tests (`scripts/native-contract.test.mjs` — `RoarVoiceModule.kt` ↔ `src/native.ts` ↔ `src/testing/mock.ts`)
-11. Repository policy tests (`scripts/repo-policy.test.mjs` — zero proprietary references, pins in lockstep, `core/` and `android-core/` isolation, no prebuilt binaries in git, version/workflow/hygiene invariants, complete npm pack)
+11. Repository policy tests (`scripts/repo-policy.test.mjs` — zero proprietary references, pins in lockstep, `core/` and `android-core/` isolation, no prebuilt binaries in git, connector headers and versions in step, version/workflow/hygiene invariants, complete npm pack)
 12. Core C++ tests (`core/tests/` — chunker, splitting, merging, WAV, C ABI, hints, language retry, cancelling)
 13. Kotlin JVM tests (`jvm/` — pins, session fallback, NPU warm-up, and streaming, running the real C++ core)
 
 To transcribe a real recording in the C++ tests, set `ROAR_TEST_MODEL` (a GGUF) and `ROAR_TEST_WAV`.
 
+The connectors have their own test suites, which need a host build of `libroar`. CI runs Go, Rust, and Dart; see each connector's README. The real-model tests skip themselves unless both variables above are set.
+
 Hexagon backend details live in [`core/hexagon/README.md`](core/hexagon/README.md).
 
 ## Releasing (Maintainers)
 
-1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds).
+1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. A Go release also needs the tag `bindings/go/v<version>`.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
 3. Push a semver tag (for example `git tag v0.2.0 && git push origin v0.2.0`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
 
