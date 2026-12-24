@@ -1,62 +1,37 @@
-// Repository invariants for Roar: generated catalog freshness, zero proprietary QNN/ORT/AI-Hub references,
-// single-source-of-truth pins (core/models.json), doc/notice agreement, core & android-core isolation,
-// connector headers and versions, no prebuilt binaries under core/ or android-core/, tracked-file hygiene, and npm packlist verification.
+// Repository invariants for Roar. General hygiene (agent files, private data, binaries, copies, single homes, ignore
+// files, Gradle daemons, layers) lives in scripts/policy/hygiene.mjs; the checks tied to Roar's catalog, notices, release
+// scripts, and npm package are below.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { generateOutputs } from "./gen-catalog.mjs";
+import * as hygiene from "./policy/hygiene.mjs";
+import { Repo, root } from "./policy/repo.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const windows = process.platform === "win32";
 const read = (p) => readFileSync(join(root, p), "utf8");
 const readCatalog = () => JSON.parse(read("core/models.json"));
 
-// The release checks (scripts and their tests) and this file must name the things they reject
-// (retired and proprietary files, build-machine paths).
-const namesBannedThings = (rel) =>
-  /^scripts\/(?:(?:release-apk-check|verify-aar|package-release)(?:\.sh|\.test\.mjs|\/.+)|repo-policy\.test\.mjs)$/.test(rel);
+const repo = new Repo();
+const listRepoFiles = () => repo.files();
+const listTrackedFiles = () => repo.tracked();
 
-function listRepoFiles() {
-  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
-    cwd: root,
-    encoding: "utf8",
-    maxBuffer: 1 << 26,
-  })
-    .split("\0")
-    .filter((f) => f && existsSync(join(root, f)));
+for (const [rule, check] of [
+  ["agents read AGENTS.md only, and git holds no symlink", hygiene.agentFiles],
+  ["nothing private or generated is tracked in git", hygiene.privateOrGenerated],
+  ["no file contains private home paths or personal email addresses", hygiene.privatePathsAndEmails],
+  ["no prebuilt or other native binary is in git (Gradle wrapper jars and site media excepted)", hygiene.binariesInGit],
+  ["copies that packages must ship are byte-identical", hygiene.identicalCopies],
+  ["shared helpers and the core source list have one home", hygiene.singleHomes],
+  [".gitignore covers build output only, and .ignore hides search noise only", hygiene.ignoreFiles],
+  ["Gradle runs with --no-daemon and nothing calls gradlew --stop", hygiene.gradleDaemons],
+  ["core/ and android-core/ stay free of the layers above them", hygiene.layers],
+]) {
+  test(rule, () => assert.deepEqual(check(repo), []));
 }
-
-function listTrackedFiles() {
-  return execFileSync("git", ["ls-files", "-z"], {
-    cwd: root,
-    encoding: "utf8",
-    maxBuffer: 1 << 26,
-  })
-    .split("\0")
-    .filter((f) => f && existsSync(join(root, f)));
-}
-
-test("nothing private or generated is tracked in git", () => {
-  const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
-    .split("\0")
-    .filter(Boolean);
-  const never = [
-    [/\.(jks|keystore|p12)$/, "signing keys"],
-    [/(^|\/)\.env(\.(?!example$)[^/]*)?$/, "secrets"],
-    [/(^|\/)\.local\//, "local scratch files"],
-    [/^(?:android|android-core)\/(?:build|\.cxx|\.gradle|\.kotlin)\//, "generated Android build output"],
-    [/^core\/build\//, "generated core C++ build output"],
-    [/^jvm\/(?:build|\.gradle|\.kotlin)\//, "generated JVM build output"],
-    [/^dist\//, "generated TypeScript build output"],
-    [/^bindings\/(?:.*\/)?(?:build|target|\.dart_tool|\.blood|\.gradle|\.kotlin|\.cxx|ephemeral)\//, "generated connector build output"],
-  ];
-  const found = tracked.flatMap((f) => never.filter(([p]) => p.test(f)).map(([, why]) => `${f} (${why})`));
-  assert.deepEqual(found, []);
-});
 
 test("generated catalog files are current with core/models.json", () => {
   execFileSync(process.execPath, [join(root, "scripts/gen-catalog.mjs"), "--check"], {
@@ -80,7 +55,7 @@ test("no repo file mentions QNN, ONNX Runtime, roar_npu, or Qualcomm AI Hub", ()
   ];
   const violations = [];
   for (const rel of listRepoFiles()) {
-    if (namesBannedThings(rel) || rel.endsWith(".jar")) continue;
+    if (hygiene.namesBannedThings(rel) || rel.endsWith(".jar")) continue;
     const buf = readFileSync(join(root, rel));
     if (buf.includes(0)) continue;
     const text = buf.toString("utf8");
@@ -108,7 +83,7 @@ test("no tracked source outside the allowlist mentions retired OpenCL identifier
   ];
   const violations = [];
   for (const rel of listTrackedFiles()) {
-    if (namesBannedThings(rel) || rel === "README.md" || rel.endsWith(".jar")) continue; // README: upgrade notes
+    if (hygiene.namesBannedThings(rel) || rel === "README.md" || rel.endsWith(".jar")) continue; // README: upgrade notes
     const buf = readFileSync(join(root, rel));
     if (buf.includes(0)) continue;
     const text = buf.toString("utf8");
@@ -309,46 +284,6 @@ test("C++ builds strip absolute build-machine paths via -ffile-prefix-map", () =
   assert.match(read("core/cmake/host.cmake"), /\$\{ROAR_PREFIX_MAP_FLAGS\}/, "host libraries must carry prefix maps");
 });
 
-test("core/ does not include jni.h, android/, or expo", () => {
-  const coreFiles = listRepoFiles().filter((f) => f.startsWith("core/") && !f.startsWith("core/build/"));
-  assert.ok(coreFiles.length > 0, "expected files under core/");
-  const violations = [];
-  for (const rel of coreFiles) {
-    const text = read(rel);
-    if (/#\s*include\s*[<"](?:jni\.h|android\/|[^">]*\bexpo\b)/i.test(text)) {
-      violations.push(`${rel}: forbidden #include (jni.h, android/, or expo)`);
-    }
-    // Test sentences may say any word.
-    if (!rel.startsWith("core/tests/") && /\bexpo\b/i.test(text)) {
-      violations.push(`${rel}: mentions expo`);
-    }
-  }
-  assert.deepEqual(violations, []);
-});
-
-test("core/ and android-core/ never reference bindings/", () => {
-  const files = listRepoFiles().filter((f) => /^(?:core|android-core)\//.test(f) && !f.endsWith(".jar"));
-  assert.ok(files.length > 0, "expected files under core/ and android-core/");
-  assert.deepEqual(files.filter((f) => /\bbindings[\\/]/.test(read(f))), []);
-});
-
-test("connector copies of roar.h match core/include/roar.h byte for byte", () => {
-  const header = readFileSync(join(root, "core/include/roar.h"));
-  for (const copy of ["bindings/go/roar.h", "bindings/flutter/roar_dart/src/roar.h"]) {
-    assert.ok(header.equals(readFileSync(join(root, copy))), `${copy} differs: copy core/include/roar.h over it`);
-  }
-});
-
-test("connector copies of hints-golden.json are identical", () => {
-  const [first, ...rest] = [
-    "bindings/go/testdata/hints-golden.json",
-    "bindings/rust/roar/tests/data/hints-golden.json",
-    "bindings/flutter/roar_dart/test/fixtures/hints-golden.json",
-    "bindings/blood/testdata/hints-golden.json",
-  ];
-  for (const copy of rest) assert.ok(read(first) === read(copy), `${copy} differs from ${first}`);
-});
-
 test("connector versions match package.json", () => {
   const { version } = JSON.parse(read("package.json"));
   const yaml = /^version:\s*(\S+)/m;
@@ -406,42 +341,6 @@ test("core/hexagon/ ships no binaries and mentions no Qualcomm Hexagon SDK heade
     if (!rel.startsWith("core/hexagon/dsp/include/") && /#\s*include\s*[<"](?:HAP_[^">]+|qurt[^">]*)\.h[">]/.test(text)) {
       violations.push(`${rel}: includes HAP/QuRT header outside clean-room core/hexagon/dsp/include/`);
     }
-  }
-  assert.deepEqual(violations, []);
-});
-
-test("no file under core/ or android-core/ is a prebuilt binary other than gradle-wrapper.jar", () => {
-  const allowedBinaries = new Set(["android-core/gradle/wrapper/gradle-wrapper.jar"]);
-  const binaryExt = /\.(?:so|a|o|bin|elf|dll|exe|dylib|jar|aar|zip|tgz|gz|xz|apk|dex|class|wasm)$/i;
-  const violations = [];
-  for (const rel of listRepoFiles()) {
-    if (!rel.startsWith("core/") && !rel.startsWith("android-core/")) continue;
-    if (allowedBinaries.has(rel)) continue;
-    if (binaryExt.test(rel)) {
-      violations.push(`${rel}: prebuilt binary extension not allowed`);
-      continue;
-    }
-    const buf = readFileSync(join(root, rel));
-    if (buf.includes(0)) {
-      violations.push(`${rel}: contains NUL byte (binary file not allowed)`);
-    }
-  }
-  assert.deepEqual(violations, []);
-});
-
-test("android-core/ does not mention expo or react", () => {
-  const files = listRepoFiles().filter(
-    (f) => f.startsWith("android-core/") && !/^android-core\/(?:build|\.cxx|\.gradle|\.kotlin|src\/test)\//.test(f),
-  );
-  assert.ok(files.length > 0, "expected files under android-core/");
-  const violations = [];
-  for (const rel of files) {
-    if (rel.endsWith(".jar")) continue;
-    const buf = readFileSync(join(root, rel));
-    if (buf.includes(0)) continue;
-    const text = buf.toString("utf8");
-    const m = /\b(?:expo|react)\b/i.exec(text);
-    if (m) violations.push(`${rel}: mentions "${m[0]}"`);
   }
   assert.deepEqual(violations, []);
 });
@@ -591,32 +490,6 @@ test("npm pack list includes every file a consumer build needs and no build, tes
   assert.deepEqual(unwanted, [], `npm pack includes unwanted files:\n${unwanted.join("\n")}`);
 });
 
-test("no prebuilt/ directory or native binary is tracked anywhere in git (gradle-wrapper jars and static site media excepted)", () => {
-  const allowedBinaries = new Set([
-    "android-core/gradle/wrapper/gradle-wrapper.jar",
-    "jvm/gradle/wrapper/gradle-wrapper.jar",
-    "site/card.png",
-  ]);
-  const allowedWebAssets = /^site\/fonts\/[^/]+\.woff2$/;
-  const binaryExt = /\.(?:so|a|o|bin|elf|dll|exe|dylib|jar|aar|zip|tgz|gz|xz|apk|dex|class|wasm)$/i;
-  const violations = [];
-  for (const rel of listRepoFiles()) {
-    if (/(^|\/)prebuilt\//.test(rel)) {
-      violations.push(`${rel}: tracked file under prebuilt/`);
-      continue;
-    }
-    if (allowedBinaries.has(rel) || allowedWebAssets.test(rel)) continue;
-    if (binaryExt.test(rel)) {
-      violations.push(`${rel}: binary file extension not allowed in git`);
-      continue;
-    }
-    if (readFileSync(join(root, rel)).includes(0)) {
-      violations.push(`${rel}: contains NUL byte (binary file not allowed in git)`);
-    }
-  }
-  assert.deepEqual(violations, []);
-});
-
 test("no Gradle file hardcodes the package version", () => {
   const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
     .split("\0")
@@ -633,7 +506,7 @@ test("no Gradle file hardcodes the package version", () => {
   assert.deepEqual(violations, []);
 });
 
-test("release.yml uses only actions/* and --no-daemon, and no script or workflow calls gradlew --stop", () => {
+test("release.yml uses only actions/*", () => {
   const releaseYml = ".github/workflows/release.yml";
   assert.ok(existsSync(join(root, releaseYml)), `${releaseYml} must exist`);
   const releaseText = read(releaseYml);
@@ -642,63 +515,5 @@ test("release.yml uses only actions/* and --no-daemon, and no script or workflow
     if (!m[1].startsWith("actions/")) badActions.push(m[1]);
   }
   assert.deepEqual(badActions, [], `${releaseYml} may only use actions/* (found: ${badActions.join(", ")})`);
-
-  const files = listRepoFiles().filter(
-    (f) => (f.startsWith("scripts/") || f.startsWith(".github/workflows/")) && f !== "scripts/repo-policy.test.mjs",
-  );
-  const violations = [];
-  for (const rel of files) {
-    const raw = read(rel);
-    const lines = raw.replace(/\\\r?\n/g, " ").split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\s*(?:#|\/\/)/.test(line)) continue;
-      if (/\bgradlew(?:\.bat)?\b[^\n]*--stop\b|\b--stop\b[^\n]*\bgradlew(?:\.bat)?\b/.test(line)) {
-        violations.push(`${rel}:${i + 1}: must never call gradlew --stop`);
-      }
-      if (
-        (rel.endsWith(".sh") || rel.endsWith(".yml") || rel.endsWith(".yaml")) &&
-        /(?:^|[\s"'&|;])(?:\.\/)?gradlew(?:\.bat)?\s+/.test(line) &&
-        !line.includes("--no-daemon")
-      ) {
-        const arr = /\$\{?([A-Za-z_][A-Za-z0-9_]*)\[@\]/.exec(line);
-        const arrHasNoDaemon =
-          arr && new RegExp(`\\b${arr[1]}\\+?=\\([^)]*--no-daemon`).test(raw);
-        if (!arrHasNoDaemon) {
-          violations.push(`${rel}:${i + 1}: gradlew invocation must pass --no-daemon`);
-        }
-      }
-    }
-  }
-  assert.deepEqual(violations, []);
 });
 
-test("no repo file contains private home paths or personal email addresses", () => {
-  const emailAllow = new Set(["LICENSES.md", "scripts/repo-policy.test.mjs"]);
-
-  const absPathRe = /\/srv\/|\/home\/[A-Za-z0-9._-]+|\/Users\/[A-Za-z0-9._-]+/;
-  const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-
-  const violations = [];
-  for (const rel of listRepoFiles()) {
-    if (rel === "package-lock.json" || rel.endsWith(".jar")) continue;
-    const buf = readFileSync(join(root, rel));
-    if (buf.includes(0)) continue;
-    const text = buf.toString("utf8");
-
-    if (!namesBannedThings(rel)) {
-      const m = absPathRe.exec(text);
-      if (m) violations.push(`${rel}: private absolute path ("${m[0]}")`);
-    }
-    if (!emailAllow.has(rel)) {
-      const withoutUrls = text.replace(/https?:\/\/[^\s"'`<>)]+/g, "");
-      for (const m of withoutUrls.matchAll(emailRe)) {
-        if (!/^(?:noreply@)|@users\.noreply\.github\.com$/i.test(m[0])) {
-          violations.push(`${rel}: email address ("${m[0]}")`);
-          break;
-        }
-      }
-    }
-  }
-  assert.deepEqual(violations, []);
-});

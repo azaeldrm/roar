@@ -117,7 +117,7 @@
     "test:verify-aar": "node --test scripts/verify-aar.test.mjs",
     "test:package-release": "node --test scripts/package-release.test.mjs",
     "test:contract": "node --test scripts/native-contract.test.mjs",
-    "test:policy": "node --test scripts/repo-policy.test.mjs",
+    "test:policy": "node --test scripts/repo-policy.test.mjs scripts/policy/hygiene.test.mjs",
     "test:core": "node scripts/core-test.mjs",
     "test:jvm": "cd jvm && ./gradlew test --console=plain --no-daemon",
     "test": "npm run test:catalog && npm run test:ts && npm run test:plugin && npm run test:apk-check && npm run test:toolchain && npm run test:verify-aar && npm run test:package-release && npm run test:contract && npm run test:policy",

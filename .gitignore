@@ -17,3 +17,4 @@ android-core/prebuilt/
 !.env.example
 .DS_Store
 coverage/
+__pycache__/

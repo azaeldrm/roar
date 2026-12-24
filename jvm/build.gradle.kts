@@ -6,7 +6,10 @@ plugins {
 
 repositories { mavenCentral() }
 
-kotlin { jvmToolchain(17) }
+kotlin {
+  jvmToolchain(17)
+  compilerOptions { allWarningsAsErrors = true }
+}
 
 // The files with no Android in them: generated catalog, JNI core bridge, model pins, DSP asset helper,
 // what Settings shows, WAV/speech wrappers, model session, and pure lifecycle coordinators.
