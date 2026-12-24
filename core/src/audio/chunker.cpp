@@ -297,10 +297,7 @@ bool Chunker::valid_params(const roar_chunker_params &p) noexcept {
 Chunker::Chunker(const roar_chunker_params &p) noexcept
     : rate_(p.rate),
       min_ms_(p.min_ms),
-      max_ms_(p.max_ms),
       pause_ms_(p.pause_ms),
-      fallback_window_ms_(p.fallback_window_ms),
-      fallback_overlap_ms_(p.fallback_overlap_ms),
       voice_rms_(p.voice_rms),
       block_samples_(p.rate / 20),
       min_samples_(static_cast<int32_t>(static_cast<int64_t>(p.min_ms) * p.rate / 1000)),

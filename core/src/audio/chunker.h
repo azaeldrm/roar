@@ -75,10 +75,7 @@ private:
 
   int32_t rate_;
   int32_t min_ms_;
-  int32_t max_ms_;
   int32_t pause_ms_;
-  int32_t fallback_window_ms_;
-  int32_t fallback_overlap_ms_;
   double voice_rms_;
 
   int32_t block_samples_;
