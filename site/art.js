@@ -179,6 +179,8 @@
     sun: [".......LL.......", ".L.....LL.....L.", "..LL........LL..", "..LA..XXXX..AL..", ".....XYYYYX.....", "....XYYYBBBX....", "...XYYYBBBBBX...", "LL.XYYBBBBBbX.AA", "LL.XYBBBBBBbX.AA", "...XYBBBBBbbX...", "....XBBBbbbX....", ".....XbbbbX.....", "..AD..XXXX..DA..", "..AA........AA..", ".A.....AA.....A.", ".......AA......."],
     moon: ["........XX......", ".....XXXX.......", "...XXYYX........", "..XYYYX....L....", "..XYYX....LLA...", ".XYYBX.....A....", ".XYYBX..........", ".XYYBBX.........", ".XYBBBX........X", ".XYBBBBXX....XXX", "..XYBBBBBXXXXbX.", "..XBBBBBBBBbbX..", "...XXBBBbbbXX...", ".....XXXXXX.....", "................", "................"],
     wind: ["................", "........LLLL....", ".......LL..AA...", "............A...", "XXXXXXXXXXXXA...", ".XXXXXXXXXXX....", "................", "LLLLLLLLLLLLL...", ".AAAAAAAAAAAAA..", ".............AA.", "XXXXXXXXX.....A.", ".XXXXXXXXX...AA.", ".........X.DDD..", "......X..X......", "......XXXX......", "................"],
+    cut: ["................", "..XXXX..........", ".XYYYYX......XX.", ".XY..bX.....XLLX", ".XY..bX....XLAAX", ".XBBBBX...XLAADX", "..XXXXX..XLAADX.", "......XXXLAAX...", "......XXBYXX....", "......XXXLAAX...", "..XXXXX..XLAADX.", ".XBBBBX...XLAADX", ".XY..bX....XLAAX", ".XY..bX.....XLLX", ".XYYYYX......XX.", "..XXXX.........."],
+    quill: ["..........XXXXX.", "........XXLLLLLX", ".......XLLAAAAAX", "......XLLAAYAAX.", ".....XLLAAYAAX..", ".....XLAAYAADXX.", "....XLLAYAA.X...", "....XLAYAAXX....", "...XLLYAADX.....", "...XLYAADX......", "..XX.YADX.......", "..XXYADX........", "..XBBXX.........", ".XXbX...........", ".XXX..YYYYYYYYY.", "......bbbbbbbbb."],
   };
   Object.entries(I).forEach(([k, v]) => (S["i-" + k] = ascii(v)));
 
