@@ -80,7 +80,7 @@ abstract class CheckHexagonToolchainTask extends DefaultTask {
         "roar: Hexagon LLVM toolchain not found at ${rootDir.absolutePath} " +
         "(missing ${missing.collect { 'bin/' + it }.join(', ')}).\n" +
         "Build it once with:\n  ${setupScript.get()}\n" +
-        "Or opt out of Hexagon (CPU + Vulkan + OpenCL only) with -ProarHexagon=false."
+        "Or opt out of Hexagon (CPU + Vulkan only) with -ProarHexagon=false."
       )
     }
   }
@@ -134,8 +134,8 @@ abstract class StagePrebuiltJniLibsTask extends DefaultTask {
   static List<String> libsForAbi(String abi, boolean includeHexagon) {
     if (abi == "arm64-v8a") {
       return includeHexagon
-        ? ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so", "libroar_hexagon.so"]
-        : ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so"]
+        ? ["libroar.so", "libroar_vulkan.so", "libroar_hexagon.so"]
+        : ["libroar.so", "libroar_vulkan.so"]
     }
     if (abi == "x86_64") {
       return ["libroar.so"]
@@ -324,8 +324,6 @@ android {
             cmakeArgs.add("-DROAR_HEXAGON_LLVM=${new File(roarHexagonToolchainRoot, 'bin').absolutePath}")
           }
           cmakeArgs.addAll(roarOptionalCmakeProp("roarTranscribeUrl", "ROAR_TRANSCRIBE_URL"))
-          cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclHeadersLocal", "ROAR_OPENCL_HEADERS_LOCAL"))
-          cmakeArgs.addAll(roarOptionalCmakeProp("roarOpenclIcdLocal", "ROAR_OPENCL_ICD_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarVulkanHeadersLocal", "ROAR_VULKAN_HEADERS_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarSpirvHeadersLocal", "ROAR_SPIRV_HEADERS_LOCAL"))
           cmakeArgs.addAll(roarOptionalCmakeProp("roarFastrpcLocal", "ROAR_FASTRPC_LOCAL"))

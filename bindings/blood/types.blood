@@ -28,13 +28,16 @@ pub const STATUS_FORMAT: i32 = 7i32
 
 /// Execution backend (`roar_backend`).
 ///
-/// Note: on Android, `libroar_opencl.so` exports only JNI symbols, so `Backend.OpenCl`
-/// cannot be reached over the C ABI on Android.
+/// `Backend.OpenCl` (value `3`) is deprecated: OpenCL was removed from Roar,
+/// so loading an engine with it fails with `Error.Backend`. Use `Backend.Vulkan`
+/// instead.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum Backend {
     Cpu,
     Gpu,
     Hexagon,
+    /// Deprecated: OpenCL was removed from Roar; loading fails with `Error.Backend`.
+    /// Use `Backend.Vulkan` instead.
     OpenCl,
     Vulkan,
     Auto,

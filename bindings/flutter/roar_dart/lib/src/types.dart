@@ -140,7 +140,10 @@ enum RoarBackend {
   /// Qualcomm Hexagon NPU (`ROAR_BACKEND_HEXAGON`).
   hexagon(2),
 
-  /// OpenCL GPU (`ROAR_BACKEND_OPENCL`).
+  /// Deprecated: OpenCL was removed from Roar (`ROAR_BACKEND_OPENCL`).
+  ///
+  /// Retained for C ABI compatibility (value `3`). Loading an engine with this
+  /// backend fails with [RoarStatus.backend]; use [vulkan] instead.
   opencl(3),
 
   /// Vulkan GPU (`ROAR_BACKEND_VULKAN`).

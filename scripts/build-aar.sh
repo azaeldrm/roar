@@ -27,7 +27,7 @@ Required options:
   --out <dir>        Output directory for release artifacts and SHA256SUMS.txt
 
 Optional options:
-  --no-hexagon       Build CPU + Vulkan + OpenCL only (-ProarHexagon=false, no LLVM needed)
+  --no-hexagon       Build CPU + Vulkan only (-ProarHexagon=false, no LLVM needed)
   -h, --help         Show this help message
 
 Outputs written to --out:
@@ -134,7 +134,7 @@ if [[ "${HEXAGON}" -eq 1 ]]; then
   if [[ "${#missing_tools[@]}" -gt 0 ]]; then
     echo "ERROR: Hexagon LLVM toolchain not found at ${TOOLCHAIN_ROOT} (missing: ${missing_tools[*]})." >&2
     echo "Build it once with: ${ROOT_DIR}/scripts/build-hexagon-toolchain.sh" >&2
-    echo "Or set ROAR_HEXAGON_TOOLCHAIN, or pass --no-hexagon for CPU + Vulkan + OpenCL only." >&2
+    echo "Or set ROAR_HEXAGON_TOOLCHAIN, or pass --no-hexagon for CPU + Vulkan only." >&2
     exit 1
   fi
 fi

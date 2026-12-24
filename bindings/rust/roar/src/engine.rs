@@ -18,10 +18,11 @@ pub enum Backend {
     Gpu,
     /// Qualcomm Hexagon NPU (zero-SDK HTP backend).
     Hexagon,
-    /// OpenCL GPU backend.
+    /// Deprecated: OpenCL was removed from Roar.
     ///
-    /// Note: on Android, `libroar_opencl.so` exports only JNI symbols and is not reachable
-    /// over the C ABI.
+    /// Retained for C ABI compatibility (`ROAR_BACKEND_OPENCL = 3`). Loading an engine
+    /// with `Backend::OpenCl` fails with [`ErrorKind::Backend`](crate::ErrorKind::Backend);
+    /// use [`Backend::Vulkan`] instead.
     OpenCl,
     /// Vulkan GPU backend.
     Vulkan,

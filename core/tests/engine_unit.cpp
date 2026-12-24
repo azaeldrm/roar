@@ -314,7 +314,7 @@ TEST(gpu_device_selection_and_no_gpu) {
     CHECK_EQ(fake_tc::state().load_calls, 0);
 
     // Add an iGPU device -> picked with BACKEND_AUTO.
-    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "OpenCL", "Adreno"});
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan0", "Adreno"});
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
     CHECK_EQ(fake_tc::state().last_load_backend, TRANSCRIBE_BACKEND_AUTO);
     CHECK(fake_tc::state().last_load_device == transcribe_device_get(1));
@@ -367,12 +367,12 @@ TEST(hexagon_backend_split_decoder_and_dsp_dir) {
     CHECK(fake_tc::state().last_decoder_device == nullptr);
     roar_engine_free(eng);
 
-    // Hexagon encoder + GPU decoder fails when only HTP0 is present (no OpenCL GPU).
+    // Hexagon encoder + GPU decoder fails when only HTP0 is present (no real GPU).
     p.decoder_backend = ROAR_BACKEND_GPU;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
 
-    // Add OpenCL iGPU -> Hexagon encoder + GPU decoder picks HTP0 and OpenCL separately.
-    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "OpenCL", "Adreno"});
+    // Add Vulkan iGPU -> Hexagon encoder + GPU decoder picks HTP0 and Vulkan separately.
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan0", "Adreno"});
     p.dsp_lib_dir = nullptr;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
     CHECK(fake_tc::state().last_load_device == transcribe_device_get(1));
@@ -381,7 +381,7 @@ TEST(hexagon_backend_split_decoder_and_dsp_dir) {
     CHECK(fake_tc::state().last_dsp_dir_was_null);
     roar_engine_free(eng);
 
-    // ROAR_BACKEND_GPU skips HTP0 and picks OpenCL.
+    // ROAR_BACKEND_GPU skips HTP0 and picks Vulkan.
     p.backend = ROAR_BACKEND_GPU;
     p.decoder_backend = ROAR_BACKEND_CPU;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
@@ -768,7 +768,7 @@ TEST(long_recording_pieces_language_carried_and_merged) {
     roar_engine_free(eng);
 }
 
-TEST(vulkan_opencl_hexagon_classification_and_decoder_backends) {
+TEST(vulkan_hexagon_classification_and_decoder_backends) {
     fake_tc::reset();
     // Software Vulkan (CPU device type) must NOT count as a GPU or Vulkan GPU.
     fake_tc::state().devices = {
@@ -786,9 +786,9 @@ TEST(vulkan_opencl_hexagon_classification_and_decoder_backends) {
     p.backend = ROAR_BACKEND_GPU;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
 
-    // Add Hexagon, OpenCL, and hardware Vulkan devices (all GPU type; distinguished by backend/registry name).
+    // Add Hexagon, another GPU, and hardware Vulkan devices (all GPU type; distinguished by backend/registry name).
     fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "HTP0", "Hexagon", "gpu"});
-    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "GPUOpenCL", "QUALCOMM Adreno(TM)", "gpu"});
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "GPUOther", "Other GPU", "gpu"});
     fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan1", "Adreno 750", "vulkan"});
 
     p.backend = ROAR_BACKEND_VULKAN;
@@ -798,14 +798,20 @@ TEST(vulkan_opencl_hexagon_classification_and_decoder_backends) {
     CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
     roar_engine_free(eng);
 
+    // Deprecated OpenCL is a known value that never loads, even with an OpenCL device in the list.
+    fake_tc::state().devices.push_back({TRANSCRIBE_DEVICE_TYPE_GPU, "GPUOpenCL", "QUALCOMM Adreno(TM)", "opencl"});
+    const int loads_before = fake_tc::state().load_calls;
     p.backend = ROAR_BACKEND_OPENCL;
-    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
-    CHECK(fake_tc::state().last_load_device == transcribe_device_get(3));
-    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_OPENCL);
-    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
-    roar_engine_free(eng);
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
+    CHECK(eng == nullptr);
+    CHECK_STREQ(detail, "backend error");
+    p.backend = ROAR_BACKEND_HEXAGON;
+    p.decoder_backend = ROAR_BACKEND_OPENCL;
+    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_BACKEND);
+    CHECK_EQ(fake_tc::state().load_calls, loads_before);
+    fake_tc::state().devices.pop_back();
 
-    // Hexagon with explicit Vulkan, OpenCL, and AUTO decoders.
+    // Hexagon with explicit Vulkan and AUTO decoders.
     p.backend = ROAR_BACKEND_HEXAGON;
     p.decoder_backend = ROAR_BACKEND_VULKAN;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
@@ -815,19 +821,12 @@ TEST(vulkan_opencl_hexagon_classification_and_decoder_backends) {
     CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_VULKAN);
     roar_engine_free(eng);
 
-    p.decoder_backend = ROAR_BACKEND_OPENCL;
-    CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
-    CHECK(fake_tc::state().last_decoder_device == transcribe_device_get(3));
-    CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
-    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
-    roar_engine_free(eng);
-
     // AUTO decoder picks first hardware GPU when present.
     p.decoder_backend = ROAR_BACKEND_AUTO;
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_OK);
     CHECK(fake_tc::state().last_decoder_device == transcribe_device_get(3));
     CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_HEXAGON);
-    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_OPENCL);
+    CHECK_EQ(roar_engine_decoder_backend(eng), ROAR_BACKEND_GPU);
     roar_engine_free(eng);
 
     // AUTO decoder falls back to CPU when no hardware GPU is present (even if software Vulkan exists).

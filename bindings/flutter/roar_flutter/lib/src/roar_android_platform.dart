@@ -32,7 +32,7 @@ abstract class RoarAndroidPlatform {
   /// Whether Hexagon v75 NPU + packaged DSP asset are supported on this phone.
   Future<bool> npuSupported();
 
-  /// Whether OpenCL GPU execution is supported on this phone.
+  /// Whether the Vulkan GPU engine is usable on this phone (same as [vulkanSupported]).
   Future<bool> gpuSupported();
 
   /// Whether Vulkan GPU execution is supported and enabled on this phone.

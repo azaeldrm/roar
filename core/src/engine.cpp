@@ -137,17 +137,8 @@ bool is_vulkan_device(const transcribe_device_info &info) {
     return kd == "vulkan" || nm.rfind("vulkan", 0) == 0;
 }
 
-bool is_opencl_device(const transcribe_device_info &info) {
-    if (!is_gpu_type(info) || is_hexagon_device(info) || is_vulkan_device(info)) return false;
-    const std::string kd = lower_ascii(info.kind);
-    const std::string nm = lower_ascii(info.name);
-    const std::string ds = lower_ascii(info.description);
-    return kd == "opencl" || nm.find("opencl") != std::string::npos || ds.find("opencl") != std::string::npos;
-}
-
 roar_backend classify_gpu_backend(const transcribe_device_info &info) {
     if (is_vulkan_device(info)) return ROAR_BACKEND_VULKAN;
-    if (is_opencl_device(info)) return ROAR_BACKEND_OPENCL;
     return ROAR_BACKEND_GPU;
 }
 
@@ -166,8 +157,6 @@ FoundDevice find_device(roar_backend want) {
             if (is_hexagon_device(info)) return {device, ROAR_BACKEND_HEXAGON};
         } else if (want == ROAR_BACKEND_VULKAN) {
             if (is_vulkan_device(info)) return {device, ROAR_BACKEND_VULKAN};
-        } else if (want == ROAR_BACKEND_OPENCL) {
-            if (is_opencl_device(info)) return {device, ROAR_BACKEND_OPENCL};
         } else if (want == ROAR_BACKEND_GPU) {
             if (is_gpu_type(info) && !is_hexagon_device(info)) return {device, classify_gpu_backend(info)};
         }
@@ -444,6 +433,7 @@ roar_status load_checked(const roar_engine_params &params, roar_engine **out, co
     roar_backend used_backend = ROAR_BACKEND_CPU;
     roar_backend used_decoder = ROAR_BACKEND_CPU;
 
+    // Deprecated: roar has no OpenCL engine any more, so find_device never matches ROAR_BACKEND_OPENCL.
     if (params.backend == ROAR_BACKEND_GPU ||
         params.backend == ROAR_BACKEND_VULKAN ||
         params.backend == ROAR_BACKEND_OPENCL) {

@@ -1,6 +1,6 @@
 # Roar Go Connector
 
-Version: `0.2.0` | License: MIT | C ABI: `2` | Go `1.24+` (cgo, standard library only)
+Version: `0.2.1` | License: MIT | C ABI: `2` | Go `1.24+` (cgo, standard library only)
 
 Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 
@@ -9,9 +9,9 @@ Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 1. **Install the module**, build `libroar` once (needs CMake 3.22+ and a C++17 compiler), and tell the linker and loader where it is (Linux shown; see [Library lookup](#library-lookup) for others):
 
 ```sh
-go get github.com/azaeldrm/roar/bindings/go@main
+go get github.com/azaeldrm/roar/bindings/go@v0.2.1
 
-git clone https://github.com/azaeldrm/roar.git
+git clone --branch v0.2.1 https://github.com/azaeldrm/roar.git
 cmake -S roar/core -B roar/core/build/host && cmake --build roar/core/build/host
 export LIBRARY_PATH="$PWD/roar/core/build/host" LD_LIBRARY_PATH="$PWD/roar/core/build/host"
 ```
@@ -145,7 +145,7 @@ func streamDictation(
 - `Register(CustomModel{...})` adds a custom GGUF model by HTTPS `URL` + `SHA256` (optional `Size` as `int64`) or caller-owned local `Path` (optional `SHA256`). Defaults: `Strict: false`, `Hints: nil` (meaning `true`; `*bool`). Invalid or unsafe URLs return `ErrInvalidArg`.
 - `Verify(id) (*StoredModel, error)` checks that model `id` exists (`os.ErrNotExist` if missing) and matches its expected size and SHA-256 (when configured). For a store-managed model (built-in or custom URL), a corrupted file on disk is deleted and `Verify` returns a `*DownloadError` matching `ErrChecksum`. Caller-owned local `Path` files are checked for a `GGUF` header (and optional `Size`/`SHA256`) and are never deleted. `Ensure` also deletes a corrupted managed file and downloads a fresh copy.
 - `Delete(id)` removes store-managed files and `.part` files (refused with `ErrInvalidArg` for caller-owned local `Path` models).
-- `RecommendedModel(npu, gpu)` returns `"whisper"` when an NPU or GPU is available, otherwise `"nano"`.
+- `RecommendedModel(npu, gpu)` returns `"whisper"` when an NPU or a desktop GPU is available, otherwise `"nano"`. On a phone, pass `gpu` as `false`: Whisper Large-v3-Turbo takes seconds on a phone's GPU.
 - Concurrent `Ensure` calls for the same model ID serialize safely and never write together. Cancelling `ctx` keeps `.part` so the next call resumes.
 
 ```go
@@ -205,7 +205,7 @@ All low-level C ABI primitives stay exported under the high-level pipeline.
 |---|---|
 | `ID`, `Name`, `FileName` | Model ID (`"whisper"`, `"whisperSmall"`, `"nano"`, `"cohere2b"`), display name, GGUF file name |
 | `Size`, `SHA256`, `URL` | Exact byte size, lowercase hex SHA-256, default HTTPS URL |
-| `GPU`, `GPUBackend` | GPU support flag and preferred GPU backend (`BackendVulkan` or `BackendOpenCL`) |
+| `GPU`, `GPUBackend` | GPU support flag and preferred GPU backend (`BackendVulkan`) |
 | `NPU`, `NPUDecoder` | Hexagon NPU support flag and decoder backend |
 | `Hints` | Whether the model accepts prompt or phrase-boost hints |
 | `Strict` | Whether the model needs stricter speech detection (true for Cohere, false for Whisper) |
@@ -240,7 +240,7 @@ When `opts` is omitted in `OpenModel`, it defaults to `BackendAuto` and `Threads
 | `PipelineCacheDir` | `string` | `""` | `""` (Vulkan pipeline cache dir; first load only) |
 | `LowPriority` | `bool` | `false` | `false` (low Vulkan GPU priority; first load only) |
 
-Backends: `BackendCPU` (zero value), `BackendGPU`, `BackendHexagon`, `BackendOpenCL`, `BackendVulkan`, `BackendAuto` (tries Hexagon+GPU, Hexagon+CPU, GPU, then CPU). Inspect the loaded backends with `eng.Backend()` and `eng.DecoderBackend()`.
+Backends: `BackendCPU` (zero value), `BackendGPU`, `BackendHexagon`, `BackendOpenCL` (deprecated; OpenCL was removed — loading fails with `ErrBackend`, use `BackendVulkan`), `BackendVulkan`, `BackendAuto` (tries Hexagon+GPU, Hexagon+CPU, GPU, then CPU). Inspect the loaded backends with `eng.Backend()` and `eng.DecoderBackend()`.
 
 ```go
 func openRawEngine(modelPath string) (*roar.Engine, error) {
@@ -480,7 +480,7 @@ The module bundles `roar.h` (ABI 2), so no extra include path is needed. By defa
 - `Session` keeps the recording's full `int16` PCM in memory until `Finish` or `Close` (~115 MB per hour).
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and leave out the rest while returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 - **Linux servers (glibc):** processes that repeatedly open and close engines across goroutines may see resident memory step up due to glibc per-thread malloc arenas; set `MALLOC_ARENA_MAX=1` to keep RSS flat.
-- **Android:** `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` export the C ABI; `libroar_opencl.so` exports JNI only, so OpenCL is not reachable over FFI on Android. The Kotlin layer's Vulkan crash guard is not part of the C ABI.
+- **Android:** `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` all export the C ABI; pick one per process before first use. The Kotlin layer's Vulkan crash guard is not part of the C ABI.
 - Strings passed to C must not contain interior NUL bytes (`ErrInvalidArg`).
 
 ### Privacy

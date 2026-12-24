@@ -5,7 +5,7 @@ package dev.azaeldrm.roar
 internal enum class NpuDecoder { CPU, VULKAN }
 
 /** GPU engine a model runs on where there is no NPU. */
-internal enum class GpuBackend { VULKAN, OPENCL }
+internal enum class GpuBackend { VULKAN }
 
 internal object Catalog {
   data class File(
@@ -29,7 +29,7 @@ internal object Catalog {
     size = 886381728L,
     sha256 = "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
     url = "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-large-v3-turbo-Q8_0.gguf",
-    gpu = GpuBackend.OPENCL,
+    gpu = GpuBackend.VULKAN,
     hints = true,
     strict = false,
     npuDecoder = NpuDecoder.VULKAN,

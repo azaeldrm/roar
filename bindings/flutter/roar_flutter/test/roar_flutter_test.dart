@@ -53,7 +53,7 @@ void main() {
     );
 
     test(
-      'requesting OpenCL on Android throws UnsupportedError mentioning JNI-only exports',
+      'requesting OpenCL on Android throws UnsupportedError saying OpenCL was removed',
       () {
         RoarFlutter.isAndroidOverride = true;
 
@@ -63,7 +63,10 @@ void main() {
             isA<UnsupportedError>().having(
               (e) => e.message,
               'message',
-              allOf(contains('libroar_opencl.so'), contains('JNI')),
+              allOf(
+                contains('OpenCL was removed'),
+                contains('RoarBackend.vulkan'),
+              ),
             ),
           ),
         );
@@ -271,5 +274,28 @@ void main() {
       expect(await RoarFlutter.getSupportedAbis(), isEmpty);
       expect(await RoarFlutter.getAndroidEnvironment(), isNull);
     });
+
+    test(
+      'requesting OpenCL on desktop fails with RoarStatus.backend from native core',
+      () async {
+        RoarFlutter.isAndroidOverride = false;
+
+        await expectLater(
+          RoarFlutter.loadEngine(
+            const RoarEngineOptions(
+              modelPath: 'definitely-missing-roar-model.gguf',
+              backend: RoarBackend.opencl,
+            ),
+          ),
+          throwsA(
+            isA<RoarException>().having(
+              (e) => e.status,
+              'status',
+              RoarStatus.backend,
+            ),
+          ),
+        );
+      },
+    );
   });
 }

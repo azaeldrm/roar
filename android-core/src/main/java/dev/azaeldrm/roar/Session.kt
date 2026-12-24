@@ -9,12 +9,12 @@ import java.util.concurrent.atomic.AtomicLong
 internal fun normalizeLanguage(language: String?): String? =
   language?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
 
-/** An engine library's JNI functions (src/main/cpp/engine_jni.cpp): [SpeechHexagon] on the NPU, [SpeechVulkan] or
- * [SpeechOpencl] on the GPU, and [SpeechCpu] on the CPU, each its own library answering for its own class. */
+/** An engine library's JNI functions (src/main/cpp/engine_jni.cpp): [SpeechHexagon] on the NPU, [SpeechVulkan]
+ * on the GPU, and [SpeechCpu] on the CPU, each its own library answering for its own class. */
 internal interface SpeechLib {
   /** Where it runs, for public results: "NPU", "GPU" or "CPU". */
   val processor: String
-  /** Detailed route name for logs and results (e.g. "NPU+Vulkan", "NPU+CPU", "GPU+Vulkan", "GPU+OpenCL", "CPU"). */
+  /** Detailed route name for logs and results (e.g. "NPU+Vulkan", "NPU+CPU", "GPU+Vulkan", "CPU"). */
   val routeName: String get() = processor
   /** Whether this route uses the Vulkan backend (Hexagon+Vulkan decoder or standalone Vulkan GPU). */
   val usesVulkan: Boolean get() = false
@@ -131,7 +131,7 @@ internal class Session(
   /** Where the model in memory runs: "NPU", "GPU" or "CPU" ("CPU" before any model loads). */
   val processor: String get() = lib?.processor ?: "CPU"
 
-  /** Detailed route name of the model in memory (e.g. "NPU+Vulkan", "GPU+OpenCL", "CPU"). */
+  /** Detailed route name of the model in memory (e.g. "NPU+Vulkan", "GPU+Vulkan", "CPU"). */
   val routeName: String get() = lib?.routeName ?: "CPU"
 
   /** Whether the currently loaded handle is on GPU/CPU when NPU was the first startup-eligible route. */
@@ -271,7 +271,7 @@ internal class Session(
   /**
    * Runs one short silent buffer ([MIN_PAD_SAMPLES], 1.1 s of zeros) through a freshly loaded NPU or Vulkan handle so
    * shader compilation and DSP setup happen before the first real clip.
-   * - No-op on CPU/OpenCL routes, if this load is already warm, or if [workWaiting] is true.
+   * - No-op on the CPU route, if this load is already warm, or if [workWaiting] is true.
    * - Uses its own negative job ID; never touches [fellBack], detected language, or results, and discards output text.
    * - A genuine failure (not an abort) moves to the next allowed route (and marks Vulkan broken if it was a Vulkan
    *   route), continuing to warm up if the fallback route also needs warm-up and no real work is waiting.

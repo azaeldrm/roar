@@ -76,7 +76,7 @@ typedef struct roar_model_info {
     int32_t strict;         /* needs a stretch of speech: it makes words up on silence */
     int32_t npu;            /* encoder runs on Hexagon where there is one */
     int32_t npu_decoder;    /* roar_backend of the decoder when running on Hexagon */
-    int32_t gpu_backend;    /* roar_backend used on GPU without NPU (ROAR_BACKEND_OPENCL or ROAR_BACKEND_VULKAN) */
+    int32_t gpu_backend;    /* roar_backend used on GPU without NPU (ROAR_BACKEND_VULKAN) */
 } roar_model_info;
 /* The catalog's GGUF files, in models.json order. */
 ROAR_API int32_t roar_model_count(void);
@@ -200,7 +200,7 @@ typedef enum roar_backend {
     ROAR_BACKEND_CPU = 0,
     ROAR_BACKEND_GPU = 1,     /* first hardware GPU found */
     ROAR_BACKEND_HEXAGON = 2,
-    ROAR_BACKEND_OPENCL = 3,
+    ROAR_BACKEND_OPENCL = 3,  /* deprecated: OpenCL was removed, loading fails with ROAR_ERR_BACKEND; use VULKAN */
     ROAR_BACKEND_VULKAN = 4,
     ROAR_BACKEND_AUTO = 5     /* tries Hexagon+GPU decoder, Hexagon+CPU decoder, GPU, then CPU */
 } roar_backend;
@@ -208,9 +208,9 @@ typedef enum roar_backend {
 typedef struct roar_engine_params {
     size_t struct_size;
     const char *model_path;
-    int32_t backend;                /* ROAR_BACKEND_GPU/HEXAGON/OPENCL/VULKAN fail with ROAR_ERR_BACKEND if absent */
+    int32_t backend;                /* ROAR_BACKEND_GPU/HEXAGON/VULKAN fail with ROAR_ERR_BACKEND if absent */
     int32_t threads;                /* 1 to 8 */
-    int32_t decoder_backend;        /* CPU, GPU, VULKAN, OPENCL, or AUTO (GPU if present, else CPU) for HEXAGON */
+    int32_t decoder_backend;        /* CPU, GPU, VULKAN, or AUTO (GPU if present, else CPU) for HEXAGON */
     const char *dsp_lib_dir;        /* directory holding libggml-htp-v*.so; NULL falls back to env */
     const char *pipeline_cache_dir; /* directory for Vulkan pipeline cache; NULL uses env; first Vulkan load in process only */
     int32_t low_priority;           /* non-zero requests low Vulkan GPU queue priority; first Vulkan load in process only */

@@ -70,8 +70,14 @@ describe("models and engine selection", () => {
   it("recommends the best default model for hardware capabilities", () => {
     expect(recommendedModel({ npu: true, gpu: true })).toBe("whisper");
     expect(recommendedModel({ npu: true, gpu: false })).toBe("whisper");
-    expect(recommendedModel({ npu: false, gpu: true })).toBe("whisper");
+    expect(recommendedModel({ npu: false, gpu: true })).toBe("nano");
     expect(recommendedModel({ npu: false, gpu: false })).toBe("nano");
+    // Read from the phone: without an NPU, a usable GPU must not pick Whisper Turbo.
+    RoarVoice.npuSupported.mockReturnValueOnce(false);
+    expect(gpuSupported()).toBe(true);
+    expect(recommendedModel()).toBe("nano");
+    RoarVoice.npuSupported.mockReturnValueOnce(true);
+    expect(recommendedModel()).toBe("whisper");
   });
 
   it("reports vulkanSupported and gpuSupported safely with and without native module", () => {

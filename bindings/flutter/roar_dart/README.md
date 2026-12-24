@@ -13,7 +13,7 @@ dependencies:
   roar_dart:
     git:
       url: https://github.com/azaeldrm/roar.git
-      ref: main
+      ref: v0.2.1
       path: bindings/flutter/roar_dart
 ```
 
@@ -247,10 +247,9 @@ List<String> listCatalogIds() {
 
 ### Engine options and backends
 
-`RoarBackend` values: `cpu`, `gpu`, `hexagon`, `opencl`, `vulkan`, `auto`.
+`RoarBackend` values: `cpu`, `gpu`, `hexagon`, `opencl` (deprecated; OpenCL was removed — loading fails with `RoarStatus.backend`, use `vulkan`), `vulkan`, `auto`.
 
 - `threads`: `1` to `8`. Passing `0` is silently raised to `1` by the C core.
-- On Android, `libroar_opencl.so` exports JNI only, so OpenCL cannot be reached over C FFI.
 
 ```dart
 import 'package:roar_dart/roar_dart.dart';

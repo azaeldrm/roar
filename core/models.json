@@ -6,16 +6,6 @@
     "url": "https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/fcdf11ce393741db1bf7a84c9d3b6d74c6684866",
     "sha256": "2549f11a50447b95db742844b0c1f7c9eb4a9fa9408aa23ff800e34aa7a1a8a2"
   },
-  "openclHeaders": {
-    "commit": "8a97ebc88daa3495d6f57ec10bb515224400186f",
-    "url": "https://codeload.github.com/KhronosGroup/OpenCL-Headers/tar.gz/8a97ebc88daa3495d6f57ec10bb515224400186f",
-    "sha256": "211b3897f91136a9d4ceeb7b892cae88388408ff6c4d06428e9d3f0face2ee53"
-  },
-  "openclIcdLoader": {
-    "commit": "ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f",
-    "url": "https://codeload.github.com/KhronosGroup/OpenCL-ICD-Loader/tar.gz/ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f",
-    "sha256": "2af329e7873817e8d568e9716532b8958bf722aef5ffa693718e0a6b52e94059"
-  },
   "vulkanHeaders": {
     "tag": "vulkan-sdk-1.4.370.0",
     "commit": "ca4ece43971296ea761ab4d80425b2bdc142db71",
@@ -51,7 +41,7 @@
       "size": 886381728,
       "sha256": "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
       "url": "https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-large-v3-turbo-Q8_0.gguf",
-      "gpu": "opencl",
+      "gpu": "vulkan",
       "hints": true,
       "strict": false,
       "npuDecoder": "vulkan"

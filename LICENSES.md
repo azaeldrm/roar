@@ -532,12 +532,6 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
 ```
 
-## OpenCL headers (libroar_opencl.so, dictation on the GPU)
-
-OpenCL-Headers, Copyright (c) 2008-2020 The Khronos Group Inc., are under the Apache License, Version 2.0, whose full
-text is under "LLVM libc++" below (without the LLVM Exceptions, which are LLVM's alone). The OpenCL ICD loader,
-Apache-2.0 too, is linked against at build time and not shipped.
-
 ## llama.cpp (`ggml-hexagon`, `libroar_hexagon.so`)
 
 `ggml/src/ggml-hexagon` from https://github.com/ggml-org/llama.cpp at commit `ddf699022c3ad086134cb41aa1d6f0cea66c8996`

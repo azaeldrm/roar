@@ -1,7 +1,7 @@
 #pragma once
 
 // Each engine library (transcribe.cmake's roar_engine) answers for its own Kotlin class: libroar.so for SpeechCpu,
-// libroar_opencl.so for SpeechOpencl, and libroar_hexagon.so for SpeechHexagon (Libraries.kt), so they can coexist.
+// libroar_vulkan.so for SpeechVulkan, and libroar_hexagon.so for SpeechHexagon (Libraries.kt), so they can coexist.
 // JNI(nativeLoad) names dev.azaeldrm.roar.<ROAR_JNI_CLASS>.nativeLoad.
 #ifndef ROAR_JNI_CLASS
 #define ROAR_JNI_CLASS SpeechCpu

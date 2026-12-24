@@ -31,14 +31,14 @@ export function npuSupported(): boolean {
   try { return Boolean(getNative()?.npuSupported()); } catch { return false; }
 }
 
-/** Whether the OpenCL GPU engine is usable on this phone (used by Whisper large-v3-turbo when no NPU is available);
- * false without the native module. */
+/** Whether this phone can run speech on its GPU. Vulkan is the only GPU backend, so this is the same as
+ * `vulkanSupported()`; false without the native module. */
 export function gpuSupported(): boolean {
   try { return Boolean(getNative()?.gpuSupported()); } catch { return false; }
 }
 
-/** Whether the Vulkan GPU engine is usable on this phone (used for the NPU decoder on all models, and without an NPU
- * for Nano, Cohere 2B, and Whisper small, plus Whisper large-v3-turbo on a supported Arm Mali); false without the native module. */
+/** Whether the Vulkan GPU engine is usable on this phone (used by every model: as the decoder beside
+ * the NPU, or alone without an NPU); false without the native module. */
 export function vulkanSupported(): boolean {
   try { return Boolean(getNative()?.vulkanSupported()); } catch { return false; }
 }
@@ -53,11 +53,14 @@ export function effectiveEngine(engine: ModelId, npu = npuSupported()): ModelId 
   return offeredModels(npu).includes(engine) ? engine : "whisper";
 }
 
-/** Recommended default model for a device's hardware capabilities. */
+/**
+ * Recommended default model for this phone: `whisper` with a supported NPU, else `nano`.
+ * On the GPU alone, Whisper Large-v3-Turbo takes seconds for a short clip.
+ * `gpu` is accepted for compatibility and doesn't change the result.
+ */
 export function recommendedModel(opts?: { npu?: boolean; gpu?: boolean }): ModelId {
   const npu = opts?.npu ?? npuSupported();
-  const gpu = opts?.gpu ?? gpuSupported();
-  return npu || gpu ? "whisper" : "nano";
+  return npu ? "whisper" : "nano";
 }
 
 /** Whether `engine` can run right now with the installed models. */

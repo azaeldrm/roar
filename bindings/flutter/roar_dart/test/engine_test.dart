@@ -42,6 +42,28 @@ void main() {
     );
 
     test(
+      'loading with deprecated OpenCL backend fails with RoarStatus.backend',
+      () async {
+        await expectLater(
+          RoarEngine.load(
+            const RoarEngineOptions(
+              modelPath: 'definitely-missing-roar-model.gguf',
+              backend: RoarBackend.opencl,
+            ),
+            library: lib,
+          ),
+          throwsA(
+            isA<RoarException>().having(
+              (e) => e.status,
+              'status',
+              RoarStatus.backend,
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
       'interior NUL in RoarEngineOptions is rejected before spawning',
       () async {
         await expectLater(

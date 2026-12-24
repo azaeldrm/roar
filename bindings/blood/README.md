@@ -1,6 +1,6 @@
 # roar — on-device speech-to-text for Blood (ABI 2)
 
-Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (version `0.2.0`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
+Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (version `0.2.1`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
 
 ## Quick start
 
@@ -17,7 +17,7 @@ Package {
     deps: [
         Dep {
             name: "roar"
-            source: .Git { url: "https://github.com/azaeldrm/roar.git", branch: "main", path: "bindings/blood" }
+            source: .Git { url: "https://github.com/azaeldrm/roar.git", tag: "v0.2.1", path: "bindings/blood" }
             caps: [.Clock, .Fs, .Scheduler]
             allow_ffi: true
             allow_callbacks: ["blood_roar_log_cb"]
@@ -40,7 +40,7 @@ Workspace {
 // example/package.blood
 Package {
     name: "roar-example"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "roar_example.main"
     deps: [
         Dep {
@@ -282,7 +282,7 @@ All low-level linear handles and C ABI wrappers remain exported and compatible.
 
 ### Engine and backends
 
-- `Backend` variants: `.Cpu`, `.Gpu`, `.Hexagon`, `.OpenCl`, `.Vulkan`, `.Auto`, `.Unknown { code: i32 }`.
+- `Backend` variants: `.Cpu`, `.Gpu`, `.Hexagon`, `.OpenCl` (deprecated; OpenCL was removed — loading fails with `Error.Backend`, use `.Vulkan`), `.Vulkan`, `.Auto`, `.Unknown { code: i32 }`.
 - `EngineConfig` fields: `model_path: str`, `backend: Backend = .Cpu`, `threads: i32 = 4i32` (`1..=8`; the core raises `0` to `1`), `decoder_backend: Backend = .Cpu`, `dsp_lib_dir: Option<str> = .None`, `pipeline_cache_dir: Option<str> = .None`, `low_priority: bool = false`.
 - `Engine` (linear handle): `Engine.load(config)`, `e.backend()`, `e.decoder_backend()`, `e.close()`.
 
@@ -438,7 +438,7 @@ Closing an earlier `LogSink` retires its generation-tagged `std.hot` slot withou
 - **Linux:** set `LIBRARY_PATH` at build time and `LD_LIBRARY_PATH` (or an rpath) at run time to the folder holding `libroar.so`. Blood on Linux requires Clang 16+ and `lld`.
 - **macOS:** set `LIBRARY_PATH` and `DYLD_LIBRARY_PATH` (or install `libroar.dylib` in a standard library directory).
 - **Windows:** place `roar.lib` on `LIB` and `roar.dll` on `PATH` (or beside the executable).
-- **Android:** `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` export the C ABI. `libroar_opencl.so` exports only JNI, so `Backend.OpenCl` cannot be reached over FFI on Android. Pick one C-ABI library per process before first use. For Hexagon, extract the DSP shared library to a directory and pass it in `EngineConfig.dsp_lib_dir`. The Kotlin layer's Vulkan crash guard is not part of the C ABI.
+- **Android:** `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` all export the C ABI. Pick one C-ABI library per process before first use. For Hexagon, extract the DSP shared library to a directory and pass it in `EngineConfig.dsp_lib_dir`. The Kotlin layer's Vulkan crash guard is not part of the C ABI.
 
 ### Threading and cancellation
 

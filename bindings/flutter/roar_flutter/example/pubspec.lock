@@ -225,14 +225,14 @@ packages:
       path: "../../roar_dart"
       relative: true
     source: path
-    version: "0.2.0"
+    version: "0.2.1"
   roar_flutter:
     dependency: "direct main"
     description:
       path: ".."
       relative: true
     source: path
-    version: "0.2.0"
+    version: "0.2.1"
   sky_engine:
     dependency: transitive
     description: flutter

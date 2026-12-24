@@ -347,20 +347,20 @@ class InMemoryAndLifecycleApiTest {
 
   @Test fun fallbackReasonTracksLoadTranscribeEarlierVulkanFailureAndIgnoresCrashGuard() = withTempDir { dir ->
     // Part A: Model A succeeds warm-up on NPU+Vulkan, then fails real TRANSCRIBE -> Model B (Vulkan first) reports "transcribe";
-    // Model C (OpenCL first, not Vulkan) reports null!
+    // Model C (NPU+CPU first, not Vulkan) reports null!
     val hexVk = FakeRoute("NPU", "NPU+Vulkan", usesVulkan = true).apply {
       onTranscribe = { _, _, _, job, _ -> if (job < 0L) "warm".toByteArray() else null }
     }
     val hexCpu = FakeRoute("NPU", "NPU+CPU", usesVulkan = false)
     val gpuVk = FakeRoute("GPU", "GPU+Vulkan", usesVulkan = true)
-    val opencl = FakeRoute("GPU", "GPU+OpenCL", usesVulkan = false)
+    val npuOnly = FakeRoute("NPU", "NPU+CPU", usesVulkan = false)
     val cpu = FakeRoute("CPU", "CPU")
 
     val sessionA = Session({ pin ->
       when (pin.id) {
         "nano" -> listOf(hexVk, hexCpu, gpuVk, cpu)
         "whisperSmall" -> listOf(gpuVk, cpu)
-        else -> listOf(opencl, cpu)
+        else -> listOf(npuOnly, cpu)
       }
     }, { 4 }) {}
     val (wA, cA) = coordFor(sessionA)
@@ -385,13 +385,13 @@ class InMemoryAndLifecycleApiTest {
       assertFalse(hB.fellBack)
       assertEquals("transcribe", hB.fallbackReason)
 
-      // Model C (whisper): first route is GPU+OpenCL (not Vulkan) -> runs on first route -> fallbackReason=null!
+      // Model C (whisper): first route is NPU+CPU (not Vulkan) -> runs on first route -> fallbackReason=null!
       val cbC = HeardCb()
       cA.transcribeSamples("whisper", FloatArray(RATE) { 0.1f }, null, null, cbC)
       cbC.await()
       val hC = cbC.heard.get()!!
-      assertEquals("GPU", hC.processor)
-      assertEquals("GPU+OpenCL", hC.route)
+      assertEquals("NPU", hC.processor)
+      assertEquals("NPU+CPU", hC.route)
       assertFalse(hC.fellBack)
       assertNull(hC.fallbackReason)
     } finally { cA.close(); wA.shutdown() }
@@ -431,9 +431,11 @@ class InMemoryAndLifecycleApiTest {
     } finally { cC.close(); wC.shutdown() }
 
     // Part D: Live dictation (start/stop) and transcribeFile report route and fallbackReason too!
-    val liveOpencl = FakeRoute("GPU", "GPU+OpenCL", reply = null)
+    val liveGpu = FakeRoute("GPU", "GPU+Vulkan", usesVulkan = true).apply {
+      onTranscribe = { _, _, _, job, _ -> if (job < 0L) "warm".toByteArray() else null }
+    }
     val liveCpu = FakeRoute("CPU", "CPU")
-    val (wD, cD) = coordFor(Session({ listOf(liveOpencl, liveCpu) }, { 4 }) {})
+    val (wD, cD) = coordFor(Session({ listOf(liveGpu, liveCpu) }, { 4 }) {})
     try {
       cD.start(ModelPin.whisper, null)
       val stopCb = HeardCb()

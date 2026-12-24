@@ -33,14 +33,14 @@ The integration splits cleanly into four pieces under `core/hexagon/`:
 
 ### Source isolation & split encoder/decoder execution
 
-- `core/cmake/transcribe.cmake` keeps `transcribe_src` (used by `libroar.so`, `libroar_opencl.so`,
+- `core/cmake/transcribe.cmake` keeps `transcribe_src` (used by `libroar.so`, `libroar_vulkan.so`,
   host `roar_core`, and JVM tests) free of the replaced `ggml-hexagon` tree. Only the Hexagon build
   stages a separate `transcribe_hexagon_src` copy with `ggml/src/ggml-hexagon` swapped in and
   `core/patches/ggml-hexagon-host.patch` applied.
 - `core/patches/transcribe-decoder-device.patch` adds `decoder_backend` and `decoder_device` to
   `transcribe_model_load_params` (with `TRANSCRIBE_DECODER_DEVICE` env fallback) so Whisper and
   Cohere Transcribe 2 place encoder weights and graphs on Hexagon (`HTP0`) and `"dec.*"` weights,
-  KV caches, and decoder graphs on CPU or OpenCL GPU.
+  KV caches, and decoder graphs on CPU or Vulkan GPU.
 - `core/include/roar.h` exposes `ROAR_BACKEND_HEXAGON` along with `decoder_backend` and `dsp_lib_dir`
   in `roar_engine_params`.
 
@@ -72,7 +72,7 @@ cmake --build build-arm64 --target roar_hexagon
 ```
 
 Offline/cached overrides supported by `core/cmake/transcribe.cmake`:
-`ROAR_TRANSCRIBE_URL`, `ROAR_OPENCL_HEADERS_LOCAL`, `ROAR_OPENCL_ICD_LOCAL`,
+`ROAR_TRANSCRIBE_URL`, `ROAR_VULKAN_HEADERS_LOCAL`, `ROAR_SPIRV_HEADERS_LOCAL`,
 `ROAR_LLAMA_CPP_LOCAL`, `ROAR_FASTRPC_LOCAL`, `ROAR_GGML_HEXAGON_DIR_OVERRIDE`,
 `ROAR_FASTRPC_INC_OVERRIDE`.
 

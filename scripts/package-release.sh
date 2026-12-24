@@ -236,7 +236,6 @@ aar_path, out_root = sys.argv[1], sys.argv[2]
 mapping = [
     ("jni/arm64-v8a/libroar.so", "lib/arm64-v8a/libroar.so", 0o755),
     ("jni/arm64-v8a/libroar_vulkan.so", "lib/arm64-v8a/libroar_vulkan.so", 0o755),
-    ("jni/arm64-v8a/libroar_opencl.so", "lib/arm64-v8a/libroar_opencl.so", 0o755),
     ("jni/arm64-v8a/libroar_hexagon.so", "lib/arm64-v8a/libroar_hexagon.so", 0o755),
     ("jni/x86_64/libroar.so", "lib/x86_64/libroar.so", 0o755),
     ("assets/dsp/libggml-htp-v75.so", "dsp/libggml-htp-v75.so", 0o755),
@@ -278,7 +277,6 @@ Contents
 --------
   lib/arm64-v8a/libroar.so          ELF64 AArch64 C ABI CPU engine + JNI (Core, SpeechCpu)
   lib/arm64-v8a/libroar_vulkan.so   ELF64 AArch64 C ABI Vulkan GPU + CPU engine + JNI (SpeechVulkan)
-  lib/arm64-v8a/libroar_opencl.so   ELF64 AArch64 JNI-only library for Adreno OpenCL GPU (SpeechOpencl)
   lib/arm64-v8a/libroar_hexagon.so  ELF64 AArch64 C ABI Hexagon v75 NPU + Vulkan GPU + CPU engine + JNI (SpeechHexagon)
   lib/x86_64/libroar.so             ELF64 x86-64 C ABI CPU engine + JNI (Android emulators)
   dsp/libggml-htp-v75.so            ELF32 Hexagon v75 DSP library (assets/dsp/, never jniLibs)
@@ -291,9 +289,9 @@ Contents
 
 Which Library to Link (Link Exactly ONE)
 ----------------------------------------
-Three libraries export the full roar_* C ABI declared in include/roar.h (with
-internal symbol binding via -Bsymbolic). Link EXACTLY ONE of them into your
-binary — do not link two roar_* libraries together:
+All three Android libraries export the full roar_* C ABI declared in
+include/roar.h (with internal symbol binding via -Bsymbolic). Link EXACTLY ONE
+of them into your binary — do not link two roar_* libraries together:
 
   1. lib/<abi>/libroar.so (arm64-v8a, x86_64) — CPU engine.
      Needs: only standard Android NDK libraries (libandroid.so, liblog.so,
@@ -306,7 +304,7 @@ binary — do not link two roar_* libraries together:
      compiled Vulkan pipelines.
 
   3. lib/arm64-v8a/libroar_hexagon.so — Hexagon v75 NPU + Vulkan GPU + CPU
-     engine (no OpenCL).
+     engine.
      Needs:
        - Android's system libvulkan.so (never packaged)
        - The device's libcdsprpc.so: declare
@@ -316,9 +314,6 @@ binary — do not link two roar_* libraries together:
          jniLibs/, verified against dsp/libggml-htp-v75.so.sha256) and passed
          in ep.dsp_lib_dir
        - ep.pipeline_cache_dir set to a writable app cache folder
-
-  Note: lib/arm64-v8a/libroar_opencl.so exports only JNI symbols (SpeechOpencl)
-  for Roar's Kotlin/Android API and cannot be linked from C/C++.
 
 Linking from C / C++ (CMake)
 ----------------------------
@@ -342,7 +337,7 @@ arm64-v8a, and libroar.so on x86_64):
 
 Package that single chosen library in your APK's jniLibs/\${ANDROID_ABI}/ and
 require minSdk 31 or higher. Do NOT place dsp/libggml-htp-v75.so inside jniLibs/
-and do NOT package libvulkan.so, libOpenCL.so, or libcdsprpc.so.
+and do NOT package libvulkan.so or libcdsprpc.so.
 
 C Example (Vulkan and Hexagon)
 ------------------------------
@@ -575,6 +570,7 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"hexagon[-_]?sdk", re.IGNORECASE),
     re.compile(r"(^|/)libvulkan\.so$", re.IGNORECASE),
     re.compile(r"(^|/)libOpenCL\.so$", re.IGNORECASE),
+    re.compile(r"(^|/)libroar_opencl\.so$", re.IGNORECASE),
     re.compile(r"(^|/)lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE),
     re.compile(r"(^|/)libc\+\+_shared\.so$", re.IGNORECASE),
 ]
@@ -633,7 +629,6 @@ def check_no_build_paths(label: str, data: bytes):
 expected_native_files = {
     "lib/arm64-v8a/libroar.so",
     "lib/arm64-v8a/libroar_vulkan.so",
-    "lib/arm64-v8a/libroar_opencl.so",
     "lib/arm64-v8a/libroar_hexagon.so",
     "lib/x86_64/libroar.so",
     "dsp/libggml-htp-v75.so",
@@ -671,7 +666,6 @@ if not missing_native:
     for lib, mach in (
         ("lib/arm64-v8a/libroar.so", 183),
         ("lib/arm64-v8a/libroar_vulkan.so", 183),
-        ("lib/arm64-v8a/libroar_opencl.so", 183),
         ("lib/arm64-v8a/libroar_hexagon.so", 183),
         ("lib/x86_64/libroar.so", 62),
     ):
@@ -744,7 +738,6 @@ if "package/package.json" in npm_files:
 prebuilt_rels = [
     "lib/arm64-v8a/libroar.so",
     "lib/arm64-v8a/libroar_vulkan.so",
-    "lib/arm64-v8a/libroar_opencl.so",
     "lib/arm64-v8a/libroar_hexagon.so",
     "lib/x86_64/libroar.so",
     "dsp/libggml-htp-v75.so",

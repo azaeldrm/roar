@@ -18,11 +18,11 @@ Usage: $(basename "$0") [--no-hexagon] [--header <path>] [--self-test] <path-to-
 Verifies a Roar Android AAR against all release invariants:
   1. Zero forbidden proprietary/legacy entries in AAR and classes.jar
      (QNN, ONNX Runtime, roar_npu, Qualcomm AI Hub, SNPE, LiteRT, vendor notices)
-  2. Zero leaked driver stubs or DSP/STL libraries under jni/
-     (libvulkan.so, libOpenCL.so, libcdsprpc.so, libggml-htp*.so, libc++_shared.so)
+  2. Zero leaked driver stubs, retired OpenCL library, or DSP/STL libraries under jni/
+     (libvulkan.so, libOpenCL.so, libcdsprpc.so, libroar_opencl.so, libggml-htp*.so, libc++_shared.so)
   3. jni/ contains only supported ABIs (arm64-v8a, x86_64) and zero ELF32 binaries
   4. Required arm64-v8a ELF64 AArch64 libraries: libroar.so, libroar_vulkan.so,
-     libroar_opencl.so, and (unless --no-hexagon) libroar_hexagon.so
+     and (unless --no-hexagon) libroar_hexagon.so
   5. Required x86_64 ELF64 x86-64 library: libroar.so
   6. Every 64-bit libroar*.so has PT_LOAD alignment >= 16384, exact per-library
      DT_NEEDED rules, zero forbidden imports (fork/execlp/execve/prctl/dlopen/system),
@@ -30,14 +30,16 @@ Verifies a Roar Android AAR against all release invariants:
   7. Hexagon DSP asset assets/dsp/libggml-htp-v75.so + .sha256 valid ELF32 Hexagon
      with matching hash and zero build-machine path leaks (or all Hexagon files absent
      with --no-hexagon)
-  8. AndroidManifest.xml declares libOpenCL.so and libcdsprpc.so with required="false"
-  9. proguard.txt keeps Core, SpeechCpu, SpeechVulkan, SpeechOpencl, and SpeechHexagon
+  8. AndroidManifest.xml declares libcdsprpc.so with required="false" and does not
+     declare retired libOpenCL.so
+  9. proguard.txt keeps Core, SpeechCpu, SpeechVulkan, and SpeechHexagon (and does not
+     keep retired SpeechOpencl)
  10. classes.jar present and contains non-empty META-INF/roar/{LICENSE,NOTICE,LICENSES.md}
  11. libroar.so, libroar_vulkan.so, and libroar_hexagon.so export exactly the roar_*
-     functions from roar.h plus JNI symbols; libroar_opencl.so exports only JNI symbols
+     functions from roar.h plus JNI symbols
 
 Options:
-  --no-hexagon        Verify a CPU + Vulkan + OpenCL-only AAR (Hexagon files must be absent)
+  --no-hexagon        Verify a CPU + Vulkan only AAR (Hexagon files must be absent)
   --header <path>     Path to roar.h (default: <repo>/core/include/roar.h)
   --self-test         Verify <path-to-aar>, then tamper copies for each rule and assert
                       each copy is rejected for the expected reason
@@ -156,6 +158,8 @@ LEAKED_STUB_ANYWHERE_PATTERNS = [
     re.compile(r"(^|/)lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE),
 ]
 
+RETIRED_OPENCL_PATTERN = re.compile(r"(^|/)libroar_opencl\.so$", re.IGNORECASE)
+
 FORBIDDEN_IMPORTS = {"fork", "execlp", "execve", "prctl", "dlopen", "system"}
 
 BASE_DT_NEEDED = {"libandroid.so", "liblog.so", "libm.so", "libdl.so", "libc.so"}
@@ -163,7 +167,6 @@ DT_NEEDED_RULES = {
     "jni/arm64-v8a/libroar.so": (BASE_DT_NEEDED, set()),
     "jni/x86_64/libroar.so": (BASE_DT_NEEDED, set()),
     "jni/arm64-v8a/libroar_vulkan.so": (BASE_DT_NEEDED | {"libvulkan.so"}, {"libvulkan.so"}),
-    "jni/arm64-v8a/libroar_opencl.so": (BASE_DT_NEEDED | {"libOpenCL.so"}, {"libOpenCL.so"}),
     "jni/arm64-v8a/libroar_hexagon.so": (
         BASE_DT_NEEDED | {"libvulkan.so", "libcdsprpc.so"},
         {"libvulkan.so", "libcdsprpc.so"},
@@ -508,10 +511,13 @@ with zf:
     else:
         print("  OK [1/11]: Zero forbidden proprietary/legacy entries in AAR and classes.jar")
 
-    # 2. Zero leaked driver stubs or DSP/STL binaries under jni/ (or driver stubs anywhere).
+    # 2. Zero leaked driver stubs, retired OpenCL library, or DSP/STL binaries under jni/ (or stubs anywhere).
     leaked_hits = []
     for n in names:
         if n.endswith("/"):
+            continue
+        if RETIRED_OPENCL_PATTERN.search(n):
+            leaked_hits.append(f"Retired OpenCL library libroar_opencl.so must not be packaged in AAR: {n}")
             continue
         matched_jni = False
         for pat in LEAKED_JNI_PATTERNS:
@@ -527,13 +533,13 @@ with zf:
     if leaked_hits:
         errors.extend(leaked_hits)
     else:
-        print("  OK [2/11]: Zero leaked driver stubs or DSP/STL libraries under jni/")
+        print("  OK [2/11]: Zero leaked driver stubs, retired libroar_opencl.so, or DSP/STL libraries under jni/")
 
     # 3. jni/ contains only supported ABIs (arm64-v8a, x86_64) and zero ELF32 binaries.
     jni_entries = [n for n in names if n.startswith("jni/") and not n.endswith("/")]
     supported_abis = {"arm64-v8a", "x86_64"}
     allowed_by_abi = {
-        "arm64-v8a": {"libroar.so", "libroar_vulkan.so", "libroar_opencl.so"}
+        "arm64-v8a": {"libroar.so", "libroar_vulkan.so"}
         | ({"libroar_hexagon.so"} if hexagon_enabled else set()),
         "x86_64": {"libroar.so"},
     }
@@ -549,8 +555,10 @@ with zf:
             continue
         abi, fname = parts[1], parts[2]
         # Skip duplicate error for entries already flagged by checks 1/2 or --no-hexagon check 7.
-        already_flagged = any(p.search(n) for p in FORBIDDEN_ENTRY_PATTERNS + LEAKED_JNI_PATTERNS) or (
-            not hexagon_enabled and fname == "libroar_hexagon.so"
+        already_flagged = (
+            any(p.search(n) for p in FORBIDDEN_ENTRY_PATTERNS + LEAKED_JNI_PATTERNS)
+            or bool(RETIRED_OPENCL_PATTERN.search(n))
+            or (not hexagon_enabled and fname == "libroar_hexagon.so")
         )
         if not already_flagged and fname not in allowed_by_abi[abi]:
             errors.append(f"Unexpected native library under jni/{abi}/: {n}")
@@ -571,11 +579,10 @@ with zf:
     required_libs = [
         ("jni/arm64-v8a/libroar.so", 183, "AArch64"),
         ("jni/arm64-v8a/libroar_vulkan.so", 183, "AArch64"),
-        ("jni/arm64-v8a/libroar_opencl.so", 183, "AArch64"),
         ("jni/x86_64/libroar.so", 62, "x86-64"),
     ]
     if hexagon_enabled:
-        required_libs.insert(3, ("jni/arm64-v8a/libroar_hexagon.so", 183, "AArch64"))
+        required_libs.insert(2, ("jni/arm64-v8a/libroar_hexagon.so", 183, "AArch64"))
 
     parsed_libs: dict[str, dict] = {}
     req_ok = True
@@ -701,7 +708,7 @@ with zf:
         else:
             print("  OK [7/11]: --no-hexagon mode verified (no libroar_hexagon.so or assets/dsp/ entries)")
 
-    # 8. AndroidManifest.xml declares libOpenCL.so and libcdsprpc.so with android:required="false".
+    # 8. AndroidManifest.xml declares libcdsprpc.so with android:required="false" and omits libOpenCL.so.
     if "AndroidManifest.xml" not in name_set:
         errors.append("Missing AndroidManifest.xml in AAR")
     else:
@@ -715,37 +722,46 @@ with zf:
                     req_val = elem.attrib.get(f"{ns}required", "")
                     found_libs.setdefault(lib_name, []).append(req_val)
             manifest_ok = True
-            for req_lib in ("libOpenCL.so", "libcdsprpc.so"):
-                vals = found_libs.get(req_lib)
-                if not vals:
+            vals = found_libs.get("libcdsprpc.so")
+            if not vals:
+                errors.append(
+                    'AndroidManifest.xml missing <uses-native-library android:name="libcdsprpc.so" android:required="false" />'
+                )
+                manifest_ok = False
+            elif not any(v.lower() == "false" for v in vals):
+                errors.append(
+                    f"AndroidManifest.xml uses-native-library libcdsprpc.so has android:required='{vals[0]}' (must be 'false')"
+                )
+                manifest_ok = False
+            for declared_lib in sorted(found_libs):
+                if declared_lib.lower() == "libopencl.so":
                     errors.append(
-                        f'AndroidManifest.xml missing <uses-native-library android:name="{req_lib}" android:required="false" />'
-                    )
-                    manifest_ok = False
-                elif not any(v.lower() == "false" for v in vals):
-                    errors.append(
-                        f"AndroidManifest.xml uses-native-library {req_lib} has android:required='{vals[0]}' (must be 'false')"
+                        f'AndroidManifest.xml must not declare retired <uses-native-library android:name="{declared_lib}" />'
                     )
                     manifest_ok = False
             if manifest_ok:
-                print('  OK [8/11]: AndroidManifest.xml declares libOpenCL.so and libcdsprpc.so with required="false"')
+                print('  OK [8/11]: AndroidManifest.xml declares libcdsprpc.so with required="false" and omits libOpenCL.so')
         except Exception as exc:
             errors.append(f"Failed to parse AndroidManifest.xml: {exc}")
 
-    # 9. proguard.txt present and keeps Core, SpeechCpu, SpeechVulkan, SpeechOpencl, SpeechHexagon.
+    # 9. proguard.txt present and keeps Core, SpeechCpu, SpeechVulkan, SpeechHexagon (and no SpeechOpencl).
     if "proguard.txt" not in name_set:
         errors.append("Missing proguard.txt (consumer rules) in AAR")
     else:
         pg_text = zf.read("proguard.txt").decode("utf-8", errors="replace")
         pg_lines = [line.strip() for line in pg_text.splitlines() if line.strip() and not line.strip().startswith("#")]
         pg_ok = True
-        for cls in ("Core", "SpeechCpu", "SpeechVulkan", "SpeechOpencl", "SpeechHexagon"):
+        for cls in ("Core", "SpeechCpu", "SpeechVulkan", "SpeechHexagon"):
             pat = re.compile(rf"-keep\S*\b.*\bdev\.azaeldrm\.roar\.{cls}\b")
             if not any(pat.search(line) for line in pg_lines):
                 errors.append(f"proguard.txt does not keep dev.azaeldrm.roar.{cls}")
                 pg_ok = False
+        stale_opencl_pat = re.compile(r"\b(?:dev\.azaeldrm\.roar\.)?SpeechOpencl\b")
+        if any(stale_opencl_pat.search(line) for line in pg_lines):
+            errors.append("proguard.txt must not keep retired dev.azaeldrm.roar.SpeechOpencl")
+            pg_ok = False
         if pg_ok:
-            print("  OK [9/11]: proguard.txt keeps Core, SpeechCpu, SpeechVulkan, SpeechOpencl, and SpeechHexagon")
+            print("  OK [9/11]: proguard.txt keeps Core, SpeechCpu, SpeechVulkan, and SpeechHexagon (no SpeechOpencl)")
 
     # 10. classes.jar present and contains non-empty META-INF/roar/{LICENSE,NOTICE,LICENSES.md}.
     if "classes.jar" not in name_set:
@@ -766,8 +782,7 @@ with zf:
             print(f"  OK [10/11]: classes.jar present ({zf.getinfo('classes.jar').file_size} bytes) with META-INF/roar/ attributions")
         classes_jar_zf.close()
 
-    # 11. Dynamic symbol exports match header (libroar.so, libroar_vulkan.so, libroar_hexagon.so)
-    # and JNI-only rule (libroar_opencl.so).
+    # 11. Dynamic symbol exports match header (libroar.so, libroar_vulkan.so, libroar_hexagon.so).
     try:
         expected_funcs = parse_header_roar_functions(header_path)
     except OSError as exc:
@@ -809,27 +824,8 @@ with zf:
                 errors.append(f"{lib_path}: exports unexpected dynamic symbols: {unexpected[:10]}" + (f" (+{len(unexpected) - 10} more)" if len(unexpected) > 10 else ""))
                 exports_ok = False
 
-        jni_only_libs = ["jni/arm64-v8a/libroar_opencl.so"]
-        for lib_path in jni_only_libs:
-            info = parsed_libs.get(lib_path)
-            if info is None:
-                continue
-            if not info["has_dynsym"]:
-                errors.append(f"{lib_path}: missing dynamic symbol table")
-                exports_ok = False
-                continue
-            exported = info["exported"]
-            jni_syms = sorted(s for s in exported if JNI_SYM_RE.match(s))
-            unexpected = sorted(s for s in exported if not JNI_SYM_RE.match(s))
-            if not jni_syms:
-                errors.append(f"{lib_path}: missing exported JNI symbols (Java_*/JNI_OnLoad)")
-                exports_ok = False
-            if unexpected:
-                errors.append(f"{lib_path}: exports unexpected non-JNI dynamic symbols: {unexpected[:10]}" + (f" (+{len(unexpected) - 10} more)" if len(unexpected) > 10 else ""))
-                exports_ok = False
-
         if exports_ok and parsed_libs:
-            print(f"  OK [11/11]: Dynamic symbol exports verified ({len(expected_funcs)} roar_* C ABI symbols + JNI rules)")
+            print(f"  OK [11/11]: Dynamic symbol exports verified ({len(expected_funcs)} roar_* C ABI symbols + JNI symbols)")
 
 if errors:
     for err in errors:
@@ -944,7 +940,7 @@ def add_case(name: str, transform, expected_regex: str):
 # 1. Forbidden proprietary/legacy entry in AAR
 add_case(
     "forbidden_vendor_qnn",
-    lambda e: e.__setitem__("jni/arm64-v8a/libQnnHtp.so", e["jni/arm64-v8a/libroar_opencl.so"]),
+    lambda e: e.__setitem__("jni/arm64-v8a/libQnnHtp.so", e["jni/arm64-v8a/libroar.so"]),
     r"Forbidden proprietary/legacy entry in AAR: jni/arm64-v8a/libQnnHtp\.so",
 )
 
@@ -961,14 +957,14 @@ add_case(
 # 3. Leaked libOpenCL.so stub under jni/
 add_case(
     "leaked_opencl_stub",
-    lambda e: e.__setitem__("jni/arm64-v8a/libOpenCL.so", e["jni/arm64-v8a/libroar_opencl.so"]),
+    lambda e: e.__setitem__("jni/arm64-v8a/libOpenCL.so", e["jni/arm64-v8a/libroar.so"]),
     r"Leaked driver stub or DSP/STL library under jni/: jni/arm64-v8a/libOpenCL\.so",
 )
 
 # 4. Leaked libcdsprpc.so stub under jni/
 add_case(
     "leaked_cdsprpc_stub",
-    lambda e: e.__setitem__("jni/arm64-v8a/libcdsprpc.so", e["jni/arm64-v8a/libroar_opencl.so"]),
+    lambda e: e.__setitem__("jni/arm64-v8a/libcdsprpc.so", e["jni/arm64-v8a/libroar.so"]),
     r"Leaked driver stub or DSP/STL library under jni/: jni/arm64-v8a/libcdsprpc\.so",
 )
 
@@ -989,7 +985,7 @@ add_case(
 # 6. Leaked libc++_shared.so under jni/
 add_case(
     "leaked_libcxx_shared",
-    lambda e: e.__setitem__("jni/arm64-v8a/libc++_shared.so", e["jni/arm64-v8a/libroar_opencl.so"]),
+    lambda e: e.__setitem__("jni/arm64-v8a/libc++_shared.so", e["jni/arm64-v8a/libroar.so"]),
     r"Leaked driver stub or DSP/STL library under jni/: jni/arm64-v8a/libc\+\+_shared\.so",
 )
 
@@ -1003,8 +999,8 @@ add_case(
 # 8. ELF32 binary under jni/
 add_case(
     "elf32_in_jni",
-    lambda e: e.__setitem__("jni/arm64-v8a/libroar_opencl.so", make_elf32_arm()),
-    r"Forbidden ELF32 binary under jni/: jni/arm64-v8a/libroar_opencl\.so",
+    lambda e: e.__setitem__("jni/arm64-v8a/libroar_vulkan.so", make_elf32_arm()),
+    r"Forbidden ELF32 binary under jni/: jni/arm64-v8a/libroar_vulkan\.so",
 )
 
 # 9. Missing required x86_64 library
@@ -1060,16 +1056,11 @@ if dt_target is not None:
         r"jni/arm64-v8a/libroar\.so: DT_NEEDED contains host path:",
     )
 
-# 14. Unexpected non-JNI export in libroar_opencl.so
-opencl_bytes = base_entries["jni/arm64-v8a/libroar_opencl.so"]
-if b"Java_" in opencl_bytes:
-    opencl_old, opencl_new = b"Java_", b"Evil_"
-else:
-    opencl_old, opencl_new = b"JNI_OnLoad\x00", b"EvilOnLoad\x00"
+# 14. Leaked retired libroar_opencl.so under jni/
 add_case(
-    "unexpected_opencl_export",
-    lambda e, old=opencl_old, new=opencl_new: e.__setitem__("jni/arm64-v8a/libroar_opencl.so", patch_dynstr_bytes(e["jni/arm64-v8a/libroar_opencl.so"], old, new)),
-    r"jni/arm64-v8a/libroar_opencl\.so: exports unexpected non-JNI dynamic symbols:",
+    "leaked_roar_opencl",
+    lambda e: e.__setitem__("jni/arm64-v8a/libroar_opencl.so", e["jni/arm64-v8a/libroar.so"]),
+    r"Retired OpenCL library libroar_opencl\.so must not be packaged in AAR: jni/arm64-v8a/libroar_opencl\.so",
 )
 
 # 15. Missing roar_* export in libroar.so (pick first prototype declared in header)
@@ -1129,21 +1120,37 @@ add_case(
     r"jni/arm64-v8a/libroar_vulkan\.so: missing required DT_NEEDED entry: libvulkan\.so",
 )
 
-# 16. AndroidManifest.xml missing libOpenCL.so
+# 16. AndroidManifest.xml missing libcdsprpc.so
 add_case(
-    "manifest_missing_opencl",
+    "manifest_missing_cdsprpc",
+    lambda e: e.__setitem__(
+        "AndroidManifest.xml",
+        (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            '  <application />\n'
+            '</manifest>\n'
+        ).encode("utf-8"),
+    ),
+    r'AndroidManifest\.xml missing <uses-native-library android:name="libcdsprpc\.so"',
+)
+
+# 16b. AndroidManifest.xml declaring retired libOpenCL.so
+add_case(
+    "manifest_declares_opencl",
     lambda e: e.__setitem__(
         "AndroidManifest.xml",
         (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
             '  <application>\n'
+            '    <uses-native-library android:name="libOpenCL.so" android:required="false" />\n'
             '    <uses-native-library android:name="libcdsprpc.so" android:required="false" />\n'
             '  </application>\n'
             '</manifest>\n'
         ).encode("utf-8"),
     ),
-    r'AndroidManifest\.xml missing <uses-native-library android:name="libOpenCL\.so"',
+    r'AndroidManifest\.xml must not declare retired <uses-native-library android:name="libOpenCL\.so"',
 )
 
 # 17. AndroidManifest.xml required="true"
@@ -1181,6 +1188,19 @@ add_case(
         "\n".join(l for l in e["proguard.txt"].decode("utf-8").splitlines() if "SpeechVulkan" not in l).encode("utf-8"),
     ),
     r"proguard\.txt does not keep dev\.azaeldrm\.roar\.SpeechVulkan",
+)
+
+# 19c. proguard.txt retaining stale SpeechOpencl keep rule
+add_case(
+    "proguard_stale_opencl",
+    lambda e: e.__setitem__(
+        "proguard.txt",
+        (
+            e["proguard.txt"].decode("utf-8").rstrip("\n")
+            + "\n-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }\n"
+        ).encode("utf-8"),
+    ),
+    r"proguard\.txt must not keep retired dev\.azaeldrm\.roar\.SpeechOpencl",
 )
 
 # 20. Missing attribution file in classes.jar
@@ -1222,7 +1242,7 @@ if hexagon_enabled:
 
     # 22. DSP wrong ELF architecture (with matching hash so arch check is tested)
     def t_dsp_wrong_arch(e):
-        bad = e["jni/arm64-v8a/libroar_opencl.so"]
+        bad = e["jni/arm64-v8a/libroar.so"]
         e["assets/dsp/libggml-htp-v75.so"] = bad
         e["assets/dsp/libggml-htp-v75.so.sha256"] = (hashlib.sha256(bad).hexdigest() + "\n").encode("utf-8")
 
@@ -1246,7 +1266,7 @@ if hexagon_enabled:
 else:
     add_case(
         "hexagon_present_in_no_hexagon",
-        lambda e: e.__setitem__("jni/arm64-v8a/libroar_hexagon.so", e["jni/arm64-v8a/libroar_opencl.so"]),
+        lambda e: e.__setitem__("jni/arm64-v8a/libroar_hexagon.so", e["jni/arm64-v8a/libroar.so"]),
         r"AAR checked with --no-hexagon must not contain Hexagon file: jni/arm64-v8a/libroar_hexagon\.so",
     )
 

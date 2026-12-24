@@ -33,46 +33,6 @@ internal object SpeechCpu : SpeechLib {
 }
 
 /**
- * libroar_opencl.so: dictation on the GPU through ggml's OpenCL backend (Qualcomm Adreno / Intel kernels), with CPU
- * for unsupported ops. Loaded lazily on first use with [openclSettings] applied before loading; needs the phone's
- * `libOpenCL.so` (declared in the manifest's `uses-native-library`).
- */
-internal object SpeechOpencl : SpeechLib {
-  override val processor = "GPU"
-  override val routeName = "GPU+OpenCL"
-
-  private val loader = NativeLibraryLoader(
-    configure = ::openclSettings,
-    loadLibrary = { System.loadLibrary("roar_opencl"); true },
-  )
-  private val libraryLoaded: Boolean get() = loader.loaded
-
-  private external fun nativeLoad(file: String, threads: Int): Long
-  private external fun nativeOutOfMemory(): Boolean
-  private external fun nativeFree(handle: Long)
-  private external fun nativeTranscribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, language: String?, job: Long): ByteArray?
-  private external fun nativeLastDetectedLanguage(): String?
-  private external fun nativeLastEncMs(): Double
-  private external fun nativeLastDecMs(): Double
-  external override fun abort(job: Long)
-  external override fun lastStatus(): String
-
-  override fun load(file: String, threads: Int): Long {
-    if (!loader.ensureLoaded()) return 0L
-    return runCatching { nativeLoad(file, threads) }.getOrDefault(0L)
-  }
-  override fun outOfMemory(): Boolean = libraryLoaded && runCatching { nativeOutOfMemory() }.getOrDefault(false)
-  override fun free(handle: Long) { if (libraryLoaded) nativeFree(handle) }
-  override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long): ByteArray? =
-    transcribe(handle, pcm, count, hints, job, null)
-  override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long, language: String?): ByteArray? =
-    if (libraryLoaded) nativeTranscribe(handle, pcm, count, hints, language, job) else null
-  override fun lastDetectedLanguage(): String? = if (libraryLoaded) nativeLastDetectedLanguage() else null
-  override fun lastEncMs(): Double = if (libraryLoaded) nativeLastEncMs() else 0.0
-  override fun lastDecMs(): Double = if (libraryLoaded) nativeLastDecMs() else 0.0
-}
-
-/**
  * libroar_vulkan.so: dictation on the GPU through ggml-vulkan, with CPU for unsupported ops. Loaded lazily on first
  * use with [vulkanSettings] applied before loading; a failed load returns 0 cleanly so CPU fallback runs.
  */
@@ -195,15 +155,4 @@ internal fun vulkanSettings() {
   for ((key, value) in vulkanEnvVars(Engine.vulkanPipelineCache?.path, Engine.lowVulkanPriority)) {
     runCatching { Os.setenv(key, value, false) }
   }
-}
-
-/**
- * ggml's OpenCL settings, set before `libroar_opencl.so` first loads: the Adreno's own attention path (xmem SDPA),
- * decoder attention on the GPU, low GPU priority so UI frames go first, and compiled kernels kept in `Engine.kernelCache`.
- */
-internal fun openclSettings() {
-  Os.setenv("GGML_OPENCL_XMEM_SDPA", "1", false)
-  Os.setenv("GGML_OPENCL_A7X_FA_MIXED", "1", false)
-  Os.setenv("GGML_OPENCL_PRIORITY", "low", false)
-  Engine.kernelCache?.let { it.mkdirs(); Os.setenv("GGML_OPENCL_KERNEL_CACHE_DIR", it.path, false) }
 }

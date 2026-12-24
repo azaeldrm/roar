@@ -36,7 +36,7 @@ afterEvaluate {
 
         pom {
           name = 'Roar Android'
-          description = 'On-device Android speech-to-text engine (Whisper & Cohere Transcribe 2 across CPU, Vulkan GPU, Adreno OpenCL GPU, and zero-SDK Qualcomm Hexagon NPU).'
+          description = 'On-device Android speech-to-text engine (Whisper & Cohere Transcribe 2 across CPU, Vulkan GPU, and zero-SDK Qualcomm Hexagon NPU).'
           url = 'https://github.com/azaeldrm/roar'
           licenses {
             license {

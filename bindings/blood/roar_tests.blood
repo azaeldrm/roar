@@ -625,6 +625,23 @@ test "missing model fails with Load and detail, and log callback receives lines"
     }
 }
 
+test "deprecated OpenCL backend fails with Backend error" {
+    provide { Native } {
+        let opencl_err_ok = try {
+            let eng = Engine.load(EngineConfig {
+                model_path: "this-model-file-does-not-exist.gguf",
+                backend: .OpenCl,
+            })?
+            eng.close()
+            false
+        } catch {
+            Error.Backend { .. } => true
+            _ => ?
+        }
+        assert opencl_err_ok
+    }
+}
+
 test "Canceller rejects job 0 and LogSink bounds capacity and preserves newer sinks on close" {
     provide { Native } {
         // 1. Canceller.cancel(0) fails InvalidArg

@@ -36,7 +36,7 @@ func TestREADMEGoCodeBlocksCompile(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	goMod := "module readmecheck\n\ngo 1.24\n\nrequire github.com/azaeldrm/roar/bindings/go v0.2.0\n\nreplace github.com/azaeldrm/roar/bindings/go => " + modDir + "\n"
+	goMod := "module readmecheck\n\ngo 1.24\n\nrequire github.com/azaeldrm/roar/bindings/go v0.2.1\n\nreplace github.com/azaeldrm/roar/bindings/go => " + modDir + "\n"
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}

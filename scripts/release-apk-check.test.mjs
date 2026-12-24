@@ -140,7 +140,6 @@ function defaultEntries() {
   return [
     { name: "lib/arm64-v8a/libroar.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libroar_vulkan.so", data: makeElf64() },
-    { name: "lib/arm64-v8a/libroar_opencl.so", data: makeElf64() },
     { name: "lib/arm64-v8a/libroar_hexagon.so", data: makeElf64() },
     { name: "lib/x86_64/libroar.so", data: makeElf64({ eMachine: 62 }) },
     { name: "assets/dsp/libggml-htp-v75.so", data: dsp },
@@ -182,7 +181,6 @@ test("fails when a required arm64 library is missing", () => {
   for (const missing of [
     "lib/arm64-v8a/libroar.so",
     "lib/arm64-v8a/libroar_vulkan.so",
-    "lib/arm64-v8a/libroar_opencl.so",
     "lib/arm64-v8a/libroar_hexagon.so",
   ]) {
     const entries = defaultEntries().filter((e) => e.name !== missing);
@@ -215,7 +213,7 @@ test("fails when DSP asset has wrong ELF e_machine", () => {
 
 test("fails when any native .so library is stored uncompressed", () => {
   const entries = defaultEntries().map((e) =>
-    e.name === "lib/arm64-v8a/libroar_opencl.so" ? { ...e, stored: true } : e,
+    e.name === "lib/arm64-v8a/libroar_vulkan.so" ? { ...e, stored: true } : e,
   );
   const r = runCheck(entries);
   assert.notEqual(r.status, 0);
@@ -246,6 +244,26 @@ test("fails when forbidden QNN, ONNX Runtime, libroar_npu.so, or notice files ar
     const r = runCheck(entries);
     assert.notEqual(r.status, 0, `expected failure when ${badPath} is present`);
     assert.match(r.stderr, /forbidden/i);
+  }
+});
+
+test("fails when retired libroar_opencl.so is present under any ABI in both default and --no-hexagon modes", () => {
+  const leaked = [
+    { name: "lib/arm64-v8a/libroar_opencl.so", data: makeElf64() },
+    { name: "lib/x86_64/libroar_opencl.so", data: makeElf64({ eMachine: 62 }) },
+    { name: "lib/armeabi-v7a/libroar_opencl.so", data: makeElf64() },
+  ];
+  const noHexBase = defaultEntries().filter(
+    (e) => !e.name.includes("libroar_hexagon.so") && !e.name.startsWith("assets/dsp/"),
+  );
+  for (const bad of leaked) {
+    const rDefault = runCheck([...defaultEntries(), bad]);
+    assert.notEqual(rDefault.status, 0, `expected default check failure when ${bad.name} is present`);
+    assert.match(rDefault.stderr, /retired OpenCL library libroar_opencl\.so/);
+
+    const rNoHex = runCheck([...noHexBase, bad], { args: ["--no-hexagon"] });
+    assert.notEqual(rNoHex.status, 0, `expected --no-hexagon failure when ${bad.name} is present`);
+    assert.match(rNoHex.stderr, /retired OpenCL library libroar_opencl\.so/);
   }
 });
 

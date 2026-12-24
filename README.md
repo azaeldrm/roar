@@ -1,6 +1,6 @@
 # roar
 
-On-device speech-to-text engine — a platform-neutral C++17 core with a C ABI, a plain Android library, and an Expo module — built on [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`ggml`) across **CPU**, **Vulkan GPU**, **Adreno OpenCL GPU**, and a **zero-SDK Qualcomm Hexagon NPU** backend (`ggml-hexagon`, no proprietary Qualcomm SDK or runtime), with live background streaming chunking, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
+On-device speech-to-text engine — a platform-neutral C++17 core with a C ABI, a plain Android library, and an Expo module — built on [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`ggml`) across **CPU**, **Vulkan GPU**, and a **zero-SDK Qualcomm Hexagon NPU** backend (`ggml-hexagon`, no proprietary Qualcomm SDK or runtime), with live background streaming chunking, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
 
 Everything runs **100% locally on the device**. No audio or transcript text ever leaves the device or is written to Android logs.
 
@@ -12,24 +12,21 @@ Roar ships four built-in `Q8_0` GGUF catalog entries downloaded on demand from t
 
 | Model ID | Model & Quant | NPU route (Hexagon v75) | GPU route (no NPU) | CPU fallback | Size | Hints / Spelling |
 |---|---|---|---|---|---|---|
-| `whisper` | Whisper Large-v3-Turbo (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | OpenCL GPU (Adreno / Intel), Vulkan GPU (Arm Mali†) | CPU | 886 MB | Whisper prompt (200-token budget) |
+| `whisper` | Whisper Large-v3-Turbo (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 886 MB | Whisper prompt (200-token budget) |
 | `whisperSmall` | Whisper Small (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU (`armv8.2-a+dotprod+fp16`) | 270 MB | Whisper prompt |
 | `nano` | Cohere Transcribe 2.0-nano (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 528 MB | Post-processed via `fixSpelling` (SCOWL) |
 | `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 2.35 GB | Decoder PhraseBoost trie + `fixSpelling` |
-
-*†Mali GPUs that run Roar's own shaders; see Arm Mali below.*
 
 ### Routing & Fallback
 
 For every model, fallback stays on the same model and retries the same audio without losing or duplicating speech:
 
 - **Snapdragon 8 Gen 3 (`SM8650` / `pineapple`, Hexagon v75, `arm64-v8a`) with the DSP asset packaged:**
-  `Hexagon encoder + Vulkan decoder` → `Hexagon encoder + CPU decoder` → model's GPU route (`OpenCL` for `whisper`, `Vulkan` for `whisperSmall`/`nano`/`cohere2b`) → `CPU`.
-- **Other `arm64-v8a` phones (no Hexagon v75 NPU):**
-  - `nano`, `cohere2b`, `whisperSmall`: `Vulkan GPU` → `CPU`.
-  - `whisper`: `OpenCL GPU` (on supported Adreno/Intel GPUs) or `Vulkan GPU` (on a supported Arm Mali) → `CPU`. On other GPUs `whisper` is not routed to Vulkan alone.
+  `Hexagon encoder + Vulkan decoder` → `Hexagon encoder + CPU decoder` → `Vulkan GPU` → `CPU`.
+- **Other `arm64-v8a` phones (no Hexagon v75 NPU):** `Vulkan GPU` → `CPU`, for all four models.
 - **Driver protection:** After a Vulkan load or runtime failure (excluding out-of-memory and cancellation), Roar skips all Vulkan routes for the rest of the process (`Hexagon + CPU` and `CPU` remain available). A persistent crash guard tracks unfinished first Vulkan loads per app version and OS fingerprint and disables Vulkan automatically after two crashes in a row.
 - **Arm Mali:** Roar has its own shaders for Mali GPUs with 16-wide subgroups (subgroup arithmetic in compute, `shaderFloat16`, `scalarBlockLayout`). The Android library asks the Vulkan driver for these before using it: a Mali that has them runs all four models on Vulkan, from Vulkan 1.1 up; any other Mali stays on the CPU, which was 2.1–4.0× faster than the general shaders on a Mali-G710. Every other GPU needs Vulkan 1.2+.
+- **Adreno:** Roar has its own matrix-multiply and attention shaders for Qualcomm Adreno GPUs. An Adreno whose limits are too small for them uses the general mobile shaders. The environment variable `GGML_VK_ADRENO=0` turns them off.
 - **GPU coverage:** Tested on Adreno 750 and one Arm Mali-G710 (see [Arm Mali-G710](#arm-mali-g710-vulkan-11-command-line)). **Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; on a Mali that passes the check, Vulkan is expected but not proven to beat the CPU. C and C++ callers choose the backend themselves: `ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check.
 
 ---
@@ -50,9 +47,9 @@ The same 11 s clip through `transcribeFile`, model already loaded and warmed up,
 | `nano` | 269–310 ms | Vulkan: 466–470 ms | 556–617 ms | 796–994 ms |
 | `whisperSmall` | 696–698 ms | Vulkan: 1,471–1,474 ms | 1,726–1,750 ms | 3,420–3,452 ms |
 | `cohere2b` | 630–684 ms | Vulkan: 1,633–1,635 ms | 2,062–2,118 ms | 3,612–4,095 ms |
-| `whisper` | 1,029–1,042 ms | OpenCL: 4,657 ms, then 2,793 ms | 7,008–7,046 ms | 17,009–17,462 ms |
+| `whisper` | 1,029–1,042 ms | Vulkan: 3,736–6,416 ms* | 7,008–7,046 ms | 17,009–17,462 ms |
 
-The first OpenCL load of `whisper` took 30 s on the S24 Ultra, because the driver compiles its kernels; Roar keeps them in the app's cache folder for later loads.
+*\*v0.2.1 on a warm phone (battery at 38 °C); see [Whisper Large-v3-Turbo on Adreno Vulkan](#whisper-large-v3-turbo-on-adreno-vulkan). The other S24 Ultra numbers in this table are v0.2.0's, from before the Adreno shaders, on a cool phone (30–32 °C).*
 
 ### Hexagon v75 encoder with Vulkan decoder vs. previous decoder
 
@@ -66,16 +63,42 @@ The first OpenCL load of `whisper` took 30 s on the S24 Ultra, because the drive
 *\*`whisperSmall` WER was measured on Vulkan alone (4.81%) and PC (4.71%); the 80-clip Hexagon+Vulkan run was not executed.*
 *On 80 clips of `whisper` on Hexagon+Vulkan, two runs matched on 78 of 80 clips (OpenCL matched on 80 of 80).*
 
-### Vulkan GPU alone (no Hexagon NPU)
+### Vulkan GPU alone (no Hexagon NPU), v0.2.0
+
+These are from before the Adreno shaders; the next section has the numbers with them.
 
 | Model | Vulkan alone (11 s clip, two rounds) | CPU (earlier evaluation) | WER (80 clips, Vulkan alone) |
 |---|---|---|---|
 | `nano` | 553 ms, 530 ms | 974 ms | 4.58% |
 | `cohere2b` | 1,906 ms, 1,856 ms | 3,100–3,545 ms | 2.69% |
 | `whisperSmall` | 1,539 ms, 1,633 ms | 4,041 ms | 4.81% |
-| `whisper` | 7,861 ms, 8,226 ms (not routed to Vulkan alone) | — | 5.32% |
+| `whisper` | 7,861 ms, 8,226 ms | — | 5.32% |
 
 0 failed clips across ~1,160 timed Vulkan clips on the S24 Ultra (616 Vulkan alone, 544 with Hexagon).
+
+### Adreno Vulkan shaders against v0.2.0 (Vulkan alone)
+
+Time in the encoder, summed over the same 7 clips on the S24 Ultra. Each number is one run, and the phone warmed up during the series, so treat them as rough.
+
+| Model | v0.2.0 encoder | With the Adreno shaders | Same text as v0.2.0 |
+|---|---|---|---|
+| `nano` | 7.6 s, 7.3 s | 4.2 s, 5.8 s | 6 of 7 clips |
+| `whisperSmall` | 32.7 s (one run) | 8.3 s, 12.3 s | 7 of 7 clips |
+| `cohere2b` | 40.2 s, 36.7 s | 17.8 s, 22.9 s | 6 of 7 clips |
+
+This is encoder time, not the whole transcription: for `nano`, the total did not clearly improve (13.9 s and 13.3 s before, 10.0 s and 14.0 s after). Over 80 clips `nano` had a WER of 4.58%, the same as on the CPU. With Hexagon + Vulkan, encoder times stayed within 4%; `whisper` got faster (1,113 ms and 1,141 ms against 1,286 ms and 1,378 ms), and the other models' totals moved between -5% and +11% with one run each.
+
+### Whisper Large-v3-Turbo on Adreno Vulkan
+
+`whisper` on the S24 Ultra's GPU alone, with the Adreno shaders:
+
+| Phone | Total | Notes |
+|---|---|---|
+| Cool (34–35 °C) | 2,772 ms, 2,955 ms, 3,481 ms | 11 s clip, three runs |
+| Warm (38 °C, charging), installed app | 3,736–6,416 ms | 11 s clip, six runs, 0 word errors |
+| Hot (38–41 °C, on battery) | about 5.1 s (median) | 80 dictation clips, WER 5.72%, 0 failures |
+
+Heat matters here: on a hot phone the encoder takes much longer. The OpenCL engine that Roar shipped up to v0.2.0 was a little slower on the cool phone (3,120–3,722 ms) and faster on the hot one (about 4.0 s, WER 5.32%). It was removed so that every GPU uses the same backend, the Android package is smaller, and the first load no longer waits about 30 s for OpenCL to compile. Only one Adreno (750) has been tested.
 
 ### Arm Mali-G710, Vulkan 1.1 (command line)
 
@@ -120,11 +143,10 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
 
 ## Key Optimizations
 
-- **4 isolated native libraries** (`android-core/src/main/cpp/CMakeLists.txt`):
+- **3 isolated native libraries** (`android-core/src/main/cpp/CMakeLists.txt`):
   - `libroar.so` (`arm64-v8a`, `x86_64`) — CPU Whisper & Cohere Transcribe 2 + full `roar_*` C ABI and JNI (`Core`, `SpeechCpu`). Other model families are pruned via `transcribe-model-families.patch`, 16 KB page-size aligned, `armv8.2-a+dotprod+fp16` keeping ggml's `tinyBLAS`.
-  - `libroar_vulkan.so` (`arm64-v8a`, ~6.99 MB stripped / ~2.47 MB compressed) — `ggml-vulkan` + CPU + full `roar_*` C ABI and JNI (`SpeechVulkan`). Includes `core/patches/ggml-vulkan-mobile.patch` (mobile matrix-multiply and flash-attention shaders, GPU submit-work caps to avoid driver watchdogs, on-disk `VkPipelineCache`, Q8_0/F16/F32 shader pruning, optional low GPU priority) and `core/patches/ggml-vulkan-mali.patch` (Arm Mali matrix-multiply, attention, and elementwise shaders). Built with pinned `Vulkan-Headers` and `SPIRV-Headers` from `core/models.json` and the Android NDK's bundled `glslc` (no external Vulkan SDK); links the system `libvulkan.so` without packaging it.
-  - `libroar_opencl.so` (`arm64-v8a`, ~6.6 MB stripped / ~2.0 MB compressed) — Adreno OpenCL GPU fallback (`SpeechOpencl`, JNI-only) kept for Whisper Large-v3-Turbo on phones without Hexagon v75.
-  - `libroar_hexagon.so` (`arm64-v8a`, ~7.51 MB stripped / ~2.73 MB compressed) + `assets/dsp/libggml-htp-v75.so` — Zero-SDK Hexagon v75 NPU encoder + Vulkan GPU decoder + CPU + full `roar_*` C ABI and JNI (`SpeechHexagon`), with no OpenCL dependency. Built from pinned upstream `llama.cpp` (`ggml-hexagon`), public `qualcomm/fastrpc` headers, clean-room DSP runtime shims (`core/hexagon/`), and upstream Apache-2.0 LLVM. Loaded lazily only on supported Hexagon v75 devices; the DSP library is unpacked and SHA-256 verified into app private storage on first load. No proprietary Qualcomm SDK or runtime is linked or packaged.
+  - `libroar_vulkan.so` (`arm64-v8a`, ~7.10 MB stripped / ~2.51 MB compressed) — `ggml-vulkan` + CPU + full `roar_*` C ABI and JNI (`SpeechVulkan`). Includes `core/patches/ggml-vulkan-mobile.patch` (mobile matrix-multiply and flash-attention shaders, GPU submit-work caps to avoid driver watchdogs, on-disk `VkPipelineCache`, Q8_0/F16/F32 shader pruning, optional low GPU priority), `core/patches/ggml-vulkan-mali.patch` (Arm Mali matrix-multiply, attention, and elementwise shaders), and `core/patches/ggml-vulkan-adreno.patch` (Qualcomm Adreno matrix-multiply and attention shaders). Built with pinned `Vulkan-Headers` and `SPIRV-Headers` from `core/models.json` and the Android NDK's bundled `glslc` (no external Vulkan SDK); links the system `libvulkan.so` without packaging it.
+  - `libroar_hexagon.so` (`arm64-v8a`, ~7.62 MB stripped / ~2.76 MB compressed) + `assets/dsp/libggml-htp-v75.so` — Zero-SDK Hexagon v75 NPU encoder + Vulkan GPU decoder + CPU + full `roar_*` C ABI and JNI (`SpeechHexagon`). Built from pinned upstream `llama.cpp` (`ggml-hexagon`), public `qualcomm/fastrpc` headers, clean-room DSP runtime shims (`core/hexagon/`), and upstream Apache-2.0 LLVM. Loaded lazily only on supported Hexagon v75 devices; the DSP library is unpacked and SHA-256 verified into app private storage on first load. No proprietary Qualcomm SDK or runtime is linked or packaged.
   - Every library is checked by `core/cmake/check-imports.cmake` and `scripts/verify-aar.sh` for 16 KB page alignment, exact `DT_NEEDED`, exact symbol exports, zero forbidden imports (`fork`/`exec`/`prctl`/`dlopen`/`system`), and zero build-machine path leaks.
 - **Transcribe while talking** (`core/src/audio/`, `Session.kt`, `Recorder.kt`):
   - The causal 50 ms chunker (`roar_chunker`) cuts at natural pauses (>= 350 ms below adaptive noise floor after 12 s) or 30 s lowest-energy safety valve (with 1 s overlap), while keeping a fixed speech threshold (RMS 0.004) for leading/trailing speech edge preservation.
@@ -136,7 +158,7 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
 
 ## Installation
 
-Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.2.0` as a version placeholder — substitute the tag you are installing):
+Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.2.1` as a version placeholder — substitute the tag you are installing):
 
 | Release file | Audience |
 |---|---|
@@ -149,7 +171,7 @@ Roar is **not** published on the npm registry or Maven Central. Prebuilt release
 Verify downloaded release files against `SHA256SUMS.txt` before installing:
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
@@ -159,10 +181,10 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 ### 1. Install from the prebuilt release tarball (recommended)
 
-Download and verify `roar-v0.2.0.tgz` (or install directly from its release URL):
+Download and verify `roar-v0.2.1.tgz` (or install directly from its release URL):
 
 ```sh
-npm install https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-v0.2.0.tgz
+npm install https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-v0.2.1.tgz
 ```
 
 Or pin it in `package.json`:
@@ -170,7 +192,7 @@ Or pin it in `package.json`:
 ```json
 {
   "dependencies": {
-    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-v0.2.0.tgz"
+    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-v0.2.1.tgz"
   }
 }
 ```
@@ -218,10 +240,10 @@ In prebuilt mode, **Roar itself needs no Android NDK, CMake, or LLVM Hexagon too
 
 ### 2. Local checkout with prebuilt native libraries (`roarPrebuiltDir`)
 
-If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's C++ and Hexagon DSP code by extracting `roar-native-android-v0.2.0.tar.gz` into a directory and pointing Gradle at it:
+If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's C++ and Hexagon DSP code by extracting `roar-native-android-v0.2.1.tar.gz` into a directory and pointing Gradle at it:
 
 ```sh
-mkdir -p roar-native && tar xzf roar-native-android-v0.2.0.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.2.1.tar.gz -C roar-native
 export ROAR_PREBUILT_DIR="$PWD/roar-native"
 # or pass -ProarPrebuiltDir=/path/to/roar-native to Gradle
 ```
@@ -271,7 +293,7 @@ Gradle looks for the toolchain root (the directory containing `bin/clang`) in th
 2. Environment variable `ROAR_HEXAGON_TOOLCHAIN=/path/to/llvm-hmx/build`
 3. Default path `<roar>/.local/toolchain/llvm-hmx/build` (for work inside this repository when `build-hexagon-toolchain.sh` is run with no arguments)
 
-**Without the toolchain (source builds):** Gradle sync, JVM tests, and `x86_64`-only emulator builds work normally without LLVM. An `arm64-v8a` source build fails fast before CMake with instructions to either run `scripts/build-hexagon-toolchain.sh` or opt out with `-ProarHexagon=false` (or `{ "hexagon": false }` in the Expo plugin) for a CPU + Vulkan + OpenCL-only build. Android Vulkan shaders compile with the Android NDK's bundled `glslc`; no external Vulkan SDK is needed. Optional `-ProarVulkanHeadersLocal=<archive>` and `-ProarSpirvHeadersLocal=<archive>` Gradle properties allow offline source builds using local copies of the pinned Khronos header archives.
+**Without the toolchain (source builds):** Gradle sync, JVM tests, and `x86_64`-only emulator builds work normally without LLVM. An `arm64-v8a` source build fails fast before CMake with instructions to either run `scripts/build-hexagon-toolchain.sh` or opt out with `-ProarHexagon=false` (or `{ "hexagon": false }` in the Expo plugin) for a CPU + Vulkan-only build. Android Vulkan shaders compile with the Android NDK's bundled `glslc`; no external Vulkan SDK is needed. Optional `-ProarVulkanHeadersLocal=<archive>` and `-ProarSpirvHeadersLocal=<archive>` Gradle properties allow offline source builds using local copies of the pinned Khronos header archives.
 
 ### Verifying your release APK
 
@@ -287,13 +309,13 @@ node_modules/roar/scripts/release-apk-check.sh --no-hexagon android/app/build/ou
 
 ### Option A: Local Maven repository (`-maven.zip`, recommended)
 
-Download and verify `roar-android-v0.2.0-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
+Download and verify `roar-android-v0.2.1-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-android-v0.2.0-maven.zip
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-android-v0.2.1-maven.zip
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-unzip -q roar-android-v0.2.0-maven.zip -d roar-maven
+unzip -q roar-android-v0.2.1-maven.zip -d roar-maven
 ```
 
 ```groovy
@@ -312,13 +334,13 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation "dev.azaeldrm.roar:roar-android:0.2.0"
+  implementation "dev.azaeldrm.roar:roar-android:0.2.1"
 }
 ```
 
 ### Option B: Standalone `.aar`
 
-Download and verify `roar-android-v0.2.0.aar`, copy it to `app/libs/`, and depend on it directly:
+Download and verify `roar-android-v0.2.1.aar`, copy it to `app/libs/`, and depend on it directly:
 
 ```groovy
 // app/build.gradle
@@ -327,7 +349,7 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation files("libs/roar-android-v0.2.0.aar")
+  implementation files("libs/roar-android-v0.2.1.aar")
 }
 ```
 
@@ -349,7 +371,7 @@ dependencies {
 }
 ```
 
-The AAR declares `<uses-native-library>` for `libOpenCL.so` and `libcdsprpc.so` (`required="false"`), ships its R8/ProGuard keep rules, and bundles `LICENSE`, `NOTICE`, and `LICENSES.md` under `META-INF/roar/`. The host app declares `android.permission.INTERNET` for model downloads and requests `RECORD_AUDIO` before calling `start()`.
+The AAR declares `<uses-native-library>` for `libcdsprpc.so` (`required="false"`), ships its R8/ProGuard keep rules, and bundles `LICENSE`, `NOTICE`, and `LICENSES.md` under `META-INF/roar/`. The host app declares `android.permission.INTERNET` for model downloads and requests `RECORD_AUDIO` before calling `start()`.
 
 ```kotlin
 val roar = Roar(context)
@@ -383,7 +405,7 @@ roar.stop(object : Roar.Callback {
 roar.unregisterModel("my-whisper")
 ```
 
-Properties and methods on `Roar`: `npuSupported`, `vulkanSupported`, `gpuSupported` (OpenCL GPU usable), `models` (built-in catalog IDs), `registeredModels`, `registerModel(model)`, `unregisterModel(id)`, `setModelMirror(id, url?)`, `downloadModel(model, mobileData = false, url = null, sha256 = null)`, `modelState(model)`, `deleteModel(model)`, `load(model, callback)`, `unload(callback)`, `transcribe(model, samples, hints?, language?, callback)`, `transcribeFile(model, wavPath, hints?, callback)`, `start(model, hints?)`, `stop(callback)`, `cancel()`, `close()`.
+Properties and methods on `Roar`: `npuSupported`, `vulkanSupported`, `gpuSupported` (the same as `vulkanSupported`), `models` (built-in catalog IDs), `registeredModels`, `registerModel(model)`, `unregisterModel(id)`, `setModelMirror(id, url?)`, `downloadModel(model, mobileData = false, url = null, sha256 = null)`, `modelState(model)`, `deleteModel(model)`, `load(model, callback)`, `unload(callback)`, `transcribe(model, samples, hints?, language?, callback)`, `transcribeFile(model, wavPath, hints?, callback)`, `start(model, hints?)`, `stop(callback)`, `cancel()`, `close()`.
 
 ### In-memory transcription, preload, and explicit unload
 
@@ -420,21 +442,20 @@ roar.unload(object : Roar.UnloadCallback {
 
 ### Prebuilt Android native tarball
 
-Download, verify, and extract `roar-native-android-v0.2.0.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
+Download, verify, and extract `roar-native-android-v0.2.1.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-native-android-v0.2.0.tar.gz
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-native-android-v0.2.1.tar.gz
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-mkdir -p roar-native && tar xzf roar-native-android-v0.2.0.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.2.1.tar.gz -C roar-native
 ```
 
 On Android, three libraries export the full `roar_*` C ABI from `include/roar.h` (each bound with `-Wl,-Bsymbolic`). **Link exactly ONE of them** into your binary:
 
 - `lib/<abi>/libroar.so` (`arm64-v8a`, `x86_64`): CPU engine (needs only standard Android NDK libraries).
 - `lib/arm64-v8a/libroar_vulkan.so`: Vulkan GPU + CPU engine (links system `libvulkan.so`; never package `libvulkan.so`).
-- `lib/arm64-v8a/libroar_hexagon.so`: Hexagon v75 NPU + Vulkan GPU + CPU engine, no OpenCL (links system `libvulkan.so` and device `libcdsprpc.so`; declare `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, unpack `dsp/libggml-htp-v75.so` outside `jniLibs/`, and pass its folder in `ep.dsp_lib_dir`).
-- `lib/arm64-v8a/libroar_opencl.so` exports only JNI symbols (`SpeechOpencl`) for the Kotlin/Android library.
+- `lib/arm64-v8a/libroar_hexagon.so`: Hexagon v75 NPU + Vulkan GPU + CPU engine (links system `libvulkan.so` and device `libcdsprpc.so`; declare `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, unpack `dsp/libggml-htp-v75.so` outside `jniLibs/`, and pass its folder in `ep.dsp_lib_dir`).
 
 ```sh
 "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" \
@@ -566,7 +587,7 @@ const text = await recorder.stop();
 off();
 ```
 
-`ModelId` remains the closed union of the four catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` keeps its v0.1.0 meaning (OpenCL GPU usable for `whisper`).
+`ModelId` remains the closed union of the four catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` returns the same, because Vulkan is the only GPU backend.
 
 ### Subpath Exports
 
@@ -614,9 +635,19 @@ Hexagon backend details live in [`core/hexagon/README.md`](core/hexagon/README.m
 
 ## Releasing (Maintainers)
 
-1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. A Go release also needs the tag `bindings/go/v<version>`.
+1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The connector READMEs and `site/index.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
-3. Push a semver tag (for example `git tag v0.2.0 && git push origin v0.2.0`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
+3. Push a semver tag (for example `git tag v0.2.1 && git push origin v0.2.1`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
+
+## Migrating from 0.2.0 to 0.2.1
+
+- **OpenCL is gone, and Vulkan is the only GPU backend.** `arm64-v8a` builds package three native libraries instead of four: `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` (the first two with `-ProarHexagon=false`). Remove any packaging rule for `libroar_opencl.so`; `scripts/verify-aar.sh` and `scripts/release-apk-check.sh` reject it. The AAR no longer declares `libOpenCL.so`.
+- **`whisper` runs on Vulkan without an NPU**, on every GPU that Roar uses Vulkan on, then on the CPU.
+- **`gpuSupported` now equals `vulkanSupported`.** It used to mean that OpenCL was usable, so it can change on some phones: true on a supported Arm Mali, false on an Adreno without Vulkan 1.2 or after Vulkan fails.
+- **`recommendedModel()` picks `nano` on every phone without a supported NPU.** Before, it picked `whisper` when OpenCL was usable. Whisper Large-v3-Turbo still runs on the GPU there, but takes seconds for a short clip; choose it yourself if you want its accuracy. The `gpu` option is still accepted and no longer changes the result.
+- **Custom models:** `gpu: "opencl"` is deprecated and runs on Vulkan.
+- **C ABI (`ROAR_ABI_VERSION` stays `2`):** `ROAR_BACKEND_OPENCL` keeps its value but is deprecated; loading with it returns `ROAR_ERR_BACKEND`. Use `ROAR_BACKEND_VULKAN`. The built-in `whisper` model reports `ROAR_BACKEND_VULKAN` in `gpu_backend`.
+- **Gradle:** `-ProarOpenclHeadersLocal` and `-ProarOpenclIcdLocal` no longer do anything.
 
 ## Migrating from 0.1.0 to 0.2.0
 

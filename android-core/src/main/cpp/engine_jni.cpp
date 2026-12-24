@@ -119,8 +119,6 @@ jlong open_engine(JNIEnv *env, jstring file, jint threads) {
     params.model_path = path;
 #ifdef ROAR_JNI_VULKAN
     params.backend = ROAR_BACKEND_VULKAN;
-#elif defined(ROAR_JNI_GPU)
-    params.backend = ROAR_BACKEND_OPENCL;
 #else
     params.backend = ROAR_BACKEND_CPU;
 #endif

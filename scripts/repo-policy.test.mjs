@@ -25,6 +25,16 @@ function listRepoFiles() {
     .filter((f) => f && existsSync(join(root, f)));
 }
 
+function listTrackedFiles() {
+  return execFileSync("git", ["ls-files", "-z"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 1 << 26,
+  })
+    .split("\0")
+    .filter((f) => f && existsSync(join(root, f)));
+}
+
 test("nothing private or generated is tracked in git", () => {
   const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
     .split("\0")
@@ -93,6 +103,46 @@ test("no repo file mentions QNN, ONNX Runtime, roar_npu, or Qualcomm AI Hub", ()
   );
 });
 
+test("no tracked source outside the allowlist mentions retired OpenCL identifiers", () => {
+  // Allowlist: release/packaging verification scripts & tests that actively reject
+  // retired OpenCL artifacts, this policy test, and README.md upgrade notes.
+  const allowlist = new Set([
+    "scripts/release-apk-check.sh",
+    "scripts/release-apk-check.test.mjs",
+    "scripts/verify-aar.sh",
+    "scripts/verify-aar.test.mjs",
+    "scripts/package-release.sh",
+    "scripts/package-release.test.mjs",
+    "scripts/repo-policy.test.mjs",
+    "README.md",
+  ]);
+  const forbidden = [
+    [/libroar_opencl/i, "libroar_opencl"],
+    [/SpeechOpencl/i, "SpeechOpencl"],
+    [/ROAR_OPENCL/i, "ROAR_OPENCL"],
+    [/GGML_OPENCL/i, "GGML_OPENCL"],
+  ];
+  const violations = [];
+  for (const rel of listTrackedFiles()) {
+    if (allowlist.has(rel) || rel.endsWith(".jar")) continue;
+    const buf = readFileSync(join(root, rel));
+    if (buf.includes(0)) continue;
+    const text = buf.toString("utf8");
+    for (const [re, label] of forbidden) {
+      const m = re.exec(text);
+      if (m) {
+        violations.push(`${rel}: retired ${label} reference ("${m[0]}")`);
+        break;
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Retired OpenCL references found in tracked files:\n${violations.join("\n")}`,
+  );
+});
+
 test("only core/models.json, generated files, docs, notices, and release-apk-check.sh spell pinned hashes or sizes", () => {
   const catalog = readCatalog();
   const allowed = new Set([
@@ -113,10 +163,6 @@ test("only core/models.json, generated files, docs, notices, and release-apk-che
   const hashes = new Set([
     catalog.engine.sha256,
     catalog.engine.commit,
-    catalog.openclHeaders.sha256,
-    catalog.openclHeaders.commit,
-    catalog.openclIcdLoader.sha256,
-    catalog.openclIcdLoader.commit,
     catalog.vulkanHeaders.sha256,
     catalog.vulkanHeaders.commit,
     catalog.spirvHeaders.sha256,
@@ -188,8 +234,6 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
 
   for (const [label, commit] of [
     ["engine", catalog.engine.commit],
-    ["openclHeaders", catalog.openclHeaders.commit],
-    ["openclIcdLoader", catalog.openclIcdLoader.commit],
     ["vulkanHeaders", catalog.vulkanHeaders.commit],
     ["spirvHeaders", catalog.spirvHeaders.commit],
     ["llamaCpp", catalog.llamaCpp.commit],
@@ -257,7 +301,7 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
 
   assert.ok(readme.includes("scripts/build-hexagon-toolchain.sh"), "README.md must document scripts/build-hexagon-toolchain.sh");
   assert.ok(readme.includes("roarHexagon"), "README.md must document the roarHexagon opt-out property");
-  assert.ok(readme.includes("libroar_vulkan.so"), "README.md must document libroar_vulkan.so in the four-library layout");
+  assert.ok(readme.includes("libroar_vulkan.so"), "README.md must document libroar_vulkan.so in the three-library layout");
   assert.ok(readme.includes("Vulkan-Headers"), "README.md must mention pinned Vulkan-Headers");
   assert.ok(readme.includes("SPIRV-Headers"), "README.md must mention pinned SPIRV-Headers");
 });
@@ -437,16 +481,18 @@ test("package.json exports, scripts, Expo plugin, and release-apk-check.sh satis
   assert.match(apkCheck, /\$2 == "Stored"/, "release-apk-check.sh must reject uncompressed native libraries");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar.so"), "release-apk-check.sh must require libroar.so");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_vulkan.so"), "release-apk-check.sh must require libroar_vulkan.so");
-  assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_opencl.so"), "release-apk-check.sh must require libroar_opencl.so");
+  assert.ok(!apkCheck.includes("lib/arm64-v8a/libroar_opencl.so"), "release-apk-check.sh must not require retired libroar_opencl.so");
+  assert.ok(apkCheck.includes("libroar_opencl"), "release-apk-check.sh must reject retired libroar_opencl.so");
   assert.ok(apkCheck.includes("lib/arm64-v8a/libroar_hexagon.so"), "release-apk-check.sh must require libroar_hexagon.so");
   assert.ok(apkCheck.includes("libvulkan.so"), "release-apk-check.sh must forbid packaging libvulkan.so");
   assert.ok(apkCheck.includes("assets/dsp/libggml-htp-v75.so"), "release-apk-check.sh must require assets/dsp/libggml-htp-v75.so");
   assert.ok(apkCheck.includes("--no-hexagon"), "release-apk-check.sh must support --no-hexagon");
 
   const nativeGradle = read("android-core/gradle/roar-native.gradle");
-  for (const lib of ["libroar.so", "libroar_vulkan.so", "libroar_opencl.so", "libroar_hexagon.so"]) {
-    assert.ok(nativeGradle.includes(lib), `roar-native.gradle must include ${lib} in the four-library layout`);
+  for (const lib of ["libroar.so", "libroar_vulkan.so", "libroar_hexagon.so"]) {
+    assert.ok(nativeGradle.includes(lib), `roar-native.gradle must include ${lib} in the three-library layout`);
   }
+  assert.ok(!nativeGradle.includes("libroar_opencl.so"), "roar-native.gradle must not include retired libroar_opencl.so");
   assert.ok(nativeGradle.includes("ROAR_VULKAN_HEADERS_LOCAL"), "roar-native.gradle must forward ROAR_VULKAN_HEADERS_LOCAL");
   assert.ok(nativeGradle.includes("ROAR_SPIRV_HEADERS_LOCAL"), "roar-native.gradle must forward ROAR_SPIRV_HEADERS_LOCAL");
 
@@ -491,6 +537,7 @@ test("npm pack list includes every file a consumer build needs and no build, tes
     "core/patches/transcribe-whisper-fallback.patch",
     "core/patches/ggml-vulkan-mobile.patch",
     "core/patches/ggml-vulkan-mali.patch",
+    "core/patches/ggml-vulkan-adreno.patch",
     "core/patches/ggml-hexagon-host.patch",
     "core/patches/ggml-hexagon-dsp.patch",
     "core/hexagon/README.md",
@@ -536,6 +583,10 @@ test("npm pack list includes every file a consumer build needs and no build, tes
   assert.ok(
     read("core/cmake/transcribe.cmake").includes("ggml-vulkan-mali.patch"),
     "core/cmake/transcribe.cmake must apply ggml-vulkan-mali.patch",
+  );
+  assert.ok(
+    read("core/cmake/transcribe.cmake").includes("ggml-vulkan-adreno.patch"),
+    "core/cmake/transcribe.cmake must apply ggml-vulkan-adreno.patch",
   );
   assert.ok(paths.some((p) => /^android-core\/src\/main\/cpp\/.*\.cpp$/.test(p)), "npm pack must include android-core JNI C++ sources");
   assert.ok(paths.some((p) => /^android-core\/src\/main\/java\/.*\.kt$/.test(p)), "npm pack must include android-core Kotlin sources");

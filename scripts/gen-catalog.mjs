@@ -62,7 +62,7 @@ export function validateCatalog(data) {
   assertHttpsUrl(data.engine.url, "engine.url");
   assertPattern(data.engine.sha256, SHA256_RE, "a 64-char lowercase hex sha256", "engine.sha256");
 
-  for (const key of ["openclHeaders", "openclIcdLoader", "vulkanHeaders", "spirvHeaders", "llamaCpp", "fastrpc"]) {
+  for (const key of ["vulkanHeaders", "spirvHeaders", "llamaCpp", "fastrpc"]) {
     assertObject(data[key], key);
     assertPattern(data[key].commit, COMMIT_RE, "a 40-char lowercase hex commit", `${key}.commit`);
     assertHttpsUrl(data[key].url, `${key}.url`);
@@ -93,7 +93,7 @@ export function validateCatalog(data) {
     assertPattern(f.sha256, SHA256_RE, "a 64-char lowercase hex sha256", `${p}.sha256`);
 
     assertHttpsUrl(f.url, `${p}.url`);
-    if (f.gpu !== "vulkan" && f.gpu !== "opencl") fail(`${p}.gpu must be "vulkan" or "opencl"`);
+    if (f.gpu !== "vulkan") fail(`${p}.gpu must be "vulkan"`);
     assertBoolean(f.hints, `${p}.hints`);
     assertBoolean(f.strict, `${p}.strict`);
     if (f.npuDecoder !== undefined && f.npuDecoder !== "cpu" && f.npuDecoder !== "vulkan") {
@@ -156,7 +156,7 @@ function renderCatalogKt(data) {
     "internal enum class NpuDecoder { CPU, VULKAN }",
     "",
     "/** GPU engine a model runs on where there is no NPU. */",
-    "internal enum class GpuBackend { VULKAN, OPENCL }",
+    "internal enum class GpuBackend { VULKAN }",
     "",
     "internal object Catalog {",
     "  data class File(",

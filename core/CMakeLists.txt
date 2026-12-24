@@ -6,7 +6,7 @@ project(roar_core LANGUAGES C CXX)
 #   roar_core   the above plus the speech engine (transcribe.cpp): everything in include/roar.h
 #   roar        the same as a shared library that exports only the C ABI
 # Android builds its native libraries in android-core/src/main/cpp: libroar.so, libroar_vulkan.so, and
-# libroar_hexagon.so export JNI plus the roar_* C ABI; libroar_opencl.so links roar_audio hidden (JNI only).
+# libroar_hexagon.so, each exporting JNI plus the roar_* C ABI.
 option(ROAR_BUILD_ENGINE "Build transcribe.cpp and roar_core" ${PROJECT_IS_TOP_LEVEL})
 option(ROAR_BUILD_TESTS "Build the C++ tests" ${PROJECT_IS_TOP_LEVEL})
 option(ROAR_BUILD_JVM "Build the JNI bridge for this computer, for the Kotlin tests" OFF)

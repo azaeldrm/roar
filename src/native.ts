@@ -7,8 +7,7 @@ import { clearRegisteredModels } from "./registry";
  * Cohere Transcribe 2.0 (2B), all through transcribe.cpp (`Catalog.kt`).
  *
  * Hardware routing: Hexagon NPU encoder + Vulkan GPU decoder for all four when an NPU is available; without an NPU,
- * Vulkan GPU for Nano, Cohere 2B, and Whisper small, and OpenCL GPU for Whisper large-v3-turbo
- * (Vulkan on a supported Arm Mali); CPU last.
+ * Vulkan GPU for all four; CPU last.
  */
 export type ModelId = "whisper" | "whisperSmall" | "nano" | "cohere2b";
 
@@ -21,7 +20,7 @@ export type AnyModelId = ModelId | CustomModelId;
 /** Model architecture family supported by Roar's engine. */
 export type ModelFamily = "whisper" | "cohere";
 
-/** Preferred non-NPU GPU backend for a custom model. */
+/** Preferred non-NPU GPU backend for a custom model. `"opencl"` is deprecated and means `"vulkan"`. */
 export type ModelGpuBackend = "vulkan" | "opencl" | "none";
 
 type CustomModelBase<M extends CustomModelId = CustomModelId> = {
@@ -146,9 +145,9 @@ export type TranscribeFileResult = {
 type Native = {
   /** Whether this phone has a supported Hexagon v75 NPU (Snapdragon 8 Gen 3 / SM8650, arm64) and the packaged DSP library. */
   npuSupported(): boolean;
-  /** Whether the OpenCL GPU engine is usable on this phone (Adreno or Intel OpenCL, used by Whisper large-v3-turbo when no NPU is available). */
+  /** Whether this phone can run speech on its GPU. Vulkan is the only GPU backend, so this is the same as `vulkanSupported()`. */
   gpuSupported(): boolean;
-  /** Whether the Vulkan GPU engine is usable on this phone (used for the NPU decoder on all models, and without an NPU for Nano, Cohere 2B, and Whisper small, plus Whisper large-v3-turbo on a supported Arm Mali). */
+  /** Whether the Vulkan GPU engine is usable on this phone (used by every model: as the decoder beside the NPU, or alone without an NPU). */
   vulkanSupported(): boolean;
   /** Registers a custom speech model in memory for the life of this Roar instance and returns its current state. */
   registerModel(model: CustomModel): ModelState<AnyModelId>;

@@ -22,7 +22,7 @@ class ModelPinTest {
     assertEquals(Catalog.whisper.size, pin.size)
     assertEquals(64, pin.sha256.length)
     assertEquals(886, pin.megabytes)
-    assertEquals(GpuBackend.OPENCL, pin.gpu)
+    assertEquals(GpuBackend.VULKAN, pin.gpu)
     assertTrue(pin.prompt)
     assertFalse(pin.strict)
     assertEquals(NpuDecoder.VULKAN, pin.npuDecoder)
@@ -79,17 +79,15 @@ class ModelPinTest {
     assertFalse(ModelPin.npuSupported(listOf("x86_64"), "SM8650", "pineapple"))
   }
 
-  @Test fun onlyQualcommAndIntelGpusCanRunGgmlsOpenclKernels() {
-    assertTrue(ModelPin.gpuSupported("Qualcomm"))
-    assertTrue(ModelPin.gpuSupported(" qualcomm "))
-    assertTrue(ModelPin.gpuSupported("Qualcomm Technologies, Inc."))
-    assertTrue(ModelPin.gpuSupported("QTI"))
-    assertTrue(ModelPin.gpuSupported("Intel"))
-    assertTrue(ModelPin.gpuSupported("Intel Corporation"))
-    assertFalse(ModelPin.gpuSupported("MediaTek"))
-    assertFalse(ModelPin.gpuSupported("Mali"))
-    assertFalse(ModelPin.gpuSupported(""))
-    assertFalse(ModelPin.gpuSupported(null))
+  @Test fun onlyPhonesThatCannotHaveAMaliSkipTheGpuProbe() {
+    for (maker in listOf("Qualcomm", " qualcomm ", "Qualcomm Technologies, Inc.", "QTI", "Intel", "Intel Corporation")) {
+      assertTrue(maker, ModelPin.hasOwnGpu(maker, npu = false))
+    }
+    for (maker in listOf("MediaTek", "Mali", "", null)) {
+      assertFalse("$maker", ModelPin.hasOwnGpu(maker, npu = false))
+    }
+    // The NPU only exists on a Snapdragon, whatever its manufacturer name says.
+    assertTrue(ModelPin.hasOwnGpu(null, npu = true))
   }
 
   @Test fun vulkanTierGatesMaliByItsShadersAndOtherGpusByVulkan12() {
@@ -138,14 +136,6 @@ class ModelPinTest {
     assertEquals(VulkanGpu(0x13b5, true, 16, false, true, false), VulkanGpu.of(intArrayOf(0x13b5, 16, 0b0101)))
     assertEquals(null, VulkanGpu.of(null))
     assertEquals(null, VulkanGpu.of(intArrayOf(1, 2)))
-  }
-
-  @Test fun anNpuCapablePhoneNeedsTheGpuEngineEvenWhenItsManufacturerNameIsUnknown() {
-    assertTrue(ModelPin.gpuEngineUsable("QTI", npu = true))
-    assertTrue(ModelPin.gpuEngineUsable(null, npu = true))
-    assertTrue(ModelPin.gpuEngineUsable("Qualcomm Technologies, Inc.", npu = false))
-    assertFalse(ModelPin.gpuEngineUsable("MediaTek", npu = false))
-    assertFalse(ModelPin.gpuEngineUsable(null, npu = false))
   }
 
   @Test fun installedFileNamesMatchExpectedHashPrefixes() {
@@ -208,38 +198,13 @@ class ModelPinTest {
   }
 
   @Test fun aRecordingIsCutEarlyUnlessItsEncoderRunsOnTheCpu() {
-    // NPU phone (with or without Vulkan): all four catalog models encode on NPU.
     for (m in ModelPin.all) {
-      assertFalse(ModelPin.encodesOnCpu(m, openclUsable = true, npuUsable = true, vulkanUsable = true))
-      assertFalse(ModelPin.encodesOnCpu(m, openclUsable = false, npuUsable = true, vulkanUsable = false))
-    }
-
-    // Adreno without NPU, Vulkan usable: whisper encodes on OpenCL, others on Vulkan.
-    for (m in ModelPin.all) {
-      assertFalse(ModelPin.encodesOnCpu(m, openclUsable = true, npuUsable = false, vulkanUsable = true))
-    }
-
-    // Adreno without NPU, Vulkan broken: whisper stays on OpenCL, others move to CPU.
-    assertFalse(ModelPin.encodesOnCpu(ModelPin.whisper, openclUsable = true, npuUsable = false, vulkanUsable = false))
-    assertTrue(ModelPin.encodesOnCpu(ModelPin.whisperSmall, openclUsable = true, npuUsable = false, vulkanUsable = false))
-    assertTrue(ModelPin.encodesOnCpu(ModelPin.nano, openclUsable = true, npuUsable = false, vulkanUsable = false))
-    assertTrue(ModelPin.encodesOnCpu(ModelPin.cohere2b, openclUsable = true, npuUsable = false, vulkanUsable = false))
-
-    // Mali with roar's shaders: everything encodes on Vulkan.
-    for (m in ModelPin.all) {
-      assertFalse(ModelPin.encodesOnCpu(m, openclUsable = false, npuUsable = false, vulkanUsable = true, maliShaders = true))
-      assertTrue(ModelPin.encodesOnCpu(m, openclUsable = false, npuUsable = false, vulkanUsable = false, maliShaders = true))
-    }
-
-    // Another GPU with Vulkan 1.2 and no OpenCL: whisper turbo encodes on the CPU; others encode on Vulkan.
-    assertTrue(ModelPin.encodesOnCpu(ModelPin.whisper, openclUsable = false, npuUsable = false, vulkanUsable = true))
-    assertFalse(ModelPin.encodesOnCpu(ModelPin.whisperSmall, openclUsable = false, npuUsable = false, vulkanUsable = true))
-    assertFalse(ModelPin.encodesOnCpu(ModelPin.nano, openclUsable = false, npuUsable = false, vulkanUsable = true))
-    assertFalse(ModelPin.encodesOnCpu(ModelPin.cohere2b, openclUsable = false, npuUsable = false, vulkanUsable = true))
-
-    // Mali with Vulkan broken / no Vulkan: everything encodes on CPU.
-    for (m in ModelPin.all) {
-      assertTrue(ModelPin.encodesOnCpu(m, openclUsable = false, npuUsable = false, vulkanUsable = false))
+      // NPU phone, with or without Vulkan: encodes on the NPU.
+      assertFalse(ModelPin.encodesOnCpu(m, npuUsable = true, vulkanUsable = true))
+      assertFalse(ModelPin.encodesOnCpu(m, npuUsable = true, vulkanUsable = false))
+      // Without an NPU: on the GPU where Vulkan works, else on the CPU.
+      assertFalse(ModelPin.encodesOnCpu(m, npuUsable = false, vulkanUsable = true))
+      assertTrue(ModelPin.encodesOnCpu(m, npuUsable = false, vulkanUsable = false))
     }
   }
 

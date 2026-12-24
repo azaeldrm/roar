@@ -12,7 +12,7 @@
     0,
     1,
     ROAR_BACKEND_GPU,
-    ROAR_BACKEND_OPENCL,
+    ROAR_BACKEND_VULKAN,
 },
 {
     sizeof(roar_model_info),

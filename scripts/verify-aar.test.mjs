@@ -260,7 +260,6 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 const VALID_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <application>
-    <uses-native-library android:name="libOpenCL.so" android:required="false" />
     <uses-native-library android:name="libcdsprpc.so" android:required="false" />
   </application>
 </manifest>
@@ -270,7 +269,6 @@ const VALID_PROGUARD = `
 -keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }
--keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }
 -keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }
 `;
 
@@ -291,7 +289,6 @@ function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
     "Java_dev_azaeldrm_roar_SpeechVulkan_load",
     "Java_dev_azaeldrm_roar_SpeechVulkan_free",
   ];
-  const openclSyms = ["Java_dev_azaeldrm_roar_SpeechOpencl_load"];
   const hexSyms = [
     ...ROAR_FUNCS,
     "Java_dev_azaeldrm_roar_SpeechHexagon_load",
@@ -312,10 +309,6 @@ function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
     {
       name: "jni/arm64-v8a/libroar_vulkan.so",
       data: makeElf64({ eMachine: 183, dtNeeded: ["libvulkan.so", "liblog.so"], exportedSyms: vulkanSyms, stripSections }),
-    },
-    {
-      name: "jni/arm64-v8a/libroar_opencl.so",
-      data: makeElf64({ eMachine: 183, dtNeeded: ["libOpenCL.so", "liblog.so"], exportedSyms: openclSyms, stripSections }),
     },
     {
       name: "jni/x86_64/libroar.so",
@@ -449,13 +442,32 @@ test("rejects leaked driver stubs, DSP binaries, and libc++_shared.so under jni/
   assert.match(rVulkanAnywhere.stderr, /Leaked driver stub library in AAR: assets\/libvulkan\.so/);
 });
 
+test("rejects retired libroar_opencl.so under any ABI in default and --no-hexagon modes", () => {
+  for (const leaked of [
+    "jni/arm64-v8a/libroar_opencl.so",
+    "jni/x86_64/libroar_opencl.so",
+    "jni/armeabi-v7a/libroar_opencl.so",
+    "assets/libroar_opencl.so",
+  ]) {
+    const rDefault = runVerify([...defaultAarEntries(), { name: leaked, data: makeElf64() }]);
+    assert.notEqual(rDefault.status, 0, `expected failure for ${leaked}`);
+    assert.match(rDefault.stderr, /Retired OpenCL library libroar_opencl\.so/);
+
+    const rNoHex = runVerify([...defaultAarEntries({ hexagon: false }), { name: leaked, data: makeElf64() }], {
+      args: ["--no-hexagon"],
+    });
+    assert.notEqual(rNoHex.status, 0, `expected --no-hexagon failure for ${leaked}`);
+    assert.match(rNoHex.stderr, /Retired OpenCL library libroar_opencl\.so/);
+  }
+});
+
 test("rejects unsupported ABIs, ELF32 binaries under jni/, and wrong e_machine", () => {
   const rAbi = runVerify([...defaultAarEntries(), { name: "jni/armeabi-v7a/libroar.so", data: makeElf64() }]);
   assert.notEqual(rAbi.status, 0);
   assert.match(rAbi.stderr, /Unsupported ABI/);
 
   const rElf32 = runVerify(
-    defaultAarEntries().map((e) => (e.name === "jni/arm64-v8a/libroar_opencl.so" ? { ...e, data: makeHexagonElf(40) } : e)),
+    defaultAarEntries().map((e) => (e.name === "jni/arm64-v8a/libroar_vulkan.so" ? { ...e, data: makeHexagonElf(40) } : e)),
   );
   assert.notEqual(rElf32.status, 0);
   assert.match(rElf32.stderr, /Forbidden ELF32 binary under jni\//);
@@ -565,8 +577,27 @@ test("rejects manifest, proguard, and attribution violations", () => {
     ),
   );
   assert.notEqual(rManifest.status, 0);
-  assert.match(rManifest.stderr, /libOpenCL\.so/);
   assert.match(rManifest.stderr, /libcdsprpc\.so/);
+
+  const rManifestOpencl = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "AndroidManifest.xml"
+        ? {
+            ...e,
+            data: `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <uses-native-library android:name="libOpenCL.so" android:required="false" />
+    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+  </application>
+</manifest>
+`,
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rManifestOpencl.status, 0);
+  assert.match(rManifestOpencl.stderr, /must not declare retired.*libOpenCL\.so/);
 
   const rPg = runVerify(
     defaultAarEntries().map((e) =>
@@ -576,8 +607,20 @@ test("rejects manifest, proguard, and attribution violations", () => {
   assert.notEqual(rPg.status, 0);
   assert.match(rPg.stderr, /SpeechCpu/);
   assert.match(rPg.stderr, /SpeechVulkan/);
-  assert.match(rPg.stderr, /SpeechOpencl/);
   assert.match(rPg.stderr, /SpeechHexagon/);
+
+  const rPgStaleOpencl = runVerify(
+    defaultAarEntries().map((e) =>
+      e.name === "proguard.txt"
+        ? {
+            ...e,
+            data: `${VALID_PROGUARD}-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }\n`,
+          }
+        : e,
+    ),
+  );
+  assert.notEqual(rPgStaleOpencl.status, 0);
+  assert.match(rPgStaleOpencl.stderr, /must not keep retired dev\.azaeldrm\.roar\.SpeechOpencl/);
 
   const rEmptyNotice = runVerify(
     defaultAarEntries().map((e) =>
@@ -597,7 +640,7 @@ test("rejects manifest, proguard, and attribution violations", () => {
   assert.match(rEmptyNotice.stderr, /Empty attribution file in classes\.jar: META-INF\/roar\/NOTICE/);
 });
 
-test("enforces exact export rules for libroar.so, libroar_vulkan.so, libroar_hexagon.so, libroar_opencl.so, and non-empty header", () => {
+test("enforces exact export rules for libroar.so, libroar_vulkan.so, libroar_hexagon.so, and non-empty header", () => {
   // Missing one roar_* symbol from libroar.so, libroar_vulkan.so, and libroar_hexagon.so
   const missingSyms = [...ROAR_FUNCS.slice(1), "Java_dev_azaeldrm_roar_Core_abiVersion"];
   const rMissing = runVerify(
@@ -671,24 +714,6 @@ test("enforces exact export rules for libroar.so, libroar_vulkan.so, libroar_hex
   );
   assert.notEqual(rExtraHex.status, 0);
   assert.match(rExtraHex.stderr, /libroar_hexagon\.so: exports unexpected dynamic symbols.*ggml_internal_leak/);
-
-  // Non-JNI symbol (even roar_abi_version) in libroar_opencl.so is rejected
-  const rOpencl = runVerify(
-    defaultAarEntries().map((e) =>
-      e.name === "jni/arm64-v8a/libroar_opencl.so"
-        ? {
-            ...e,
-            data: makeElf64({
-              eMachine: 183,
-              dtNeeded: ["libOpenCL.so", "liblog.so"],
-              exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load", "roar_abi_version"],
-            }),
-          }
-        : e,
-    ),
-  );
-  assert.notEqual(rOpencl.status, 0);
-  assert.match(rOpencl.stderr, /libroar_opencl\.so: exports unexpected non-JNI dynamic symbols.*roar_abi_version/);
 
   // Header with only comments and typedefs -> zero prototypes parsed is an error
   const dir = mkdtempSync(join(tmpdir(), "roar-empty-hdr-"));

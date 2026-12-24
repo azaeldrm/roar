@@ -3,7 +3,7 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
   transcribe_model_load_params (behind struct_size).
 - src/transcribe-load-common.{h,cpp}: init_decoder_backend() and load_weights_split() place
   encoder weights on the primary device (e.g. Hexagon HTP) and "dec.*" weights on the decoder
-  device (CPU or OpenCL GPU), with TRANSCRIBE_DECODER_DEVICE env fallback.
+  device (CPU or Vulkan GPU), with TRANSCRIBE_DECODER_DEVICE env fallback.
 - src/arch/whisper/*, src/arch/cohere_v2/*: run decoder graphs, KV caches, and cross-KV on
   the decoder plan/scheduler when split, leaving single-backend runs unchanged.
 
@@ -684,7 +684,7 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
      // which HF/users mislabel): GGUF magic 0x46554747 is the canonical path,
 --- a/src/transcribe-load-common.cpp
 +++ b/src/transcribe-load-common.cpp
-@@ -24,6 +24,7 @@
+@@ -23,6 +23,7 @@
  #include "transcribe-path.h"
  
  #include <algorithm>
@@ -692,7 +692,7 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
  #include <cstdint>
  #include <cstdio>
  #include <cstdlib>
-@@ -769,6 +770,251 @@
+@@ -751,6 +752,212 @@
      return stream_tensor_data(path, gguf_data, ctx_meta, error_tag, &out);
  }
  
@@ -736,17 +736,7 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
 +        }
 +        return nullptr;
 +    }
-+    if (want == "gpu" || want == "opencl") {
-+        for (size_t i = 0; i < n; ++i) {
-+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-+            const auto         t = ggml_backend_dev_type(d);
-+            if ((t != GGML_BACKEND_DEVICE_TYPE_GPU && t != GGML_BACKEND_DEVICE_TYPE_IGPU) || is_hexagon_device(d)) {
-+                continue;
-+            }
-+            if (ascii_lower(ggml_backend_dev_name(d)).find("opencl") != std::string::npos) {
-+                return d;
-+            }
-+        }
++    if (want == "gpu") {
 +        for (size_t i = 0; i < n; ++i) {
 +            ggml_backend_dev_t d = ggml_backend_dev_get(i);
 +            const auto         t = ggml_backend_dev_type(d);
@@ -770,31 +760,6 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
 +        }
 +    }
 +    return nullptr;
-+}
-+
-+void promote_opencl_tensors(ggml_context * ctx_meta, bool enc_opencl, bool dec_opencl, const char * error_tag) {
-+    if (!enc_opencl && !dec_opencl) {
-+        return;
-+    }
-+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
-+        const bool embd = dec_opencl &&
-+                          (std::strcmp(t->name, "dec.token_embd.weight") == 0 ||
-+                           std::strcmp(t->name, "dec.embed.token.weight") == 0) &&
-+                          ggml_is_quantized(t->type);
-+        const bool conv = enc_opencl &&
-+                          (std::strcmp(t->name, "enc.conv.0.weight") == 0 ||
-+                           std::strcmp(t->name, "enc.conv.1.weight") == 0) &&
-+                          t->type == GGML_TYPE_F32;
-+        if (!embd && !conv) {
-+            continue;
-+        }
-+        t->type  = GGML_TYPE_F16;
-+        t->nb[0] = ggml_type_size(GGML_TYPE_F16);
-+        t->nb[1] = t->nb[0] * t->ne[0];
-+        t->nb[2] = t->nb[1] * t->ne[1];
-+        t->nb[3] = t->nb[2] * t->ne[2];
-+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: %s loaded as F16 for OpenCL", error_tag, t->name);
-+    }
 +}
 +
 +}  // namespace
@@ -891,10 +856,6 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
 +        return TRANSCRIBE_ERR_INVALID_ARG;
 +    }
 +
-+    const bool enc_opencl = std::strstr(ggml_backend_name(enc_plan.primary), "OpenCL") != nullptr;
-+    const bool dec_opencl = std::strstr(ggml_backend_name(dec_plan.primary), "OpenCL") != nullptr;
-+    promote_opencl_tensors(ctx_meta, enc_opencl, dec_opencl, error_tag);
-+
 +    std::vector<ggml_tensor *> enc_tensors;
 +    std::vector<ggml_tensor *> dec_tensors;
 +    size_t                     enc_bytes = 0, dec_bytes = 0;
@@ -962,12 +923,12 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
  
      MappedFile            file_;
      ggml_backend_buffer_t mapped_buffer_ = nullptr;
-@@ -210,6 +219,27 @@
+@@ -210,6 +219,26 @@
                                 const char *                         error_tag,
                                 WeightStorage &                      out);
  
 +// Optional decoder backend from params->decoder_device / params->decoder_backend,
-+// or the TRANSCRIBE_DECODER_DEVICE env var ("cpu", "gpu"/"opencl", "hexagon", or a device name/substring).
++// or the TRANSCRIBE_DECODER_DEVICE env var ("cpu", "gpu", "hexagon", or a device name/substring).
 +// Leaves dec_plan empty when unset or matching enc_plan.primary.
 +transcribe_status init_decoder_backend(const BackendPlan &                  enc_plan,
 +                                       const transcribe_model_load_params * params,
@@ -975,8 +936,7 @@ Split encoder/decoder backend placement for Whisper and Cohere Transcribe 2 (roa
 +                                       BackendPlan &                        dec_plan);
 +
 +// Like load_weights, but when dec_plan.primary != nullptr places every "dec.*" tensor on
-+// dec_plan.primary (dec_out) and all other tensors on enc_plan.primary (enc_out), applying
-+// OpenCL F16 promotions per component.
++// dec_plan.primary (dec_out) and all other tensors on enc_plan.primary (enc_out).
 +transcribe_status load_weights_split(const std::string &                  path,
 +                                     const gguf_context *                 gguf_data,
 +                                     ggml_context *                       ctx_meta,

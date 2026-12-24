@@ -198,7 +198,7 @@ function parseRoarHeaderFuncs() {
 const ROAR_FUNCS = parseRoarHeaderFuncs();
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 
-function makeSyntheticAar({ valid = true } = {}) {
+function makeSyntheticAar({ valid = true, includeOpencl = false } = {}) {
   const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion"];
   const dsp = makeHexagonElf();
   const entries = [
@@ -207,7 +207,6 @@ function makeSyntheticAar({ valid = true } = {}) {
       data: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <application>
-    <uses-native-library android:name="libOpenCL.so" android:required="false" />
     <uses-native-library android:name="libcdsprpc.so" android:required="false" />
   </application>
 </manifest>
@@ -232,10 +231,6 @@ function makeSyntheticAar({ valid = true } = {}) {
       }),
     },
     {
-      name: "jni/arm64-v8a/libroar_opencl.so",
-      data: makeElf64({ eMachine: 183, dtNeeded: ["libOpenCL.so", "liblog.so"], exportedSyms: ["Java_dev_azaeldrm_roar_SpeechOpencl_load"] }),
-    },
-    {
       name: "jni/arm64-v8a/libroar_hexagon.so",
       data: makeElf64({
         eMachine: 183,
@@ -247,6 +242,12 @@ function makeSyntheticAar({ valid = true } = {}) {
     { name: "assets/dsp/libggml-htp-v75.so", data: dsp },
     { name: "assets/dsp/libggml-htp-v75.so.sha256", data: `${sha256Hex(dsp)}\n` },
   ];
+  if (includeOpencl) {
+    entries.push({
+      name: "jni/arm64-v8a/libroar_opencl.so",
+      data: makeElf64({ eMachine: 183, exportedSyms: roarSyms }),
+    });
+  }
   if (valid) {
     entries.push({
       name: "proguard.txt",
@@ -254,7 +255,6 @@ function makeSyntheticAar({ valid = true } = {}) {
         "-keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }",
-        "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }",
         "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }",
       ].join("\n") + "\n",
     });
@@ -368,7 +368,6 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
       "include/roar.h",
       "lib/arm64-v8a/libroar.so",
       "lib/arm64-v8a/libroar_hexagon.so",
-      "lib/arm64-v8a/libroar_opencl.so",
       "lib/arm64-v8a/libroar_vulkan.so",
       "lib/x86_64/libroar.so",
     ]);
@@ -380,6 +379,7 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
     assert.match(readmeNative, /libroar\.so/);
     assert.match(readmeNative, /libroar_vulkan\.so/);
     assert.match(readmeNative, /libroar_hexagon\.so/);
+    assert.doesNotMatch(readmeNative, /libroar_opencl|SpeechOpencl/);
     assert.match(readmeNative, /EXACTLY ONE/);
     assert.match(readmeNative, /ROAR_BACKEND_VULKAN/);
     assert.match(readmeNative, /ROAR_BACKEND_HEXAGON/);
@@ -396,7 +396,7 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
     assert.ok(npmFileSet.has("package/dist/index.d.ts"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_vulkan.so"));
-    assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_opencl.so"));
+    assert.ok(!npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_opencl.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/arm64-v8a/libroar_hexagon.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/lib/x86_64/libroar.so"));
     assert.ok(npmFileSet.has("package/android-core/prebuilt/dsp/libggml-htp-v75.so"));
@@ -561,6 +561,27 @@ test("fails on invalid AAR unless --no-verify is passed", () => {
       { cwd: root, encoding: "utf8" },
     );
     assert.equal(rSkip.status, 0, rSkip.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects AAR containing retired libroar_opencl.so", () => {
+  const dir = mkdtempSync(join(tmpdir(), "roar-pkg-opencl-"));
+  try {
+    const { aarBuf } = makeSyntheticAar({ includeOpencl: true });
+    const aarPath = join(dir, "in.aar");
+    const mavenPath = join(dir, "in-maven.zip");
+    writeFileSync(aarPath, aarBuf);
+    writeFileSync(mavenPath, makeMavenZip(aarBuf, "0.1.0"));
+
+    const r = spawnSync(
+      "bash",
+      [packageScript, "--version", "v0.1.0", "--aar", aarPath, "--maven-zip", mavenPath, "--out", join(dir, "out")],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /libroar_opencl\.so/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

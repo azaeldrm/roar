@@ -616,6 +616,9 @@ func TestOpenValidationAndInteriorNUL(t *testing.T) {
 	if _, err := Open(EngineOptions{ModelPath: "m.gguf", PipelineCacheDir: "cache\x00dir"}); !errors.Is(err, ErrInvalidArg) {
 		t.Fatalf("Open(NUL pipeline_cache_dir) error = %v, want ErrInvalidArg", err)
 	}
+	if _, err := Open(EngineOptions{ModelPath: "m.gguf", Backend: BackendOpenCL}); !errors.Is(err, ErrBackend) {
+		t.Fatalf("Open(BackendOpenCL) error = %v, want ErrBackend", err)
+	}
 }
 
 func TestTranscriptPrivacyFormatting(t *testing.T) {

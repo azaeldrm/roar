@@ -4,7 +4,6 @@ project(roar LANGUAGES C CXX)
 # Android native libraries built over core/:
 #   libroar.so          engine_jni.cpp (SpeechCpu) + core_jni.cpp (Core) + core (exports JNI + roar_* C ABI)
 #   libroar_vulkan.so   engine_jni.cpp (SpeechVulkan) + core + ggml-vulkan (arm64 only, exports JNI + roar_* C ABI)
-#   libroar_opencl.so   engine_jni.cpp (SpeechOpencl) + core + ggml-opencl (arm64 only, exports JNI only)
 #   libroar_hexagon.so  engine_jni.cpp (SpeechHexagon) + core + ggml-vulkan + ggml-hexagon (arm64, default ON, exports JNI + roar_* C ABI)
 # Every upstream URL and SHA-256 hash is read from core/models.json by core/cmake/transcribe.cmake.
 get_filename_component(ROAR_CORE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../core" ABSOLUTE)
@@ -73,64 +72,6 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
         # Pass bare 'vulkan' (-lvulkan), not a file path, so Android Gradle never packages libvulkan.so.
         LINK vulkan)
     target_compile_definitions(roar_vulkan PRIVATE ROAR_JNI_VULKAN=1)
-
-    # ─── Dictation on the GPU: OpenCL (libroar_opencl.so, arm64) ───
-    set(ROAR_OPENCL_HEADERS_LOCAL "" CACHE STRING "Override URL or archive path for OpenCL-Headers (verified by SHA-256)")
-    set(ROAR_OPENCL_ICD_LOCAL "" CACHE STRING "Override URL or archive path for OpenCL-ICD-Loader (verified by SHA-256)")
-    if(ROAR_OPENCL_HEADERS_LOCAL)
-        set(_cl_hdr_url "${ROAR_OPENCL_HEADERS_LOCAL}")
-    else()
-        set(_cl_hdr_url "${ROAR_OPENCL_HEADERS_URL}")
-    endif()
-    if(ROAR_OPENCL_ICD_LOCAL)
-        set(_cl_icd_url "${ROAR_OPENCL_ICD_LOCAL}")
-    else()
-        set(_cl_icd_url "${ROAR_OPENCL_ICD_URL}")
-    endif()
-
-    set(_cl_icd_args
-        -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
-        -DANDROID_ABI=${ANDROID_ABI}
-        -DANDROID_PLATFORM=${ANDROID_PLATFORM}
-        -DANDROID_STL=${ANDROID_STL}
-        -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
-        -DCMAKE_BUILD_TYPE=Release
-        -DBUILD_TESTING=OFF
-        -DENABLE_OPENCL_LAYERINFO=OFF)
-    if(DEFINED ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES AND NOT "${ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES}" STREQUAL "")
-        list(APPEND _cl_icd_args -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=${ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES})
-    endif()
-
-    ExternalProject_Add(opencl_headers
-        URL "${_cl_hdr_url}"
-        URL_HASH "SHA256=${ROAR_OPENCL_HEADERS_SHA256}"
-        TLS_VERIFY ON
-        CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "")
-    ExternalProject_Get_Property(opencl_headers SOURCE_DIR)
-    set(OPENCL_HEADERS ${SOURCE_DIR})
-
-    ExternalProject_Add(opencl_icd_loader
-        URL "${_cl_icd_url}"
-        URL_HASH "SHA256=${ROAR_OPENCL_ICD_SHA256}"
-        TLS_VERIFY ON
-        DEPENDS opencl_headers
-        CMAKE_ARGS ${_cl_icd_args} -DOPENCL_ICD_LOADER_HEADERS_DIR=${OPENCL_HEADERS}
-        INSTALL_COMMAND ""
-        BUILD_BYPRODUCTS <BINARY_DIR>/libOpenCL.so)
-    ExternalProject_Get_Property(opencl_icd_loader BINARY_DIR)
-    set(OPENCL_STUB ${BINARY_DIR}/libOpenCL.so)
-    set(OPENCL_STUB_DIR ${BINARY_DIR})
-
-    roar_engine(roar_opencl SpeechOpencl CPU ${ROAR_ARM_ARCH} BACKEND ggml-opencl
-        DEPENDS opencl_headers opencl_icd_loader
-        ARGS -DTRANSCRIBE_VULKAN=OFF -DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON
-            # Qualcomm's prebuilt kernels are only published for Windows, and looking for them imports dlopen
-            -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF
-            -DOpenCL_INCLUDE_DIR=${OPENCL_HEADERS} -DOpenCL_LIBRARY=${OPENCL_STUB}
-        # a linker flag, not a library: Android Gradle packages every shared library a target links by path, and a packaged
-        # libOpenCL.so would stand in for the phone's own
-        LINK_OPTIONS -L${OPENCL_STUB_DIR} -lOpenCL)
-    target_compile_definitions(roar_opencl PRIVATE ROAR_JNI_GPU=1)
 
     # ─── Dictation on Hexagon HTP + Vulkan + CPU (libroar_hexagon.so + libggml-htp-v75.so, arm64) ───
     # Enabled by default on arm64-v8a; opt out with -DROAR_HEXAGON=OFF (Gradle: -ProarHexagon=false).

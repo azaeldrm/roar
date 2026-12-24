@@ -64,106 +64,57 @@ class RoutingAndCrashGuardTest {
   // ─── 1. Route order across every phone class and every model ───
 
   @Test fun routeOrderMatchesEveryPhoneClassAndModel() {
-    // NPU phone (Snapdragon 8 Gen 3 with Vulkan 1.2 + OpenCL):
-    assertEquals(
-      listOf(RouteKind.HEXAGON_VULKAN, RouteKind.HEXAGON_CPU, RouteKind.OPENCL, RouteKind.CPU),
-      ModelPin.routeOrder(ModelPin.whisper, npuUsable = true, openclUsable = true, vulkanUsable = true),
-    )
-    for (m in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b)) {
+    // All four built-in models, Whisper turbo included, take the same routes.
+    for (m in ModelPin.all) {
+      // NPU phone (Snapdragon 8 Gen 3 with Vulkan 1.2):
       assertEquals(
         listOf(RouteKind.HEXAGON_VULKAN, RouteKind.HEXAGON_CPU, RouteKind.VULKAN, RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = true, openclUsable = true, vulkanUsable = true),
+        ModelPin.routeOrder(m, npuUsable = true, vulkanUsable = true),
       )
-    }
-
-    // NPU phone when Vulkan is broken/unavailable: Hexagon+CPU stays allowed, OpenCL stays for whisper.
-    assertEquals(
-      listOf(RouteKind.HEXAGON_CPU, RouteKind.OPENCL, RouteKind.CPU),
-      ModelPin.routeOrder(ModelPin.whisper, npuUsable = true, openclUsable = true, vulkanUsable = false),
-    )
-    for (m in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b)) {
+      // NPU phone when Vulkan is broken or missing: Hexagon+CPU stays allowed.
       assertEquals(
         listOf(RouteKind.HEXAGON_CPU, RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = true, openclUsable = true, vulkanUsable = false),
+        ModelPin.routeOrder(m, npuUsable = true, vulkanUsable = false),
       )
-    }
-
-    // Adreno without NPU (Vulkan 1.2 + OpenCL):
-    assertEquals(
-      listOf(RouteKind.OPENCL, RouteKind.CPU),
-      ModelPin.routeOrder(ModelPin.whisper, npuUsable = false, openclUsable = true, vulkanUsable = true),
-    )
-    for (m in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b)) {
+      // No NPU, a GPU that passes VulkanTier (Adreno with Vulkan 1.2+, Mali Valhall with 1.1+):
       assertEquals(
         listOf(RouteKind.VULKAN, RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = true, vulkanUsable = true),
+        ModelPin.routeOrder(m, npuUsable = false, vulkanUsable = true),
       )
-    }
-
-    // Mali that runs roar's shaders (no NPU, no OpenCL): all four on Vulkan, then CPU; CPU alone once Vulkan is off.
-    for (m in ModelPin.all) {
-      assertEquals(
-        listOf(RouteKind.VULKAN, RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = false, vulkanUsable = true, maliShaders = true),
-      )
+      // No NPU and Vulkan too old, turned off by the crash guard, or x86_64:
       assertEquals(
         listOf(RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = false, vulkanUsable = false, maliShaders = true),
-      )
-    }
-
-    // Another GPU with Vulkan 1.2 (no NPU, no OpenCL): NEVER Whisper turbo on Vulkan alone!
-    assertEquals(
-      listOf(RouteKind.CPU),
-      ModelPin.routeOrder(ModelPin.whisper, npuUsable = false, openclUsable = false, vulkanUsable = true),
-    )
-    for (m in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b)) {
-      assertEquals(
-        listOf(RouteKind.VULKAN, RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = false, vulkanUsable = true),
-      )
-    }
-
-    // No Vulkan (e.g. Vulkan < 1.2 or x86_64):
-    assertEquals(
-      listOf(RouteKind.OPENCL, RouteKind.CPU),
-      ModelPin.routeOrder(ModelPin.whisper, npuUsable = false, openclUsable = true, vulkanUsable = false),
-    )
-    for (m in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b)) {
-      assertEquals(
-        listOf(RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = true, vulkanUsable = false),
-      )
-    }
-    for (m in ModelPin.all) {
-      assertEquals(
-        listOf(RouteKind.CPU),
-        ModelPin.routeOrder(m, npuUsable = false, openclUsable = false, vulkanUsable = false),
+        ModelPin.routeOrder(m, npuUsable = false, vulkanUsable = false),
       )
     }
 
     // Custom models: npu=false / gpu="none" / gpu="opencl" / gpu="vulkan"
     val customCpuOnly = ModelValidation.toPin(CustomModel("c-cpu", "whisper", url = "https://example.com/a.gguf", sha256 = "a".repeat(64), npu = false, gpu = "none"))
-    assertEquals(listOf(RouteKind.CPU), ModelPin.routeOrder(customCpuOnly, npuUsable = true, openclUsable = true, vulkanUsable = true))
-    assertTrue(ModelPin.encodesOnCpu(customCpuOnly, openclUsable = true, npuUsable = true, vulkanUsable = true))
+    assertEquals(listOf(RouteKind.CPU), ModelPin.routeOrder(customCpuOnly, npuUsable = true, vulkanUsable = true))
+    assertTrue(ModelPin.encodesOnCpu(customCpuOnly, npuUsable = true, vulkanUsable = true))
 
     val customNpuNoGpu = ModelValidation.toPin(CustomModel("c-npu", "cohere", url = "https://example.com/b.gguf", sha256 = "b".repeat(64), npu = true, gpu = "none"))
     assertEquals(
       listOf(RouteKind.HEXAGON_VULKAN, RouteKind.HEXAGON_CPU, RouteKind.CPU),
-      ModelPin.routeOrder(customNpuNoGpu, npuUsable = true, openclUsable = true, vulkanUsable = true),
+      ModelPin.routeOrder(customNpuNoGpu, npuUsable = true, vulkanUsable = true),
     )
-    assertEquals(listOf(RouteKind.CPU), ModelPin.routeOrder(customNpuNoGpu, npuUsable = false, openclUsable = true, vulkanUsable = true))
+    assertEquals(listOf(RouteKind.CPU), ModelPin.routeOrder(customNpuNoGpu, npuUsable = false, vulkanUsable = true))
+
+    // The deprecated gpu="opencl" is the same model as gpu="vulkan".
+    fun customGpu(gpu: String) = ModelValidation.toPin(CustomModel("c-gpu", "whisper", url = "https://example.com/c.gguf", sha256 = "c".repeat(64), gpu = gpu))
+    assertEquals(customGpu("vulkan"), customGpu("opencl"))
+    assertEquals(listOf(RouteKind.VULKAN, RouteKind.CPU), ModelPin.routeOrder(customGpu("opencl"), npuUsable = false, vulkanUsable = true))
   }
 
   // ─── 2. Each failure kind (load, warm-up, transcribe) walks the list with the SAME audio ───
 
   @Test fun everyFailureKindWalksFullChainWithExactSameAudioAndOnlyFailsOnLastRoute() {
-    val hexVk = RouteFake("NPU", "NPU+Vulkan", usesVulkan = true).apply { heard = null }
-    val hexCpu = RouteFake("NPU", "NPU+CPU", usesVulkan = false, loads = false)
-    val opencl = RouteFake("GPU", "GPU+OpenCL", usesVulkan = false).apply { heard = null }
+    val hexVk = RouteFake("NPU", "NPU+Vulkan", usesVulkan = true, loads = false)
+    val hexCpu = RouteFake("NPU", "NPU+CPU", usesVulkan = false).apply { heard = null }
+    val gpuVk = RouteFake("GPU", "GPU+Vulkan", usesVulkan = true)
     val cpu = RouteFake("CPU", "CPU", usesVulkan = false)
     val logs = mutableListOf<String>()
-    val session = Session({ listOf(hexVk, hexCpu, opencl, cpu) }, { 4 }) { logs += it }
+    val session = Session({ listOf(hexVk, hexCpu, gpuVk, cpu) }, { 4 }) { logs += it }
 
     val pcm = audioSample(0.42f)
     val expected = FloatArray(8) { pcm.get(it) }
@@ -173,15 +124,16 @@ class RoutingAndCrashGuardTest {
     assertEquals("CPU", res.processor)
     assertTrue(session.fellBack) // NPU was first, result came from CPU
     assertTrue(session.vulkanDisabled)
+    assertEquals(listOf("load"), hexVk.events)
+    assertEquals(emptyList<String>(), gpuVk.events) // Vulkan already failed beside the NPU
     // Exact same audio, hints, and language reached every route that ran transcribe.
-    assertArrayEquals(expected, hexVk.seenAudio.single(), 0f)
-    assertArrayEquals(expected, opencl.seenAudio.single(), 0f)
+    assertArrayEquals(expected, hexCpu.seenAudio.single(), 0f)
     assertArrayEquals(expected, cpu.seenAudio.single(), 0f)
     assertEquals(listOf("Roar"), cpu.seenHints)
     assertEquals(listOf("en"), cpu.seenLangs)
     assertTrue(logs.any { "NPU+Vulkan" in it })
     assertTrue(logs.any { "NPU+CPU" in it })
-    assertTrue(logs.any { "GPU+OpenCL" in it })
+    assertTrue(logs.any { "fell back to the CPU" in it })
   }
 
   @Test fun npuVulkanToNpuCpuFallbackDoesNotSetFellBack() {
@@ -315,32 +267,32 @@ class RoutingAndCrashGuardTest {
     // Part B: cancel while loading the fallback route stops immediately without transcribing on fallback.
     var activeJob = 7L
     val hexCpu = RouteFake("NPU", "NPU+CPU", usesVulkan = false).apply { heard = null }
-    val opencl = RouteFake("GPU", "GPU+OpenCL", usesVulkan = false).apply {
+    val gpuVk2 = RouteFake("GPU", "GPU+Vulkan", usesVulkan = true).apply {
       onLoad = {
         activeJob = 0L // cancelled during fallback load!
         1L
       }
     }
     val cpu2 = RouteFake("CPU", "CPU", usesVulkan = false)
-    val session2 = Session({ listOf(hexCpu, opencl, cpu2) }, { 4 }) {}
+    val session2 = Session({ listOf(hexCpu, gpuVk2, cpu2) }, { 4 }) {}
     val r2 = session2.transcribe(ModelPin.whisper, { File("w.gguf") }, audioSample(0.2f), null, 7L) { activeJob }
     assertNull(r2)
-    assertEquals(listOf("load"), opencl.events) // loaded, never transcribed
+    assertEquals(listOf("load"), gpuVk2.events) // loaded, never transcribed
     assertEquals(emptyList<String>(), cpu2.events)
   }
 
-  // ─── 5. Streaming with fallback in the middle (GPU -> CPU and NPU+Vulkan -> NPU+CPU) ───
+  // ─── 5. Streaming with fallback in the middle (GPU+Vulkan -> CPU and NPU+CPU -> CPU) ───
 
-  @Test fun streamingMidDictationGpuToCpuFallbackNeverLosesOrRepeatsPieceAndRetriesGpuNextDictation() {
-    val opencl = RouteFake("GPU", "GPU+OpenCL", usesVulkan = false)
-    opencl.replies.addLast("First part.".toByteArray())
-    opencl.replies.addLast(null) // piece 1 fails on OpenCL!
-    opencl.replies.addLast("Fresh dictation.".toByteArray())
+  @Test fun streamingMidDictationVulkanToCpuFallbackNeverLosesOrRepeatsPieceAndStaysOnCpu() {
+    val gpu = RouteFake("GPU", "GPU+Vulkan", usesVulkan = true)
+    gpu.replies.addLast("First part.".toByteArray())
+    gpu.replies.addLast(null) // piece 1 fails on Vulkan!
     val cpu = RouteFake("CPU", "CPU", usesVulkan = false)
     cpu.replies.addLast("Second part.".toByteArray())
     cpu.replies.addLast("Third part.".toByteArray())
+    cpu.replies.addLast("Fresh dictation.".toByteArray())
 
-    val session = Session({ listOf(opencl, cpu) }, { 4 }) {}
+    val session = Session({ listOf(gpu, cpu) }, { 4 }) {}
     val file = { File("whisper.gguf") }
 
     val p0 = AudioPiece(0, 0, RATE * 13, audioSample(0.1f), false, CutReason.PAUSE)
@@ -355,17 +307,55 @@ class RoutingAndCrashGuardTest {
     assertEquals("First part. Second part. Third part.", s1.text)
     assertEquals(3, s1.pieces)
     assertFalse(s1.fellBack) // GPU -> CPU (NPU was not first)
-    // OpenCL ran p0, failed p1, freed; CPU ran p1 and p2 without retrying OpenCL mid-dictation!
-    assertEquals(listOf("load", "transcribe 1", "transcribe 1", "free 1"), opencl.events)
+    // Vulkan ran p0, failed p1, freed; CPU ran p1 and p2 without retrying Vulkan mid-dictation!
+    assertEquals(listOf("load", "transcribe 1", "transcribe 1", "free 1"), gpu.events)
     assertEquals(listOf("load", "transcribe 1", "transcribe 1"), cpu.events)
     // Exact same p1 audio reached CPU.
-    assertArrayEquals(opencl.seenAudio[1], cpu.seenAudio[0], 0f)
+    assertArrayEquals(gpu.seenAudio[1], cpu.seenAudio[0], 0f)
 
-    // Next dictation retries OpenCL again!
+    // Vulkan stays off for the rest of the process.
     val run2 = StreamRunner(session, ModelPin.whisper, file, null, job = 2, current = { 2 }, clockMs = { 0L }, log = {})
     val s2 = run2.finish(AudioPiece(0, 0, RATE * 5, audioSample(0.4f), false, CutReason.STOP), 5_000L, null, { 50L }, 0L)!!
     assertEquals("Fresh dictation.", s2.text)
-    assertEquals("GPU", session.processor)
+    assertEquals("CPU", session.processor)
+    assertTrue(session.vulkanDisabled)
+  }
+
+  @Test fun streamingMidDictationNpuToCpuFallbackNeverLosesOrRepeatsPieceAndRetriesNpuNextDictation() {
+    val npu = RouteFake("NPU", "NPU+CPU", usesVulkan = false)
+    npu.replies.addLast("First part.".toByteArray())
+    npu.replies.addLast(null) // piece 1 fails on the NPU!
+    npu.replies.addLast("Fresh dictation.".toByteArray())
+    val cpu = RouteFake("CPU", "CPU", usesVulkan = false)
+    cpu.replies.addLast("Second part.".toByteArray())
+    cpu.replies.addLast("Third part.".toByteArray())
+
+    val session = Session({ listOf(npu, cpu) }, { 4 }) {}
+    val file = { File("whisper.gguf") }
+
+    val p0 = AudioPiece(0, 0, RATE * 13, audioSample(0.1f), false, CutReason.PAUSE)
+    val p1 = AudioPiece(1, RATE * 13, RATE * 26, audioSample(0.2f), false, CutReason.PAUSE)
+    val p2 = AudioPiece(2, RATE * 26, RATE * 34, audioSample(0.3f), false, CutReason.STOP)
+
+    val run1 = StreamRunner(session, ModelPin.whisper, file, null, job = 1, current = { 1 }, clockMs = { 0L }, log = {})
+    assertTrue(run1.processPiece(p0))
+    assertTrue(run1.processPiece(p1))
+    val s1 = run1.finish(p2, 34_000L, null, { 100L }, 0L)!!
+
+    assertEquals("First part. Second part. Third part.", s1.text)
+    assertEquals(3, s1.pieces)
+    assertTrue(s1.fellBack)
+    // The NPU ran p0, failed p1, freed; CPU ran p1 and p2 without retrying the NPU mid-dictation!
+    assertEquals(listOf("load", "transcribe 1", "transcribe 1", "free 1"), npu.events)
+    assertEquals(listOf("load", "transcribe 1", "transcribe 1"), cpu.events)
+    // Exact same p1 audio reached CPU.
+    assertArrayEquals(npu.seenAudio[1], cpu.seenAudio[0], 0f)
+
+    // Next dictation retries the NPU again!
+    val run2 = StreamRunner(session, ModelPin.whisper, file, null, job = 2, current = { 2 }, clockMs = { 0L }, log = {})
+    val s2 = run2.finish(AudioPiece(0, 0, RATE * 5, audioSample(0.4f), false, CutReason.STOP), 5_000L, null, { 50L }, 0L)!!
+    assertEquals("Fresh dictation.", s2.text)
+    assertEquals("NPU", session.processor)
   }
 
   // ─── 6. Crash guard with real files + Session integration ───

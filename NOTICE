@@ -2,19 +2,20 @@ roar: on-device mobile speech-to-text engine (Whisper, Whisper Small, Cohere Nan
 transcribe.cpp).
 The full licence texts are in LICENSES.md beside this file.
 
-Built into libroar.so, libroar_vulkan.so, libroar_opencl.so, and libroar_hexagon.so (fetched at build time, not stored in this repository):
+Built into libroar.so, libroar_vulkan.so, and libroar_hexagon.so (fetched at build time, not stored in this repository):
 
   transcribe.cpp   https://github.com/handy-computer/transcribe.cpp, commit fcdf11ce393741db1bf7a84c9d3b6d74c6684866 (0.6.0)
                    MIT, Copyright (c) 2026 The transcribe.cpp authors. Patched for roar:
                    core/patches/transcribe-model-families.patch leaves only Whisper and Cohere Transcribe 2 in its model
-                   registry; core/patches/transcribe-opencl.patch makes its OpenCL backend work for Whisper;
+                   registry;
                    core/patches/ggml-no-debugger.patch (from Hex) keeps ggml_abort's backtrace in process;
                    core/patches/transcribe-cohere-hints.patch adds vocabulary phrase boosting (boost 5, first-token 0) to Cohere Transcribe 2;
                    core/patches/transcribe-decoder-device.patch lets the encoder and decoder run on different ggml backends (Hexagon + CPU/GPU);
                    core/patches/transcribe-whisper-hexagon.patch casts Whisper encoder attention K/V to F16 on HTP so ggml-hexagon runs flash attention on-DSP;
                    core/patches/transcribe-whisper-fallback.patch fixes Whisper temperature-fallback logprob scaling, adds a prompt-free greedy retry, and selects the best non-repeating tier instead of unconditional T=1.0 acceptance;
                    core/patches/ggml-vulkan-mobile.patch adds mobile matrix-multiply and flash-attention shaders, GPU submit caps, on-disk VkPipelineCache, Q8_0/F16/F32 shader pruning, and optional low GPU priority to ggml-vulkan;
-                   core/patches/ggml-vulkan-mali.patch adds matrix-multiply, attention, and elementwise shaders for Arm Mali GPUs to ggml-vulkan.
+                   core/patches/ggml-vulkan-mali.patch adds matrix-multiply, attention, and elementwise shaders for Arm Mali GPUs to ggml-vulkan;
+                   core/patches/ggml-vulkan-adreno.patch adds matrix-multiply and attention shaders for Qualcomm Adreno GPUs to ggml-vulkan.
   ggml             vendored in transcribe.cpp (ggml-org/ggml 2ca32666e16586ff4e8008b8c92f2e534b8e4f51)
                    MIT, Copyright (c) 2023-2026 The ggml authors
   miniz            vendored in transcribe.cpp (richgel999/miniz 3.1.1), MIT, Copyright 2013-2014 RAD Game Tools and
@@ -30,7 +31,7 @@ libroar.so when built with -DROAR_VULKAN=ON), fetched at build time at pinned co
                    Copyright 2015-2026 The Khronos Group Inc. Header-only C/C++ Vulkan definitions (vulkan.h, vulkan.hpp)
                    used at build time to compile ggml-vulkan; inline C++ wrapper definitions and constants from these
                    headers are compiled into libroar_vulkan.so and libroar_hexagon.so. The Vulkan compute shaders are
-                   ggml's own (MIT) plus core/patches/ggml-vulkan-mobile.patch and ggml-vulkan-mali.patch (MIT), compiled to SPIR-V at build time
+                   ggml's own (MIT) plus core/patches/ggml-vulkan-mobile.patch, ggml-vulkan-mali.patch, and ggml-vulkan-adreno.patch (MIT), compiled to SPIR-V at build time
                    with the Android NDK's bundled glslc (or a system glslc on desktop) and embedded in those libraries.
                    At run time the system's libvulkan.so is used; libvulkan.so is never packaged.
   SPIRV-Headers    https://github.com/KhronosGroup/SPIRV-Headers, tag vulkan-sdk-1.4.370.0,
@@ -39,18 +40,8 @@ libroar.so when built with -DROAR_VULKAN=ON), fetched at build time at pinned co
                    at build time for ggml-vulkan; only referenced constant values end up in the compiled binaries and no
                    separate library is linked or shipped.
 
-Built into libroar_opencl.so (Adreno OpenCL GPU fallback for Whisper large-v3-turbo, android-core/src/main/cpp/CMakeLists.txt),
-fetched at build time at a pinned commit:
-
-  OpenCL-Headers   https://github.com/KhronosGroup/OpenCL-Headers, commit 8a97ebc88daa3495d6f57ec10bb515224400186f
-                   (v2025.07.22): Apache License 2.0, Copyright (c) 2008-2020 The Khronos Group Inc.
-  The OpenCL kernels (Qualcomm's Adreno kernels among them) are ggml's own, MIT, as above.
-  OpenCL-ICD-Loader (https://github.com/KhronosGroup/OpenCL-ICD-Loader, commit ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f,
-  Apache License 2.0) is built only to link libroar_opencl.so against and is not shipped: the phone's own
-  libOpenCL.so is used at run time.
-
 Built into libroar_hexagon.so and assets/dsp/libggml-htp-v75.so (zero-SDK Hexagon HTP encoder + Vulkan GPU decoder,
-enabled by default on arm64-v8a, opt out with -ProarHexagon=false; no OpenCL, no proprietary Qualcomm SDK or runtime):
+enabled by default on arm64-v8a, opt out with -ProarHexagon=false; no proprietary Qualcomm SDK or runtime):
 
   llama.cpp        https://github.com/ggml-org/llama.cpp, commit ddf699022c3ad086134cb41aa1d6f0cea66c8996
   (ggml-hexagon)   MIT, Copyright (c) 2023-2026 The ggml authors. Only ggml/src/ggml-hexagon is taken, patched via

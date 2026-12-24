@@ -10,8 +10,6 @@ import java.io.File
  * and logging into the pure-Kotlin [SpeechWorker] and [Session].
  */
 internal object Engine {
-  /** Where `libroar_opencl.so` keeps compiled kernels (set by [Roar] from the app's cache folder). */
-  @Volatile var kernelCache: File? = null
   /** Where Vulkan backends keep compiled shader pipelines (set by [Roar] from the app's cache folder). */
   @Volatile var vulkanPipelineCache: File? = null
   /** Cheap check that the Hexagon DSP skeleton asset + hash are packaged (never extracts). */
@@ -57,16 +55,13 @@ internal object Engine {
   /** Whether this phone has the Hexagon v75 NPU AND the APK packages the DSP skeleton asset. */
   val npuSupported: Boolean get() = hardwareNpuSupported && runCatching { dspAssetPresent() }.getOrDefault(false)
 
-  /** Whether this phone can load the OpenCL GPU engine: an Adreno/Intel GPU, or an NPU-capable Snapdragon. */
-  val gpuEngineUsable = ModelPin.gpuEngineUsable(Build.SOC_MANUFACTURER, hardwareNpuSupported)
-
   /** Asked once per process, after [Roar] has set the fields above. */
   private val vulkanTier by lazy {
     VulkanTier.of(
       abis = Build.SUPPORTED_ABIS.toList(),
       hasVulkan11 = hasVulkan11,
       hasVulkan12 = hasVulkan12,
-      canBeMali = !gpuEngineUsable, // Snapdragon has Adreno, Intel its own
+      canBeMali = !ModelPin.hasOwnGpu(Build.SOC_MANUFACTURER, hardwareNpuSupported),
       probe = ::probeGpu,
     ).also { Log.i("roar", "vulkan: $it") }
   }
@@ -78,9 +73,6 @@ internal object Engine {
     return try { SpeechVulkan.probe() } finally { guard?.onVulkanCancelled() }
   }
 
-  /** Whether this phone's Mali runs roar's own shaders, so Whisper large-v3-turbo uses Vulkan too. */
-  val maliShaders: Boolean get() = vulkanTier == VulkanTier.MALI
-
   /** Whether this phone can run the Vulkan backend ([vulkanTier]) and it isn't disabled by failure or crash guard. */
   val vulkanSupported: Boolean get() = !session.vulkanDisabled && vulkanUsable()
 
@@ -91,15 +83,12 @@ internal object Engine {
     return ModelPin.routeOrder(
       pin = pin,
       npuUsable = npuSupported,
-      openclUsable = gpuEngineUsable,
       vulkanUsable = vulkanUsable(),
-      maliShaders = maliShaders,
     ).map { kind ->
       when (kind) {
         RouteKind.HEXAGON_VULKAN -> HexagonRoute(SpeechHexagon, gpuDecoder = true, dspLibDir = { dspLibDir() })
         RouteKind.HEXAGON_CPU -> HexagonRoute(SpeechHexagon, gpuDecoder = false, dspLibDir = { dspLibDir() })
         RouteKind.VULKAN -> SpeechVulkan
-        RouteKind.OPENCL -> SpeechOpencl
         RouteKind.CPU -> SpeechCpu
       }
     }

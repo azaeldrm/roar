@@ -1,7 +1,7 @@
 /// Example CLI consuming `roar` from an external package boundary.
 Package {
     name: "roar-example"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "roar_example.main"
     deps: [
         Dep {

@@ -72,7 +72,7 @@ TEST(catalog_lists_and_finds_models_and_respects_struct_size) {
   CHECK_EQ(info.strict, 0);
   CHECK_EQ(info.npu, 1);
   CHECK_EQ(info.npu_decoder, ROAR_BACKEND_GPU);
-  CHECK_EQ(info.gpu_backend, ROAR_BACKEND_OPENCL);
+  CHECK_EQ(info.gpu_backend, ROAR_BACKEND_VULKAN);
 
   roar_model_info wsmall;
   roar_model_info_init(&wsmall);

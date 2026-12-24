@@ -12,10 +12,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ROAR_MODELS_JS
 file(READ "${ROAR_MODELS_JSON}" _roar_models_json)
 string(JSON ROAR_ENGINE_URL GET "${_roar_models_json}" engine url)
 string(JSON ROAR_ENGINE_SHA256 GET "${_roar_models_json}" engine sha256)
-string(JSON ROAR_OPENCL_HEADERS_URL GET "${_roar_models_json}" openclHeaders url)
-string(JSON ROAR_OPENCL_HEADERS_SHA256 GET "${_roar_models_json}" openclHeaders sha256)
-string(JSON ROAR_OPENCL_ICD_URL GET "${_roar_models_json}" openclIcdLoader url)
-string(JSON ROAR_OPENCL_ICD_SHA256 GET "${_roar_models_json}" openclIcdLoader sha256)
 string(JSON ROAR_VULKAN_HEADERS_URL GET "${_roar_models_json}" vulkanHeaders url)
 string(JSON ROAR_VULKAN_HEADERS_SHA256 GET "${_roar_models_json}" vulkanHeaders sha256)
 string(JSON ROAR_SPIRV_HEADERS_URL GET "${_roar_models_json}" spirvHeaders url)
@@ -41,13 +37,13 @@ ExternalProject_Add(transcribe_src
     TLS_VERIFY ON
     PATCH_COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-no-debugger.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-model-families.patch
-        COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-opencl.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-cohere-hints.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-decoder-device.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-whisper-hexagon.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/transcribe-whisper-fallback.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-vulkan-mobile.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-vulkan-mali.patch
+        COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${ROAR_CORE_DIR}/patches/ggml-vulkan-adreno.patch
     CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "")
 ExternalProject_Get_Property(transcribe_src SOURCE_DIR)
 set(TRANSCRIBE_SOURCE "${SOURCE_DIR}")
@@ -79,7 +75,7 @@ endif()
 
 # Prepares a separate transcribe.cpp tree for the Hexagon build with ggml/src/ggml-hexagon replaced by
 # the pinned llama.cpp copy (minus htp/hmx-utils.h) and fetches qualcomm/fastrpc headers.
-# Leaves transcribe_src (used by CPU/OpenCL/host builds) untouched and byte-identical.
+# Leaves transcribe_src (used by CPU/Vulkan/host builds) untouched and byte-identical.
 function(roar_prepare_hexagon_sources)
     set(ROAR_LLAMA_CPP_LOCAL "" CACHE STRING "Override URL or archive path for llama.cpp (verified by SHA-256)")
     set(ROAR_FASTRPC_LOCAL "" CACHE STRING "Override URL or archive path for qualcomm/fastrpc (verified by SHA-256)")

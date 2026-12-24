@@ -232,12 +232,12 @@ class HexagonWiringTest {
   private fun routeEngines(hex: SpeechLib?, gpu: SpeechLib, cpu: SpeechLib): (ModelPin) -> List<SpeechLib> = { pin ->
     listOfNotNull(
       if (pin.npuDecoder != null) hex else null,
-      if (pin.gpu == GpuBackend.OPENCL) gpu else null,
+      if (pin.gpu == GpuBackend.VULKAN) gpu else null,
       cpu,
     )
   }
 
-  @Test fun hexagonLoadFailureFallsBackCleanlyToGpuForWhisperAndCpuForNanoAndCohere2b() {
+  @Test fun hexagonLoadFailureFallsBackCleanlyToGpuForEveryModelAndToCpuWithoutAGpuRoute() {
     val hex = FakeEngine("NPU", loads = false)
     val gpu = FakeEngine("GPU")
     val cpu = FakeEngine("CPU")
@@ -256,16 +256,19 @@ class HexagonWiringTest {
     assertTrue(session.fellBack)
     assertEquals(listOf("load"), hex.events)
 
-    val nanoOut = session.transcribe(ModelPin.nano, { File("nano.gguf") }, directFloats(16), null, 3) { 3 }
-    assertEquals("ok-CPU", nanoOut)
+    for ((i, pin) in listOf(ModelPin.whisperSmall, ModelPin.nano, ModelPin.cohere2b).withIndex()) {
+      assertEquals(pin.id, "ok-GPU", session.transcribe(pin, { File("${pin.id}.gguf") }, directFloats(16), null, 3L + i) { 3L + i })
+      assertEquals("GPU", session.processor)
+      assertTrue(session.fellBack)
+    }
+    assertEquals(emptyList<String>(), cpu.events)
+
+    // A custom model with gpu = "none" goes straight to the CPU.
+    val noGpu = ModelPin.nano.copy(id = "no-gpu", gpu = null)
+    assertEquals("ok-CPU", session.transcribe(noGpu, { File("no-gpu.gguf") }, directFloats(16), null, 9) { 9 })
     assertEquals("CPU", session.processor)
     assertTrue(session.fellBack)
     assertEquals(listOf("load", "transcribe 1"), cpu.events)
-
-    val cohereOut = session.transcribe(ModelPin.cohere2b, { File("cohere2b.gguf") }, directFloats(16), "roar", 4) { 4 }
-    assertEquals("ok-CPU", cohereOut)
-    assertEquals("CPU", session.processor)
-    assertTrue(session.fellBack)
     assertTrue(logs.any { it.contains("couldn't load") })
   }
 
@@ -352,7 +355,7 @@ class HexagonWiringTest {
     assertTrue(logs.none { "ok-NPU" in it })
   }
 
-  @Test fun warmUpDoesNotRunOnCpuOrGpuRoutes() {
+  @Test fun warmUpRunsOnlyOnNpuOrVulkanRoutes() {
     val gpu = FakeEngine("GPU")
     val cpu = FakeEngine("CPU")
     val logs = mutableListOf<String>()
@@ -363,9 +366,10 @@ class HexagonWiringTest {
     assertFalse(session.warmUp(ModelPin.whisper, { File("whisper.gguf") }))
     assertEquals(listOf("load"), gpu.events)
 
-    session.ensure(ModelPin.whisperSmall, { File("small.gguf") })
+    val noGpu = ModelPin.whisperSmall.copy(id = "no-gpu", gpu = null)
+    session.ensure(noGpu, { File("small.gguf") })
     assertEquals("CPU", session.processor)
-    assertFalse(session.warmUp(ModelPin.whisperSmall, { File("small.gguf") }))
+    assertFalse(session.warmUp(noGpu, { File("small.gguf") }))
     assertEquals(listOf("load"), cpu.events)
     assertTrue(logs.none { it.startsWith("warm-up:") })
   }

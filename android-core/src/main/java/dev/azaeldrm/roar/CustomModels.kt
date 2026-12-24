@@ -35,8 +35,8 @@ data class CustomModel @JvmOverloads constructor(
   val strict: Boolean = (family == "cohere"),
   /** Whether the model may run on the Hexagon NPU when available; defaults to `true`. */
   val npu: Boolean = true,
-  /** Preferred GPU backend when not on the NPU: `"vulkan"`, `"opencl"`, or `"none"`; defaults to `"vulkan"`.
-   * On a supported Arm Mali, which has no OpenCL kernels, `"opencl"` runs on Vulkan. */
+  /** Preferred GPU backend when not on the NPU: `"vulkan"` or `"none"`; defaults to `"vulkan"`.
+   * Deprecated: `"opencl"` is still accepted and means `"vulkan"`. */
   val gpu: String = "vulkan",
 ) {
   /** Fluent builder for Java callers. */
@@ -168,8 +168,7 @@ internal object ModelValidation {
       throw CoordinatorError("badModel", "Unsupported model family: ${model.family}")
     }
     val gpuBackend = when (model.gpu) {
-      "vulkan" -> GpuBackend.VULKAN
-      "opencl" -> GpuBackend.OPENCL
+      "vulkan", "opencl" -> GpuBackend.VULKAN // OpenCL was removed: old settings run on Vulkan
       "none" -> null
       else -> throw CoordinatorError("badModel", "Unsupported gpu backend: ${model.gpu}")
     }

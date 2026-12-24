@@ -141,7 +141,7 @@ void main() {
   }
 
   group('recommendedModel', () {
-    test('mirrors src/models.ts hardware recommendation', () {
+    test('recommends whisper with an NPU or desktop GPU, else nano', () {
       expect(recommendedModel(), equals('nano'));
       expect(recommendedModel(npu: true), equals('whisper'));
       expect(recommendedModel(gpu: true), equals('whisper'));

@@ -1,0 +1,613 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -65,6 +65,9 @@
+     }
+ 
+     vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
++    if (device->adreno) {
++        usage_flags |= vk::BufferUsageFlagBits::eUniformTexelBuffer;
++    }
+     vk::MemoryAllocateFlags mem_flags {};
+     if (device->buffer_device_address) {
+         usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+@@ -73,7 +76,7 @@
+ 
+     vk::BufferCreateInfo buffer_create_info{
+         vk::BufferCreateFlags(),
+-        size + (device->mali && !import_ptr ? 256 : 0),   // roar: shaders may read a vector past the end, and nothing checks bounds
++        size + (device->slack && !import_ptr ? 256 : 0),   // roar: shaders may read a vector past the end, and nothing checks bounds
+         usage_flags,
+         vk::SharingMode::eExclusive,
+         0,
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -318,7 +318,7 @@
+ 
+     // skip the write if this set already holds these bindings from the last graph
+     std::vector<vk::DescriptorBufferInfo> & bindings = ctx->descriptor_set_bindings[descriptor_set_idx];
+-    bool same = !ctx->device->disable_descriptor_reuse && bindings.size() == descriptor_buffer_infos.size();
++    bool same = !ctx->device->disable_descriptor_reuse && bindings.size() == descriptor_buffer_infos.size() + pipeline->texel;
+     if (same) {
+         size_t i = 0;
+         for (const vk::DescriptorBufferInfo & info : descriptor_buffer_infos) {
+@@ -333,6 +333,10 @@
+         vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
+         ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
+         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
++        if (pipeline->texel) {
++            ctx->device->device.updateDescriptorSets({ vk::WriteDescriptorSet{ descriptor_set, TEXEL_BINDING, 0, 1, vk::DescriptorType::eUniformTexelBuffer, nullptr, nullptr, &ctx->prealloc_y->texel_view } }, {});
++            bindings.push_back({ ctx->prealloc_y->buffer, 0, VK_WHOLE_SIZE });   // tells this set from one without the view
++        }
+     }
+ 
+     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -904,8 +904,11 @@
+         pool_remaining = VK_DEVICE_DESCRIPTOR_POOL_SIZE;
+ 
+         if (pool_idx >= ctx->descriptor_pools.size()) {
+-            vk::DescriptorPoolSize descriptor_pool_size(vk::DescriptorType::eStorageBuffer, MAX_PARAMETER_COUNT * VK_DEVICE_DESCRIPTOR_POOL_SIZE);
+-            vk::DescriptorPoolCreateInfo descriptor_pool_create_info({}, VK_DEVICE_DESCRIPTOR_POOL_SIZE, descriptor_pool_size);
++            std::vector<vk::DescriptorPoolSize> descriptor_pool_sizes { { vk::DescriptorType::eStorageBuffer, MAX_PARAMETER_COUNT * VK_DEVICE_DESCRIPTOR_POOL_SIZE } };
++            if (device->adreno) {
++                descriptor_pool_sizes.push_back({ vk::DescriptorType::eUniformTexelBuffer, VK_DEVICE_DESCRIPTOR_POOL_SIZE });
++            }
++            vk::DescriptorPoolCreateInfo descriptor_pool_create_info({}, VK_DEVICE_DESCRIPTOR_POOL_SIZE, descriptor_pool_sizes);
+             ctx->descriptor_pools.push_back(device->device.createDescriptorPool(descriptor_pool_create_info));
+         }
+ 
+@@ -1199,7 +1202,7 @@
+ 
+     // roar: Arm GPUs run transfers on another hardware queue, so a barrier that names the transfer stage costs far more. Dispatches wait only
+     // for dispatches, and every transfer has its own barriers, see ggml_vk_transfer_barrier.
+-    if (ctx && ctx->device->mali && !transfer_queue) {
++    if (ctx && ctx->device->compute_barriers && !transfer_queue) {
+         subctx->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader, {},
+             { { vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite } }, {}, {});
+         return;
+@@ -1220,7 +1223,7 @@
+ 
+ // roar: call before and after each transfer command that shares a queue with dispatches; does nothing where ggml_vk_sync_buffers covers transfers
+ void ggml_vk_transfer_barrier(const vk_device& device, vk_context& subctx) {
+-    if (device->mali) {
++    if (device->compute_barriers) {
+         ggml_vk_sync_buffers(nullptr, subctx);
+     }
+ }
+@@ -3698,6 +3701,27 @@
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
+ #endif
+ 
++    // roar: Adreno, see mul_mm_adreno.comp
++    if (device->adreno) {
++        const auto matmul = [&](vk_pipeline & dst, const char * name, size_t len, const void * data, uint32_t bindings) {
++            ggml_vk_create_pipeline(device, dst, name, len, data, "main", bindings, sizeof(vk_mat_mat_adreno_push_constants), {ADRENO_TILE, ADRENO_TILE, 1}, {}, 1);
++            dst->texel = true;
++        };
++        matmul(device->pipeline_matmul_adreno,    "matmul_adreno",        matmul_adreno_len,        matmul_adreno_data,        2);
++        matmul(device->pipeline_fa_adreno_scores, "matmul_adreno_scores", matmul_adreno_scores_len, matmul_adreno_scores_data, 2);
++        matmul(device->pipeline_fa_adreno_result, "matmul_adreno_scaled", matmul_adreno_scaled_len, matmul_adreno_scaled_data, 3);
++#define ROAR_ADRENO(DST, NAME, PC, ...) ggml_vk_create_pipeline(device, DST, #NAME, NAME##_len, NAME##_data, "main", 2, sizeof(PC), __VA_ARGS__, {}, 1)
++        ROAR_ADRENO(device->pipeline_pack_a_adreno[0], pack_a_adreno_q8_0,       vk_pack_a_adreno_push_constants, {32, 128, 1});
++        ROAR_ADRENO(device->pipeline_pack_a_adreno[1], pack_a_adreno_f16,        vk_pack_a_adreno_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_pack_a_adreno[2], pack_a_adreno_f32,        vk_pack_a_adreno_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_pack_b_adreno[0], pack_b_adreno_f32,        vk_pack_mali_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_pack_b_adreno[1], pack_b_adreno_f16,        vk_pack_mali_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_fa_adreno_v[0],   pack_a_adreno_turned_f32, vk_pack_a_adreno_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_fa_adreno_v[1],   pack_a_adreno_turned_f16, vk_pack_a_adreno_push_constants, {32, 64, 1});
++        ROAR_ADRENO(device->pipeline_fa_adreno_softmax, softmax_adreno,          uint32_t[3], {64, 1, 1});
++#undef ROAR_ADRENO
++    }
++
+     // roar: Arm Valhall, see mul_mm_mali.comp
+     if (device->mali) {
+ #define ROAR_MALI(DST, NAME, BINDINGS, PC, ...) ggml_vk_create_pipeline(device, DST, #NAME, NAME##_len, NAME##_data, "main", BINDINGS, sizeof(PC), __VA_ARGS__, {}, 1)
+@@ -5523,9 +5547,18 @@
+             const bool scalar_layout = is_vk12 ? vk12_features.scalarBlockLayout : ext_scalar_block_layout && scalar_block_layout_features.scalarBlockLayout;
+             device->mali = device->vendor_id == 0x13b5 && device->uma && device->subgroup_size == 16 && device->subgroup_arithmetic && device->fp16 && scalar_layout && !device->coopmat_support &&
+                            (mali_env == nullptr || atoi(mali_env) != 0) && (mobile_env == nullptr || atoi(mobile_env) != 0);
+-            if (device->mali && !pl_robustness_features.pipelineRobustness) {
++            // roar: Adreno's own kernels, see mul_mm_adreno.comp; GGML_VK_ADRENO: 0 off, else a bit mask (1 kernels, 2 barriers, 4 robust access off)
++            const char * adreno_env = getenv("GGML_VK_ADRENO");
++            const int adreno_bits = adreno_env != nullptr ? atoi(adreno_env) : 7;
++            const bool force = adreno_env != nullptr && (adreno_bits & 8) != 0;   // 8: on any GPU, to test the kernels on a PC
++            const bool adreno = (force || (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->uma)) && device->fp16 && scalar_layout && (force || !device->coopmat_support) && (mobile_env == nullptr || atoi(mobile_env) != 0);
++            device->adreno = adreno && (adreno_bits & 1) != 0;
++            device->compute_barriers = device->mali || (adreno && (adreno_bits & 2) != 0);
++            device->robust_off = (device->mali || (adreno && (adreno_bits & 4) != 0)) && !pl_robustness_features.pipelineRobustness;
++            if (device->robust_off) {
+                 device_features2.features.robustBufferAccess = VK_FALSE;
+             }
++            device->slack = device->mali || device->robust_off;
+         }
+ 
+ #if defined(VK_KHR_shader_bfloat16)
+@@ -6042,6 +6075,11 @@
+             dsl_binding_flags.push_back({});
+         }
+ 
++        if (device->adreno) {
++            dsl_binding.push_back({TEXEL_BINDING, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eCompute});
++            dsl_binding_flags.push_back({});
++        }
++
+         vk::DescriptorSetLayoutBindingFlagsCreateInfo dslbfci = { dsl_binding_flags };
+ 
+         vk::DescriptorSetLayoutCreateInfo descriptor_set_layout_create_info(
+@@ -7768,6 +7806,67 @@
+     return true;
+ }
+ 
++// roar: makes the scratch buffer at least this large; what it held is lost when it grows
++static void ggml_vk_grow_prealloc_y(ggml_backend_vk_context * ctx, vk_context& subctx, uint64_t size) {
++    if (ctx->prealloc_size_y < size) {
++        ctx->prealloc_size_y = size;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++        ctx->prealloc_y_last_pipeline_used = nullptr;
++        ctx->prealloc_y_last_tensor_used = nullptr;
++    }
++}
++
++// roar: matmul on Adreno. Returns false when the operands don't fit or are too small to be worth packing, and the general path runs.
++static bool ggml_vk_mul_mat_adreno(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const auto & dev = ctx->device;
++    const int a = src0->type == GGML_TYPE_Q8_0 ? 0 : src0->type == GGML_TYPE_F16 ? 1 : src0->type == GGML_TYPE_F32 ? 2 : -1;
++    const int b = src1->type == GGML_TYPE_F32 ? 0 : src1->type == GGML_TYPE_F16 ? 1 : -1;
++    static const uint32_t min_n = getenv("GGML_VK_ADRENO_MIN_N") ? atoi(getenv("GGML_VK_ADRENO_MIN_N")) : 32;
++    if (!dev->adreno || a < 0 || b < 0 || dst->type != GGML_TYPE_F32 || ggml_prec_get_acc(dst) == GGML_PREC_F32 || src1->ne[1] < min_n || src0->ne[1] < 32) {
++        return false;
++    }
++    const auto & lim = dev->properties.limits;
++    const uint64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1], K4 = ROUNDUP_POW2(K, 4), batch = src1->ne[2] * src1->ne[3], batch_a = src0->ne[2] * src0->ne[3];
++    const uint64_t rows = ADRENO_TILE, cols = ADRENO_TILE, unit = ggml_type_size(src0->type);
++    const uint64_t b_size = ROUNDUP_POW2(CEIL_DIV(N, cols) * cols * K4 * 2 * batch, 256), a_size = CEIL_DIV(M, rows) * rows * K4 * 2 * batch_a, total = b_size + a_size;
++    const vk_subbuffer sa = ggml_vk_tensor_subbuffer(ctx, src0, true), sb = ggml_vk_tensor_subbuffer(ctx, src1, true), sd = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    if (src0->nb[0] != unit || src0->nb[1] % unit != 0 || src0->nb[2] % unit != 0 || (src0->ne[3] > 1 && src0->nb[3] != src0->nb[2] * src0->ne[2]) ||
++        (dst->ne[3] > 1 && dst->nb[3] != dst->nb[2] * dst->ne[2]) || get_misalign_bytes(ctx, src0) % unit != 0 || a_size > (64u << 20) ||
++        batch > lim.maxComputeWorkGroupCount[2] || batch_a > lim.maxComputeWorkGroupCount[2] || CEIL_DIV(M, 32) > lim.maxComputeWorkGroupCount[0] ||
++        CEIL_DIV(M, rows) > lim.maxComputeWorkGroupCount[1] || CEIL_DIV(K, 64) > lim.maxComputeWorkGroupCount[1] || CEIL_DIV(N, 32) > lim.maxComputeWorkGroupCount[0] ||
++        CEIL_DIV(N, cols) > lim.maxComputeWorkGroupCount[0] || std::max({ sa.size, sb.size, sd.size, a_size, b_size }) > lim.maxStorageBufferRange || total / 8 > lim.maxTexelBufferElements) {
++        return false;
++    }
++    vk_pipeline pack_a = dev->pipeline_pack_a_adreno[a], pack_b = dev->pipeline_pack_b_adreno[b], mm = dev->pipeline_matmul_adreno;
++    ggml_vk_grow_prealloc_y(ctx, subctx, total);
++    ggml_pipeline_request_descriptor_sets(ctx, pack_a, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, pack_b, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, mm, 1);
++    const vk_subbuffer pb = { ctx->prealloc_y, 0, b_size }, pa = { ctx->prealloc_y, b_size, a_size };   // B first: the next matmul often has the same one
++    if (ctx->prealloc_y_need_sync) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++    if (ctx->prealloc_y_last_pipeline_used != pack_b.get() || ctx->prealloc_y_last_tensor_used != src1) {
++        const uint32_t ts = ggml_type_size(src1->type);
++        const vk_pack_mali_push_constants pc = { (uint32_t) K, (uint32_t) N, (uint32_t) src1->nb[0] / ts, (uint32_t) src1->nb[1] / ts, (uint32_t) src1->nb[2] / ts,
++                                                 (uint32_t) src1->nb[3] / ts, (uint32_t) src1->ne[2], (uint32_t) K4, get_misalign_bytes(ctx, src1) / ts, 1.0f };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pack_b, { sb, pb }, pc, { (uint32_t) (CEIL_DIV(N, cols) * cols), (uint32_t) K4, (uint32_t) batch });
++        ctx->prealloc_y_last_pipeline_used = pack_b.get();
++        ctx->prealloc_y_last_tensor_used = src1;
++        ctx->prealloc_y_last_k_padded = false;
++    }
++    const vk_pack_a_adreno_push_constants pc_a = { (uint32_t) M, (uint32_t) K, (uint32_t) K4, (uint32_t) (src0->nb[1] / unit), (uint32_t) (src0->nb[2] / unit), (uint32_t) (get_misalign_bytes(ctx, src0) / unit) };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pack_a, { sa, pa }, pc_a, { (uint32_t) (CEIL_DIV(M, rows) * rows), (uint32_t) K4, (uint32_t) batch_a });
++    ggml_vk_sync_buffers(ctx, subctx);
++    const vk_mat_mat_adreno_push_constants pc = {
++        (uint32_t) M, (uint32_t) N, (uint32_t) K4, (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4), get_misalign_bytes(ctx, dst) / 4, (uint32_t) (b_size / 8), 0,
++        (uint32_t) src0->ne[2], (uint32_t) src1->ne[2], (uint32_t) (src1->ne[2] / src0->ne[2]), (uint32_t) (src1->ne[3] / src0->ne[3]),
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, mm, { pb, sd }, pc, { (uint32_t) N, (uint32_t) M, (uint32_t) batch });
++    ctx->prealloc_y_need_sync = true;
++    return true;
++}
++
+ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+@@ -7776,7 +7875,7 @@
+     GGML_ASSERT(ggml_vk_dim01_contiguous(src0) || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);  // NOLINT
+     GGML_ASSERT(ggml_vk_dim01_contiguous(src1) || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);  // NOLINT
+ 
+-    if (ggml_vk_mul_mat_mali(ctx, subctx, src0, src1, dst)) {
++    if (ggml_vk_mul_mat_mali(ctx, subctx, src0, src1, dst) || ggml_vk_mul_mat_adreno(ctx, subctx, src0, src1, dst)) {
+         return;
+     }
+ 
+@@ -9719,6 +9818,63 @@
+     ctx->prealloc_y_need_sync = true;
+ }
+ 
++// roar: attention without a mask on Adreno, as ggml_vk_flash_attn_mali but with mul_mm_adreno.comp. The caller has checked shapes and layout.
++// Returns false when the packed operands are larger than the GPU can bind (older Adrenos have small texel buffers).
++static bool ggml_vk_flash_attn_adreno(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * dst, float scale) {
++    const auto & dev = ctx->device;
++    const uint32_t D = q->ne[0], N = q->ne[1], heads = q->ne[2], KV = k->ne[1], KV4 = ROUNDUP_POW2(KV, 4), f16 = k->type == GGML_TYPE_F16;
++    const uint32_t cols = ADRENO_TILE, panels = CEIL_DIV(N, cols), rows_k = CEIL_DIV(KV, ADRENO_TILE) * ADRENO_TILE, rows_v = CEIL_DIV(D, ADRENO_TILE) * ADRENO_TILE;
++    const uint64_t budget = 64u << 20;   // measured on Adreno 750 for N = KV = 1500, 20 heads: 16 MB is 8% slower, 4 MB 2.5x, 128 MB no faster
++    const uint64_t score_bytes = uint64_t(panels) * cols * KV4 * 2;   // one head
++    const uint32_t at_once = std::clamp<uint64_t>(budget / score_bytes, 1, heads);
++    const uint32_t part = at_once > 1 ? panels : std::clamp<uint64_t>(budget / (score_bytes / panels), 1, panels), rounds = CEIL_DIV(heads, at_once) * CEIL_DIV(panels, part);
++    const uint64_t q_size = ROUNDUP_POW2(uint64_t(panels) * cols * D * 2 * heads, 256), k_size = ROUNDUP_POW2(uint64_t(rows_k) * D * 2 * heads, 256), v_size = ROUNDUP_POW2(uint64_t(rows_v) * KV4 * 2 * heads, 256);
++    const uint64_t s_size = ROUNDUP_POW2(score_bytes / panels * part * at_once, 256), i_size = uint64_t(panels) * cols * 4 * at_once;
++    const uint64_t at_k = q_size, at_v = at_k + k_size, at_s = at_v + v_size, at_i = at_s + s_size;
++    const auto & lim = dev->properties.limits;
++    if (at_s / 8 > lim.maxTexelBufferElements || std::max({ q_size, k_size, v_size, s_size }) > lim.maxStorageBufferRange) {
++        return false;
++    }
++    ggml_vk_grow_prealloc_y(ctx, subctx, at_i + i_size);
++    vk_pipeline pack_q = dev->pipeline_pack_b_adreno[0], pack_k = dev->pipeline_pack_a_adreno[f16 ? 1 : 2], pack_v = dev->pipeline_fa_adreno_v[f16];
++    vk_pipeline scores = dev->pipeline_fa_adreno_scores, softmax = dev->pipeline_fa_adreno_softmax, result = dev->pipeline_fa_adreno_result;
++    for (vk_pipeline & p : { std::ref(pack_q), std::ref(pack_k), std::ref(pack_v) }) {
++        ggml_pipeline_request_descriptor_sets(ctx, p, 1);
++    }
++    for (vk_pipeline & p : { std::ref(scores), std::ref(softmax), std::ref(result) }) {
++        ggml_pipeline_request_descriptor_sets(ctx, p, rounds);
++    }
++    const vk_subbuffer sq = { ctx->prealloc_y, 0, q_size }, sk = { ctx->prealloc_y, at_k, k_size }, sv = { ctx->prealloc_y, at_v, v_size }, ss = { ctx->prealloc_y, at_s, s_size }, si = { ctx->prealloc_y, at_i, i_size };
++
++    if (ctx->prealloc_y_need_sync) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++    const vk_pack_mali_push_constants pc_q = { D, N, 1, D, D * N, D * N * heads, heads, D, 0, scale };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pack_q, { ggml_vk_tensor_subbuffer(ctx, q), sq }, pc_q, { panels * cols, D, heads });
++    const vk_pack_a_adreno_push_constants pc_k = { KV, D, D, D, D * KV, 0 }, pc_v = { D, KV, KV4, D, D * KV, 0 };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { ggml_vk_tensor_subbuffer(ctx, k), sk }, pc_k, { rows_k, D, heads });
++    ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { ggml_vk_tensor_subbuffer(ctx, v), sv }, pc_v, { rows_v, KV4, heads });
++    for (uint32_t h = 0; h < heads; h += at_once) {
++        const uint32_t n = std::min(at_once, heads - h);
++        for (uint32_t first = 0; first < panels; first += part) {
++            const uint32_t count = std::min(part, panels - first), queries = std::min(count * cols, N - first * cols), groups = count * cols / 4;
++            ggml_vk_sync_buffers(ctx, subctx);
++            const vk_mat_mat_adreno_push_constants pc_s = { KV, queries, D, KV4, 0, 0, uint32_t(at_k / 8) + h * rows_k / 4 * D, (h * panels + first) * cols / 4 * D, n, n, 1, 1 };
++            ggml_vk_dispatch_pipeline(ctx, subctx, scores, { sq, ss }, pc_s, { queries, KV, n });
++            ggml_vk_sync_buffers(ctx, subctx);
++            const std::array<uint32_t, 3> pc_m = { KV, KV4, groups };
++            ggml_vk_dispatch_pipeline(ctx, subctx, softmax, { ss, si }, pc_m, { groups, 1, n });
++            ggml_vk_sync_buffers(ctx, subctx);
++            const vk_mat_mat_adreno_push_constants pc_r = { D, queries, KV4, D * heads, D, h * D + first * cols * D * heads, uint32_t(at_v / 8) + h * rows_v / 4 * KV4, 0, n, n, 1, 1 };
++            ggml_vk_dispatch_pipeline(ctx, subctx, result, { ss, ggml_vk_tensor_subbuffer(ctx, dst), si }, pc_r, { queries, D, n });
++        }
++    }
++    ctx->prealloc_y_last_pipeline_used = nullptr;
++    ctx->prealloc_y_last_tensor_used = nullptr;
++    ctx->prealloc_y_need_sync = true;
++    return true;
++}
++
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -9791,6 +9947,9 @@
+                 ggml_vk_flash_attn_mali(ctx, subctx, q, k, v, dst, params[0]);
+                 return;
+             }
++            if (ctx->device->adreno && ggml_vk_flash_attn_adreno(ctx, subctx, q, k, v, dst, params[0])) {
++                return;
++            }
+             const vk_flash_attn_mobile_push_constants pc = { N, KV, (uint32_t) neq2, params[0] };
+             vk_pipeline pipeline = mobile;
+             ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+@@ -14224,6 +14383,9 @@
+             ggml_vk_destroy_buffer(ctx->prealloc_y);
+         }
+         ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_y);
++        if (ctx->device->adreno && ctx->prealloc_size_y > 0) {
++            ctx->prealloc_y->texel_view = ctx->device->device.createBufferView({ {}, ctx->prealloc_y->buffer, vk::Format::eR16G16B16A16Sfloat, 0, std::min<uint64_t>(ctx->prealloc_size_y / 8, ctx->device->properties.limits.maxTexelBufferElements) * 8 });
++        }
+         ctx->prealloc_y_last_pipeline_used = nullptr;
+         ctx->prealloc_y_last_tensor_used = nullptr;
+         ctx->prealloc_y_last_k_padded = false;
+@@ -17740,7 +17902,7 @@
+             {
+                 ggml_type src0_type = op->src[0]->type;
+                 if (op->op == GGML_OP_MUL_MAT_ID) {
+-                    if (device->mali) {
++                    if (device->slack) {
+                         return false;   // roar: uses the general matmul, see device->mali
+                     }
+                     if (!ggml_vk_use_mul_mat_vec_id(op)) {
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -233,6 +233,9 @@
+ #endif // GGML_VULKAN_DEBUG
+ 
+ #define MAX_PARAMETER_COUNT 12
++// roar: shaders with vk_pipeline_struct::texel also see the scratch buffer (prealloc_y) at this binding, as 4 x F16 texels, which Adreno reads
++// through its texture cache
++#define TEXEL_BINDING MAX_PARAMETER_COUNT
+ 
+ #define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
+ 
+@@ -262,6 +265,7 @@
+     bool compile_pending {};
+     // set to true when the shader has been compiled
+     std::atomic<bool> compiled {};
++    bool texel {};   // roar: see TEXEL_BINDING
+     // number of registers used, extracted from pipeline executable properties
+     uint32_t register_count {};
+ 
+@@ -738,6 +742,17 @@
+     float eps;
+ };
+ 
++// roar: see mul_mm_adreno.comp, pack_a_adreno.comp, pack_b_adreno.comp (which takes vk_pack_mali_push_constants) and softmax_adreno.comp
++struct vk_mat_mat_adreno_push_constants {
++    uint32_t M, N, K, stride_d, batch_stride_d, offset_d, base_a, base_b, ne02, ne12, broadcast2, broadcast3;
++};
++
++struct vk_pack_a_adreno_push_constants {
++    uint32_t M, K, K4, stride, batch_stride, offset;
++};
++
++constexpr uint32_t ADRENO_TILE = 64;   // rows and columns of a workgroup, and of a panel
++
+ enum vk_rowwise_mali_op { ROWWISE_ADD, ROWWISE_MUL, ROWWISE_SILU, ROWWISE_GELU_ERF, ROWWISE_SCALE, ROWWISE_SIGMOID, ROWWISE_SWIGLU, ROWWISE_COUNT };   // as in rowwise_mali.comp
+ 
+ struct vk_device_struct {
+@@ -783,6 +798,10 @@
+     // roar: use the small-tile matmul shaders; and the most work put into one queue submit (0 = upstream's rule)
+     bool mobile_matmul {};
+     bool mali {};             // roar: Arm Valhall kernels
++    bool compute_barriers {}; // roar: dispatches wait for dispatches only, transfers have their own barriers
++    bool robust_off {};       // roar: robust buffer access is off for the whole device
++    bool adreno {};           // roar: Adreno kernels
++    bool slack {};            // roar: buffers get spare bytes at the end
+     uint64_t submit_flops_cap {};
+     bool rebar;
+     bool prefer_host_memory;
+@@ -904,9 +923,12 @@
+     vk_pipeline pipeline_rowwise_mali[ROWWISE_COUNT];
+     vk_pipeline pipeline_norm_mali[2][2];        // [NORM][with a multiply]
+     vk_pipeline pipeline_pack_mali[2];           // [B: F32, F16]
+-    // attention: Q packed and scaled, V transposed, scores, softmax, result; [K and V: F32, F16]
++    // roar: Adreno
++    vk_pipeline pipeline_matmul_adreno, pipeline_pack_a_adreno[3], pipeline_pack_b_adreno[2];   // [A: Q8_0, F16, F32], [B: F32, F16]
++    vk_pipeline pipeline_fa_adreno_v[2], pipeline_fa_adreno_scores, pipeline_fa_adreno_softmax, pipeline_fa_adreno_result;   // [V: F32, F16]
++    // attention: Q packed and scaled, V transposed, scores, softmax, result; [V: F32, F16]
+     vk_pipeline pipeline_fa_mali_q, pipeline_fa_mali_v[2], pipeline_fa_mali_scores[2], pipeline_fa_mali_softmax, pipeline_fa_mali_result;
+-    vk_pipeline pipeline_flash_attn_mobile[2];   // [K and V: F32, F16]
++    vk_pipeline pipeline_flash_attn_mobile[2];   // [V: F32, F16]
+     vk_pipeline pipeline_matmul_stream_k_fixup;
+     vk_pipeline pipeline_quantize_q8_1_x4;
+ 
+@@ -1156,6 +1178,7 @@
+     void * ptr;
+     size_t size = 0;
+     vk::DeviceAddress bda_addr {};
++    vk::BufferView texel_view {};   // roar: see TEXEL_BINDING
+ 
+     vk_device device;
+ 
+@@ -1167,6 +1190,7 @@
+ 
+         // bump before destroying, so a thread that sees the buffer gone also sees the new count
+         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
++        device->device.destroyBufferView(texel_view);
+         device->device.freeMemory(device_memory);
+         device->device.destroyBuffer(buffer);
+     }
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_adreno.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_adreno.comp
+@@ -0,0 +1,74 @@
++#version 450
++// roar: matrix multiply for Adreno. Both operands are packed as F16 first (pack_a_adreno.comp, pack_b_adreno.comp); A is read through the
++// texture cache, nothing goes through shared memory. One invocation computes 4 rows x 8 columns as sums of (4 columns) x (one row's value).
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#define F4 f16vec4
++#define WX 8     // blocks of 8 columns
++#define WY 16    // blocks of 4 rows
++// F16 holds only so large a sum, so the sums are added to F32 totals after this many values of K.
++#ifdef SCALED
++#define F32_EVERY 32
++#else
++#define F32_EVERY 64
++#endif
++layout(local_size_x = WX, local_size_y = WY) in;
++layout(binding = 0) readonly buffer B { F4 data_b[]; };
++#ifdef SCORES
++layout(binding = 1) writeonly buffer D { F4 data_d[]; };   // attention scores, packed as B of the second matmul
++#else
++layout(binding = 1) writeonly buffer D { float data_d[]; };
++#endif
++#ifdef SCALED
++layout(binding = 2) readonly buffer S { vec4 data_s[]; };  // a factor for each column
++#endif
++layout(binding = 12) uniform textureBuffer texels;         // the scratch buffer, which holds A
++layout(push_constant) uniform parameter {
++    uint M; uint N; uint K; uint stride_d; uint batch_stride_d; uint offset_d;
++    uint base_a; uint base_b;                              // in 4 values: A in the scratch buffer, B in its binding
++    uint ne02; uint ne12; uint broadcast2; uint broadcast3;
++} p;
++
++void main() {
++    const uint PA = WY, PB = WX * 2;                       // blocks of 4 rows or columns in a panel, which is what one workgroup reads
++    const uint batch = gl_WorkGroupID.z, i13 = batch / p.ne12, i12 = batch % p.ne12;
++    const uint row = gl_GlobalInvocationID.y * 4, col = gl_GlobalInvocationID.x * 8;
++    if (row >= p.M || col >= p.N) return;
++    const uint panels_a = (p.M + PA * 4 - 1) / (PA * 4), panels_b = (p.N + PB * 4 - 1) / (PB * 4);
++    const uint ia = p.base_a + (((i13 / p.broadcast3) * p.ne02 + i12 / p.broadcast2) * panels_a + gl_WorkGroupID.y) * PA * p.K + gl_LocalInvocationID.y;
++    const uint ib = p.base_b + (batch * panels_b + gl_WorkGroupID.x) * PB * p.K + gl_LocalInvocationID.x * 2;
++    F4 s[4][2];
++    vec4 t[4][2];
++    [[unroll]] for (uint r = 0; r < 4; r++) [[unroll]] for (uint c = 0; c < 2; c++) { s[r][c] = F4(0); t[r][c] = vec4(0); }
++    for (uint k0 = 0; k0 < p.K; k0 += F32_EVERY) {
++        [[dont_unroll]] for (uint k = k0; k < min(k0 + F32_EVERY, p.K); k += 4) {      // K is a multiple of 4 after packing
++            [[unroll]] for (uint j = 0; j < 4; j++) {
++                const F4 a = F4(texelFetch(texels, int(ia + (k + j) * PA)));
++                [[unroll]] for (uint c = 0; c < 2; c++) {
++                    const F4 b = data_b[ib + (k + j) * PB + c];
++                    [[unroll]] for (uint r = 0; r < 4; r++) s[r][c] += b * a[r];
++                }
++            }
++        }
++        [[unroll]] for (uint r = 0; r < 4; r++) [[unroll]] for (uint c = 0; c < 2; c++) { t[r][c] += vec4(s[r][c]); s[r][c] = F4(0); }
++    }
++#ifdef SCORES
++    const uint o = (batch * panels_b + gl_WorkGroupID.x) * PB * p.stride_d + gl_LocalInvocationID.x * 2;       // stride_d: this matmul's M, a multiple of 4
++    [[unroll]] for (uint r = 0; r < 4; r++) [[unroll]] for (uint c = 0; c < 2; c++) data_d[o + (row + r) * PB + c] = F4(t[r][c]);
++#else
++#ifdef SCALED
++    [[unroll]] for (uint c = 0; c < 2; c++) {
++        const vec4 f = data_s[(batch * panels_b + gl_WorkGroupID.x) * PB + gl_LocalInvocationID.x * 2 + c];
++        [[unroll]] for (uint r = 0; r < 4; r++) t[r][c] *= f;
++    }
++#endif
++    const uint base = p.offset_d + batch * p.batch_stride_d + row;
++    [[unroll]] for (uint c = 0; c < 8; c++) {
++        if (col + c < p.N) {
++            const uint o = base + (col + c) * p.stride_d;
++            [[unroll]] for (uint r = 0; r < 4; r++) if (row + r < p.M) data_d[o + r] = t[r][c >> 2][c & 3];
++        }
++    }
++#endif
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/pack_a_adreno.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/pack_a_adreno.comp
+@@ -0,0 +1,56 @@
++#version 450
++// roar: matmul operand A for mul_mm_adreno.comp: F16, [panel of PANEL x 4 rows][k][4 rows]. Rows past M and values past K become zero.
++// TRANSPOSED: A's rows are the columns of the source (attention's V).
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#ifdef A_Q8_0
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_scalar_block_layout : require
++struct Block { uint16_t d; u16vec4 q[4]; };
++layout(binding = 0, scalar) readonly buffer A { Block data_a[]; };
++#define STEP 8
++
++// Adreno turns F16 values below 2^-14 into 0. Models have block scales down there (4 of 10 blocks in Cohere's), so the scale is decoded
++// as integers. Weights that small themselves do become 0; packing A larger would keep them, but Cohere 2B's largest activations then overflow.
++float block_scale(uint h) {
++    const uint e = (h >> 10) & 31, m = h & 1023;
++    const float v = e == 0 ? float(m) * (1.0 / 16777216.0) : uintBitsToFloat(((e + 112) << 23) | (m << 13));
++    return (h & 0x8000) != 0 ? -v : v;
++}
++#else
++layout(binding = 0) readonly buffer A { A_TYPE data_a[]; };
++#define STEP 4
++#endif
++layout(local_size_x = 8, local_size_y = 16) in;
++#define PANEL 16    // WY of mul_mm_adreno.comp
++layout(binding = 1) writeonly buffer P { f16vec4 data_p[]; };
++layout(push_constant) uniform parameter { uint M; uint K; uint K4; uint stride; uint batch_stride; uint offset; } p;   // source strides in values or blocks
++
++void main() {
++    const uint group = gl_GlobalInvocationID.x, k = gl_GlobalInvocationID.y * STEP, batch = gl_WorkGroupID.z;
++    if (group * 4 >= ((p.M + PANEL * 4 - 1) / (PANEL * 4)) * PANEL * 4 || k >= p.K4) return;
++    const uint panels = (p.M + PANEL * 4 - 1) / (PANEL * 4), base = p.offset + batch * p.batch_stride;
++    float16_t v[STEP][4];
++    [[unroll]] for (uint r = 0; r < 4; r++) {
++        const uint row = group * 4 + r;
++        [[unroll]] for (uint i = 0; i < STEP; i++) v[i][r] = float16_t(0);
++        if (row < p.M) {
++#if defined(A_Q8_0)
++            const uint block = base + row * p.stride + (k >> 5);
++            const float d = block_scale(uint(data_a[block].d));
++            const ivec4 q = ivec4(data_a[block].q[(k >> 3) & 3]);        // by shifts: unpack8 gives wrong values on Adreno
++            [[unroll]] for (uint i = 0; i < 4; i++) {
++                v[i * 2][r]     = float16_t(float((q[i] << 24) >> 24) * d);
++                v[i * 2 + 1][r] = float16_t(float((q[i] << 16) >> 24) * d);
++            }
++#elif defined(TRANSPOSED)
++            [[unroll]] for (uint i = 0; i < 4; i++) if (k + i < p.K) v[i][r] = float16_t(data_a[base + (k + i) * p.stride + row]);
++#else
++            [[unroll]] for (uint i = 0; i < 4; i++) if (k + i < p.K) v[i][r] = float16_t(data_a[base + row * p.stride + k + i]);
++#endif
++        }
++    }
++    const uint o = ((batch * panels + group / PANEL) * p.K4 + k) * PANEL + group % PANEL;
++    [[unroll]] for (uint i = 0; i < STEP; i++) data_p[o + i * PANEL] = f16vec4(v[i][0], v[i][1], v[i][2], v[i][3]);
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/pack_b_adreno.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/pack_b_adreno.comp
+@@ -0,0 +1,26 @@
++#version 450
++// roar: matmul operand B for mul_mm_adreno.comp: F16, [panel of PANEL x 4 columns][k][4 columns]. Columns past N and values past K become zero.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++layout(local_size_x = 8, local_size_y = 16) in;
++#define PANEL 16    // 2 WX of mul_mm_adreno.comp
++layout(binding = 0) readonly buffer B { B_TYPE data_b[]; };
++layout(binding = 1) writeonly buffer P { f16vec4 data_p[]; };
++layout(push_constant) uniform parameter { uint K; uint N; uint nb0; uint nb1; uint nb2; uint nb3; uint ne2; uint K4; uint offset; float scale; } p;   // strides in values
++
++void main() {
++    const uint group = gl_GlobalInvocationID.x, k = gl_GlobalInvocationID.y * 4, batch = gl_WorkGroupID.z, panels = (p.N + PANEL * 4 - 1) / (PANEL * 4);
++    if (group >= panels * PANEL || k >= p.K4) return;
++    const uint base = p.offset + (batch % p.ne2) * p.nb2 + (batch / p.ne2) * p.nb3 + k * p.nb0;
++    f16vec4 v[4];
++    [[unroll]] for (uint i = 0; i < 4; i++) v[i] = f16vec4(0);
++    [[unroll]] for (uint c = 0; c < 4; c++) {
++        const uint col = group * 4 + c;
++        if (col < p.N) {
++            [[unroll]] for (uint i = 0; i < 4; i++) if (k + i < p.K) v[i][c] = float16_t(float(data_b[base + col * p.nb1 + i * p.nb0]) * p.scale);
++        }
++    }
++    const uint o = ((batch * panels + group / PANEL) * p.K4 + k) * PANEL + group % PANEL;
++    [[unroll]] for (uint i = 0; i < 4; i++) data_p[o + i * PANEL] = v[i];
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/softmax_adreno.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/softmax_adreno.comp
+@@ -0,0 +1,27 @@
++#version 450
++// roar: softmax step of attention on Adreno, in place on scores packed as in pack_b_adreno.comp: [panel of PANEL x 4 queries][k][4 queries].
++// Leaves exp(score - highest score) in the panels and 1 / sum for each query in binding 1.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++layout(local_size_x = 64) in;
++#define PANEL 16    // as in pack_b_adreno.comp
++layout(binding = 0) buffer S { f16vec4 data_s[]; };
++layout(binding = 1) writeonly buffer I { vec4 data_i[]; };
++layout(push_constant) uniform parameter { uint KV; uint KV4; uint groups; } p;     // groups: of 4 queries, whole panels
++
++void main() {
++    const uint group = gl_GlobalInvocationID.x;
++    if (group >= p.groups) return;
++    const uint g = gl_WorkGroupID.z * p.groups + group, at = (g / PANEL) * PANEL * p.KV4 + g % PANEL;
++    f16vec4 top = f16vec4(-65504);
++    for (uint k = 0; k < p.KV; k++) top = max(top, data_s[at + k * PANEL]);
++    vec4 sum = vec4(0);
++    for (uint k = 0; k < p.KV; k++) {
++        const vec4 e = exp(vec4(data_s[at + k * PANEL]) - vec4(top));
++        sum += e;
++        data_s[at + k * PANEL] = f16vec4(e);
++    }
++    [[unroll]] for (uint i = 0; i < 3; i++) if (p.KV + i < p.KV4) data_s[at + (p.KV + i) * PANEL] = f16vec4(0);
++    data_i[g] = 1.0 / sum;
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -442,7 +442,7 @@
+     return true;
+ #else
+     if (string_starts_with(name, "matmul_mobile_") || string_starts_with(name, "flash_attn_mobile_") ||
+-        name.find("_mali") != std::string::npos) {
++        name.find("_mali") != std::string::npos || name.find("_adreno") != std::string::npos) {
+         return true;
+     }
+ 
+@@ -859,6 +859,19 @@
+         string_to_spv("matmul_mali_" + a, "mul_mm_mali.comp", {{a == "q8_0" ? "A_Q8_0" : a == "f16" ? "A_F16" : "A_F32", "1"}}, true);
+     }
+ 
++    // roar: matmul and attention for Adreno GPUs; F16 math only
++    string_to_spv("pack_a_adreno_q8_0", "pack_a_adreno.comp", {{"A_Q8_0", "1"}}, true);
++    string_to_spv("matmul_adreno", "mul_mm_adreno.comp", {}, true);
++    string_to_spv("matmul_adreno_scores", "mul_mm_adreno.comp", {{"SCORES", "1"}}, true);
++    string_to_spv("matmul_adreno_scaled", "mul_mm_adreno.comp", {{"SCALED", "1"}}, true);
++    string_to_spv("softmax_adreno", "softmax_adreno.comp", {}, true);
++    for (const std::string t : {"f32", "f16"}) {
++        const std::string type = t == "f32" ? "float" : "float16_t";
++        string_to_spv("pack_a_adreno_" + t, "pack_a_adreno.comp", {{"A_TYPE", type}}, true);
++        string_to_spv("pack_a_adreno_turned_" + t, "pack_a_adreno.comp", {{"A_TYPE", type}, {"TRANSPOSED", "1"}}, true);
++        string_to_spv("pack_b_adreno_" + t, "pack_b_adreno.comp", {{"B_TYPE", type}}, true);
++    }
++
+     // roar: small-tile matmul for phone GPUs
+     for (const std::string a : {"q8_0", "f16", "f32"}) {
+         for (const std::string b : {"f32v", "f32", "f16"}) {

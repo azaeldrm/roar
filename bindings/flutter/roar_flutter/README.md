@@ -11,15 +11,15 @@ On-device speech-to-text plugin for Flutter: plug-and-play Android dictation ove
      roar_flutter:
        git:
          url: https://github.com/azaeldrm/roar.git
-         ref: main
+         ref: v0.2.1
          path: bindings/flutter/roar_flutter
    ```
 
 2. **Set up Android.** The engine, `dev.azaeldrm.roar:roar-android`, isn't on Maven Central. Unzip it from GitHub Releases into your app folder:
 
    ```sh
-   curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-android-v0.2.0-maven.zip
-   unzip -q roar-android-v0.2.0-maven.zip -d roar-maven
+   curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-android-v0.2.1-maven.zip
+   unzip -q roar-android-v0.2.1-maven.zip -d roar-maven
    ```
 
    Then add the folder to `android/build.gradle.kts`, which covers both your app and the plugin:
@@ -87,7 +87,7 @@ On-device speech-to-text plugin for Flutter: plug-and-play Android dictation ove
 
 ### Android (`RoarDictationController` & `RoarDictationBuilder`)
 
-`RoarDictationController` is a `ChangeNotifier` wired to the bundled Kotlin `dev.azaeldrm.roar.Roar` engine (microphone capture, runtime permissions, SHA-256 verified downloads, custom GGUF models, mirrors, Hexagon NPU / Vulkan / OpenCL / CPU routing with fallback, and the Vulkan crash guard).
+`RoarDictationController` is a `ChangeNotifier` wired to the bundled Kotlin `dev.azaeldrm.roar.Roar` engine (microphone capture, runtime permissions, SHA-256 verified downloads, custom GGUF models, mirrors, Hexagon NPU / Vulkan / CPU routing with fallback, and the Vulkan crash guard).
 
 - `status` transitions through `idle` -> `starting` -> `recording` -> `transcribing` -> `idle`.
 - `start()` checks that the model is ready **before** requesting microphone permission, ignores calls when not `idle`, and never steals a recording owned by another controller.
@@ -185,7 +185,7 @@ Future<String> transcribeClip(String modelPath, Float32List samples) async {
 | `RoarFlutter.openLibrary({backend, androidLibrary, path})` | Opens the native library (on Android locks one of `libroar.so`, `libroar_vulkan.so`, `libroar_hexagon.so` per process). |
 | `RoarFlutter.loadEngine(options, {androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
 | `library.abiVersion`, `library.models`, `library.findModel(id)` | ABI version (`2`) and catalog entries (`RoarModelInfo`: `id`, `name`, `fileName`, `size`, `sha256`, `url`, `gpu`, `hints`, `strict`, `npu`, `npuDecoder`, `gpuBackend`). |
-| `RoarEngineOptions` & `RoarBackend` | `cpu`, `gpu`, `hexagon`, `opencl`, `vulkan`, `auto`; `threads` (`1..8`; `0` is raised to `1`), `decoderBackend`, `dspLibDir`, `pipelineCacheDir`, `lowPriority`. |
+| `RoarEngineOptions` & `RoarBackend` | `cpu`, `gpu`, `hexagon`, `opencl` (deprecated; removed — use `vulkan`), `vulkan`, `auto`; `threads` (`1..8`; `0` is raised to `1`), `decoderBackend`, `dspLibDir`, `pipelineCacheDir`, `lowPriority`. |
 | `engine.transcribe(samples, {hints, language, cancelToken})` | Single-piece transcription (<= 30 s; audio longer than 30 s silently loses speech). `hints` are `", "`-separated with most important last. |
 | `engine.transcribeLong(samples, {strict, hints, language, cancelToken})` | Splits and transcribes audio of any length. `strict` enables stricter speech detection for models that hallucinate on silence — match the model's catalog `strict` flag. |
 | `Transcript` & `RoarTimings` | `text`, `language` (detected language, or the explicit `language` you passed when the model used it; `null` when neither), `detail`, `timings` (`melMs`, `encodeMs`, `decodeMs`, `totalMs`). |
@@ -239,17 +239,7 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
 - **Flutter >= 3.38.0** and **Dart >= 3.10.0** (stable Dart build hooks used by `roar_dart`).
 - **Android toolchain:** AGP 9+, Kotlin 2.4+, Java 17, `compileSdk 36`, `minSdk 31`, ABIs `arm64-v8a` and `x86_64`.
 - Resolves `dev.azaeldrm.roar:roar-android` from the unzipped Maven repository listed in your app's `android/build.gradle.kts` (see Quick start). The plugin alone also reads `ROAR_MAVEN_REPO` or `-ProarMavenRepo=<dir>`.
-- **Direct FFI on Android:** Choose ONE C-ABI library (`RoarAndroidLibrary.cpu`, `vulkan`, or `hexagon`) per process before first use. `libroar_opencl.so` exports JNI symbols only, so requesting `RoarBackend.opencl` via direct FFI throws `UnsupportedError` (note: the Kotlin `RoarAndroid` engine **does** use OpenCL where supported). If your app uses direct FFI exclusively and never uses `RoarAndroid`, you can exclude `libroar_opencl.so` (~6.5 MB) in `android/app/build.gradle.kts`:
-
-  ```kotlin
-  android {
-      packaging {
-          jniLibs {
-              excludes += "**/libroar_opencl.so"
-          }
-      }
-  }
-  ```
+- **Direct FFI on Android:** Choose ONE of the three C-ABI libraries (`RoarAndroidLibrary.cpu`, `vulkan`, or `hexagon`) per process before first use. OpenCL was removed from Roar, so requesting `RoarBackend.opencl` via direct FFI throws `UnsupportedError` (use `RoarBackend.vulkan` instead).
 
 ### Linux, Windows, and macOS
 

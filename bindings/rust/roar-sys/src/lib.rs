@@ -59,6 +59,8 @@ pub type roar_backend = i32;
 pub const ROAR_BACKEND_CPU: roar_backend = 0;
 pub const ROAR_BACKEND_GPU: roar_backend = 1;
 pub const ROAR_BACKEND_HEXAGON: roar_backend = 2;
+/// Deprecated: OpenCL was removed from Roar. Loading with this backend fails
+/// with [`ROAR_ERR_BACKEND`]; use [`ROAR_BACKEND_VULKAN`] instead.
 pub const ROAR_BACKEND_OPENCL: roar_backend = 3;
 pub const ROAR_BACKEND_VULKAN: roar_backend = 4;
 pub const ROAR_BACKEND_AUTO: roar_backend = 5;

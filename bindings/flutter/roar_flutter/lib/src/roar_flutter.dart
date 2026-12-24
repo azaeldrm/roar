@@ -8,7 +8,6 @@ import 'android_environment.dart';
 /// The three Android native libraries that export Roar's C ABI.
 ///
 /// Only ONE of these may be loaded per Android process, chosen before first use.
-/// `libroar_opencl.so` exports JNI symbols only and cannot be used through FFI.
 enum RoarAndroidLibrary {
   /// CPU-only library (`libroar.so`, `arm64-v8a` + `x86_64`).
   cpu('libroar.so'),
@@ -34,7 +33,7 @@ enum RoarAndroidLibrary {
 ///   open (for example Vulkan on an x86_64 emulator) still permits falling back
 ///   to CPU.
 /// - Rejects [RoarBackend.opencl] with a clear [UnsupportedError] because
-///   `libroar_opencl.so` exports JNI symbols only.
+///   OpenCL was removed from Roar.
 /// - Extracts `assets/dsp/libggml-htp-v75.so` and prepares the Vulkan pipeline
 ///   cache directory through the Android Kotlin plugin.
 ///
@@ -81,8 +80,7 @@ abstract final class RoarFlutter {
     switch (backend) {
       case RoarBackend.opencl:
         throw UnsupportedError(
-          'OpenCL is not available via Dart FFI on Android: '
-          'libroar_opencl.so exports JNI symbols only. '
+          'OpenCL was removed from Roar. '
           'Use RoarBackend.vulkan, RoarBackend.hexagon, or RoarBackend.cpu.',
         );
       case RoarBackend.cpu:

@@ -19,8 +19,9 @@ final RegExp _contentRangeRegex = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
 
 /// Recommends the default built-in model ID for the current hardware.
 ///
-/// Mirrors `recommendedModel` in Roar's TypeScript SDK: returns `"whisper"`
-/// when a hardware accelerator (NPU or GPU) is available, otherwise `"nano"`.
+/// Returns `"whisper"` when an NPU or a desktop GPU is available, otherwise
+/// `"nano"`. On a phone, leave [gpu] false: Roar's Android SDKs recommend
+/// `"whisper"` only with an NPU, because it takes seconds on a phone's GPU.
 String recommendedModel({bool npu = false, bool gpu = false}) =>
     (npu || gpu) ? 'whisper' : 'nano';
 

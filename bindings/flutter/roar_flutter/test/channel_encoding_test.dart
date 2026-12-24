@@ -151,6 +151,11 @@ void main() {
           await android.recommendedModel(npu: false, gpu: false),
           equals('nano'),
         );
+        expect(
+          await android.recommendedModel(npu: false, gpu: true),
+          equals('nano'),
+        );
+        expect(await android.recommendedModel(npu: false), equals('nano'));
 
         final st = await android.modelState('whisperSmall');
         expect(st.model, equals('whisperSmall'));

@@ -56,7 +56,7 @@ data class Heard @JvmOverloads constructor(
   val processor: String,
   /** Duration in milliseconds of the engine's most recent model load. */
   val loadMs: Long = 0L,
-  /** Detailed route that produced the result (e.g. `"NPU+Vulkan"`, `"NPU+CPU"`, `"GPU+Vulkan"`, `"GPU+OpenCL"`, `"CPU"`). */
+  /** Detailed route that produced the result (e.g. `"NPU+Vulkan"`, `"NPU+CPU"`, `"GPU+Vulkan"`, `"CPU"`). */
   val route: String = processor,
   /** Why the result did not run on the model's first startup-eligible route: `"load"`, `"transcribe"`, or null. */
   val fallbackReason: String? = null,
@@ -74,7 +74,7 @@ data class LoadResult(
   val alreadyLoaded: Boolean,
   /** Processor holding the loaded model: `"NPU"`, `"GPU"`, or `"CPU"`. */
   val processor: String,
-  /** Detailed route holding the loaded model (e.g. `"NPU+Vulkan"`, `"NPU+CPU"`, `"GPU+Vulkan"`, `"GPU+OpenCL"`, `"CPU"`). */
+  /** Detailed route holding the loaded model (e.g. `"NPU+Vulkan"`, `"NPU+CPU"`, `"GPU+Vulkan"`, `"CPU"`). */
   val route: String,
   /** True when an NPU route was first and the loaded model landed on GPU or CPU. */
   val fellBack: Boolean,
@@ -84,7 +84,7 @@ data class LoadResult(
 
 /**
  * On-device Android speech-to-text engine: downloads and verifies models, supports custom GGUF models and download
- * mirrors, records from the microphone, and transcribes locally on NPU, GPU (Vulkan or OpenCL), or CPU. Call [close]
+ * mirrors, records from the microphone, and transcribes locally on NPU, Vulkan GPU, or CPU. Call [close]
  * when done.
  */
 class Roar @JvmOverloads constructor(
@@ -95,7 +95,7 @@ class Roar @JvmOverloads constructor(
    * When true, requests low Vulkan GPU queue priority (`GGML_VK_PRIORITY=low`) so UI rendering takes precedence over
    * transcription. Process-wide and sticky once any [Roar] instance sets it, and only effective before the first
    * Vulkan library (`libroar_vulkan.so` or `libroar_hexagon.so`) loads. Defaults to false, leaving the variable
-   * untouched (OpenCL always uses low priority).
+   * untouched.
    */
   lowGpuPriority: Boolean = false,
 ) : AutoCloseable {
@@ -155,7 +155,7 @@ class Roar @JvmOverloads constructor(
           runCatching { listener?.onLevel(level, ms) }
         },
         onPiece = onPiece,
-        cpuOnly = ModelPin.encodesOnCpu(pin, openclUsable = gpuSupported, npuUsable = npuSupported, vulkanUsable = vulkanSupported, maliShaders = Engine.maliShaders),
+        cpuOnly = ModelPin.encodesOnCpu(pin, npuUsable = npuSupported, vulkanUsable = vulkanSupported),
       )
     },
     fileFor = registry::fileProvider,
@@ -172,9 +172,8 @@ class Roar @JvmOverloads constructor(
   )
 
   init {
-    // Compiled GPU kernels and Vulkan pipelines survive app runs.
+    // Compiled Vulkan pipelines survive app runs.
     Engine.requestLowVulkanPriority(lowGpuPriority)
-    Engine.kernelCache = File(app.cacheDir, "opencl-kernels")
     Engine.vulkanPipelineCache = File(app.cacheDir, "vulkan-pipelines")
     Engine.dspAssetPresent = { dspPackaged }
     Engine.dspLibDir = { DspAssets.ensureExtracted(File(app.filesDir, "roar-dsp"), appVersionTag(app), dspSource) }
@@ -196,8 +195,8 @@ class Roar @JvmOverloads constructor(
   /** Whether this phone has the Hexagon v75 NPU and this APK packages the DSP skeleton asset. */
   val npuSupported: Boolean get() = Engine.npuSupported
 
-  /** Whether this phone can load the OpenCL GPU engine (Adreno/Intel GPU, or NPU-capable Snapdragon). */
-  val gpuSupported: Boolean get() = Engine.gpuEngineUsable
+  /** Whether this phone can run speech on its GPU. Vulkan is the only GPU backend, so this is [vulkanSupported]. */
+  val gpuSupported: Boolean get() = vulkanSupported
 
   /**
    * Whether this phone can use the Vulkan GPU backend (arm64-v8a, and not disabled by prior failures): Vulkan 1.2+, or on

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. v0.2.0). Defaults to <package.json version>-dev.g<short sha>."
+        description: "Release version (e.g. v0.2.1). Defaults to <package.json version>-dev.g<short sha>."
         required: false
         type: string
 

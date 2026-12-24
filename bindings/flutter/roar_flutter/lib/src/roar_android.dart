@@ -5,7 +5,7 @@ import 'roar_android_platform.dart';
 ///
 /// Provides microphone recording, Android runtime permission handling,
 /// SHA-256 verified downloads, custom GGUF registration, HTTPS mirrors,
-/// NPU/Vulkan/OpenCL/CPU routing with fallback, and Vulkan crash protection.
+/// NPU/Vulkan/CPU routing with fallback, and Vulkan crash protection.
 ///
 /// Note: using [RoarAndroid] and a direct FFI `RoarEngine` at the same time
 /// loads and holds two separate models in memory.
@@ -35,18 +35,20 @@ class RoarAndroid {
   /// Whether this phone has a supported Hexagon v75 NPU and packaged DSP asset.
   Future<bool> npuSupported() => _effectivePlatform.npuSupported();
 
-  /// Whether the OpenCL GPU engine is usable on this phone.
+  /// Whether the Vulkan GPU engine is usable on this phone (same as [vulkanSupported]).
   Future<bool> gpuSupported() => _effectivePlatform.gpuSupported();
 
   /// Whether the Vulkan GPU engine is usable on this phone.
   Future<bool> vulkanSupported() => _effectivePlatform.vulkanSupported();
 
   /// Recommended default catalog model ID for this device's hardware
-  /// (`"whisper"` when NPU or GPU is available, else `"nano"`).
+  /// (`"whisper"` with a supported NPU, else `"nano"`).
+  ///
+  /// [gpu] is accepted for compatibility and doesn't change the result: on the
+  /// GPU alone, Whisper Large-v3-Turbo takes seconds for a short clip.
   Future<String> recommendedModel({bool? npu, bool? gpu}) async {
     final hasNpu = npu ?? await npuSupported();
-    final hasGpu = gpu ?? await gpuSupported();
-    return (hasNpu || hasGpu) ? 'whisper' : 'nano';
+    return hasNpu ? 'whisper' : 'nano';
   }
 
   /// Refreshes and returns the current state of [model].

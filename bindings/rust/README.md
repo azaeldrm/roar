@@ -10,7 +10,7 @@ On-device speech-to-text for Rust (`roar-stt`, imported as `roar`, targeting `ro
 
 ```toml
 [dependencies]
-roar-stt = { git = "https://github.com/azaeldrm/roar", branch = "main", features = ["download", "vendored"] }
+roar-stt = { git = "https://github.com/azaeldrm/roar", tag = "v0.2.1", features = ["download", "vendored"] }
 ```
 
 - **`vendored`** builds Roar's C++ core from the same Git checkout via CMake (needs CMake and a C++17 compiler) and links it statically. Drop `vendored` to link your own `libroar` (see [Library lookup](#library-lookup)).
@@ -303,7 +303,7 @@ let _ = (
 
 ### Engine options and backends
 
-`Backend` variants: `Cpu`, `Gpu`, `Hexagon`, `OpenCl`, `Vulkan`, `Auto`, `Unknown(i32)`.
+`Backend` variants: `Cpu`, `Gpu`, `Hexagon`, `OpenCl` (deprecated; OpenCL was removed — loading fails with `ErrorKind::Backend`, use `Vulkan`), `Vulkan`, `Auto`, `Unknown(i32)`.
 
 `EngineOptions::threads` accepts `1..=8` (`threads: 0` is silently raised to `1` by the native library). Both `Engine` and `Chunker` free native resources on `Drop` and also expose idempotent `close()` and `is_closed()` (calls after `close()` return `ErrorKind::Closed`).
 
@@ -575,7 +575,7 @@ fn main() -> roar::Result<()> {
 - `Engine::transcribe` handles up to 30 s (`MAX_PIECE_SAMPLES`); longer input silently loses speech.
 - `split` returns `0` pieces for empty audio and pads any piece under 1.1 s (`MIN_PIECE_SAMPLES`) with trailing zeros, so its audio slice can be longer than `end - start`.
 - `DictationSession` and `Chunker` retain the recording's 16-bit PCM buffer in memory (~115 MB per hour).
-- On Android, `libroar_opencl.so` exports only JNI symbols and is not reachable over the C ABI; use `libroar.so`, `libroar_vulkan.so`, or `libroar_hexagon.so`. Only one Roar C-ABI library may be loaded per process.
+- On Android, `libroar.so`, `libroar_vulkan.so`, and `libroar_hexagon.so` all export the C ABI. Only one Roar C-ABI library may be loaded per process.
 - Long-running server processes on glibc that load and drop engines repeatedly may set `MALLOC_ARENA_MAX=1` to keep per-thread allocator arenas from growing resident memory.
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and leave out the rest while returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 

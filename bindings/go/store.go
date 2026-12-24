@@ -80,7 +80,9 @@ type CustomModel struct {
 }
 
 // RecommendedModel returns the recommended built-in model ID for the device's
-// hardware capabilities ("whisper" when an NPU or GPU is available, otherwise "nano").
+// hardware capabilities ("whisper" when an NPU or a desktop GPU is available, otherwise "nano").
+// On a phone, pass gpu as false: Roar's Android SDKs recommend "whisper" only
+// with an NPU, because it takes seconds on a phone's GPU.
 func RecommendedModel(npu, gpu bool) string {
 	if npu || gpu {
 		return "whisper"

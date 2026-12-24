@@ -11,7 +11,6 @@ internal enum class RouteKind(
   HEXAGON_VULKAN("NPU", "NPU+Vulkan", true),
   HEXAGON_CPU("NPU", "NPU+CPU", false),
   VULKAN("GPU", "GPU+Vulkan", true),
-  OPENCL("GPU", "GPU+OpenCL", false),
   CPU("CPU", "CPU", false),
 }
 
@@ -104,7 +103,7 @@ internal data class ModelPin(
       displayName = f.name,
     )
 
-    /** Whisper large-v3-turbo (OpenAI, MIT) Q8_0 GGUF: Hexagon NPU (+ Vulkan/CPU decoder), OpenCL GPU, CPU. */
+    /** Whisper large-v3-turbo (OpenAI, MIT) Q8_0 GGUF: Hexagon NPU (+ Vulkan/CPU decoder), Vulkan GPU, CPU. */
     val whisper = fromFile(Catalog.whisper)
 
     /** Whisper small (OpenAI, MIT) Q8_0 GGUF: Hexagon NPU (+ Vulkan/CPU decoder), Vulkan GPU, CPU. */
@@ -139,31 +138,20 @@ internal data class ModelPin(
     fun npuSupported(abis: List<String>, socModel: String?, board: String?): Boolean =
       "arm64-v8a" in abis && (socModel?.uppercase()?.startsWith("SM8650") == true || board.equals("pineapple", ignoreCase = true))
 
-    /** Whether ggml's OpenCL engine has kernels for this phone's GPU: Adreno (Qualcomm) or Intel's. A Mali GPU
-     * (MediaTek and the like) is rejected by ggml-opencl, so roar skips OpenCL there. */
-    fun gpuSupported(manufacturer: String?): Boolean {
+    /** Whether the phone's GPU can't be an Arm Mali, so its driver needn't be asked: a Snapdragon has an Adreno, and an
+     * Intel chip its own GPU. [npu] covers a Snapdragon with an unknown [manufacturer] (Build.SOC_MANUFACTURER). */
+    fun hasOwnGpu(manufacturer: String?, npu: Boolean): Boolean {
       val maker = manufacturer?.trim()?.lowercase().orEmpty()
-      return maker.contains("qualcomm") || maker == "qti" || maker.contains("intel")
+      return npu || maker.contains("qualcomm") || maker == "qti" || maker.contains("intel")
     }
-
-    /** Whether this phone can load the OpenCL GPU engine: an Adreno/Intel GPU, or an NPU-capable Snapdragon. */
-    fun gpuEngineUsable(manufacturer: String?, npu: Boolean): Boolean = npu || gpuSupported(manufacturer)
 
     /**
      * Ordered execution routes for [pin] on this phone:
      * - NPU phone (when [pin] allows NPU): Hexagon+Vulkan (if Vulkan usable), then Hexagon+CPU.
-     * - GPU route: `VULKAN` -> SpeechVulkan if Vulkan usable; `OPENCL` -> SpeechOpencl if OpenCL usable, else SpeechVulkan
-     *   on a Mali that runs roar's shaders ([maliShaders]): OpenCL has no kernels for a Mali, and other GPUs without OpenCL
-     *   are unmeasured with these models.
+     * - Vulkan GPU (when [pin] allows a GPU and Vulkan is usable, see [VulkanTier]).
      * - CPU last, always.
      */
-    fun routeOrder(
-      pin: ModelPin,
-      npuUsable: Boolean,
-      openclUsable: Boolean,
-      vulkanUsable: Boolean,
-      maliShaders: Boolean = false,
-    ): List<RouteKind> {
+    fun routeOrder(pin: ModelPin, npuUsable: Boolean, vulkanUsable: Boolean): List<RouteKind> {
       val routes = ArrayList<RouteKind>(4)
       if (npuUsable && pin.npuDecoder != null) {
         if (pin.npuDecoder == NpuDecoder.VULKAN && vulkanUsable) {
@@ -171,24 +159,15 @@ internal data class ModelPin(
         }
         routes += RouteKind.HEXAGON_CPU
       }
-      when (pin.gpu) {
-        GpuBackend.VULKAN -> if (vulkanUsable) routes += RouteKind.VULKAN
-        GpuBackend.OPENCL -> if (openclUsable) routes += RouteKind.OPENCL else if (vulkanUsable && maliShaders) routes += RouteKind.VULKAN
-        null -> Unit
-      }
+      if (pin.gpu == GpuBackend.VULKAN && vulkanUsable) routes += RouteKind.VULKAN
       routes += RouteKind.CPU
       return routes
     }
 
     /** Whether [pin]'s encoder runs on the CPU here (i.e. CPU is the first route), so a recording isn't cut into
      * pieces before 30 s. Follows the exact same routing as [routeOrder], including Vulkan being marked broken. */
-    fun encodesOnCpu(
-      pin: ModelPin,
-      openclUsable: Boolean,
-      npuUsable: Boolean = false,
-      vulkanUsable: Boolean = false,
-      maliShaders: Boolean = false,
-    ): Boolean = routeOrder(pin, npuUsable, openclUsable, vulkanUsable, maliShaders).first() == RouteKind.CPU
+    fun encodesOnCpu(pin: ModelPin, npuUsable: Boolean = false, vulkanUsable: Boolean = false): Boolean =
+      routeOrder(pin, npuUsable, vulkanUsable).first() == RouteKind.CPU
 
     /** Parses `Content-Range: bytes <start>-<end>/<total>` when it extends to the end of the resource (`end == total - 1`). */
     fun parseContentRange(header: String?): ContentRange? {

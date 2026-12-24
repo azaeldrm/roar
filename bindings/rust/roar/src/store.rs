@@ -58,8 +58,9 @@ const IO_BUF_LEN: usize = 128 * 1024;
 
 /// Returns the recommended built-in model ID for the device's hardware capabilities.
 ///
-/// Mirrors Roar's `recommendedModel`: returns `"whisper"` when an NPU or GPU accelerator is
-/// available (`has_accelerator == true`), and `"nano"` on CPU-only devices.
+/// Returns `"whisper"` when an NPU or a desktop GPU is available (`has_accelerator == true`), and
+/// `"nano"` otherwise. On a phone, pass `true` only for an NPU: Whisper Large-v3-Turbo takes
+/// seconds on a phone's GPU.
 pub fn recommended_model(has_accelerator: bool) -> &'static str {
     if has_accelerator {
         "whisper"

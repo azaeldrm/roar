@@ -398,7 +398,7 @@ final class RoarHeard {
   /// Duration in milliseconds of the engine's most recent model load.
   final int loadMs;
 
-  /// Detailed route (e.g. `"NPU+Vulkan"`, `"GPU+OpenCL"`, `"CPU"`).
+  /// Detailed route (e.g. `"NPU+Vulkan"`, `"GPU+Vulkan"`, `"CPU"`).
   final String route;
 
   /// Fallback reason (`"load"`, `"transcribe"`), or `null`.
@@ -620,7 +620,7 @@ enum RoarAndroidGpuBackend {
   /// Vulkan GPU backend.
   vulkan('vulkan'),
 
-  /// OpenCL GPU backend.
+  /// Deprecated alias for [vulkan]; OpenCL was removed from Roar, so this runs on Vulkan.
   opencl('opencl'),
 
   /// Disable GPU backends (CPU or NPU only).

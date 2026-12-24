@@ -14,9 +14,12 @@ const (
 	BackendCPU     Backend = C.ROAR_BACKEND_CPU
 	BackendGPU     Backend = C.ROAR_BACKEND_GPU
 	BackendHexagon Backend = C.ROAR_BACKEND_HEXAGON
-	BackendOpenCL  Backend = C.ROAR_BACKEND_OPENCL
-	BackendVulkan  Backend = C.ROAR_BACKEND_VULKAN
-	BackendAuto    Backend = C.ROAR_BACKEND_AUTO
+	// BackendOpenCL (deprecated) is retained for C ABI compatibility (enum value 3).
+	// OpenCL was removed from Roar; loading an engine with BackendOpenCL fails
+	// with ErrBackend. Use BackendVulkan instead.
+	BackendOpenCL Backend = C.ROAR_BACKEND_OPENCL
+	BackendVulkan Backend = C.ROAR_BACKEND_VULKAN
+	BackendAuto   Backend = C.ROAR_BACKEND_AUTO
 )
 
 func (b Backend) String() string {

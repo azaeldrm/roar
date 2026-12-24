@@ -34,8 +34,8 @@ internal class EngineLoadResult(
 )
 
 /**
- * Loads a native backend library at most once, always applying [configure] (e.g. Vulkan pipeline cache or OpenCL
- * settings) before loading so ggml sees the environment variables at first device enumeration.
+ * Loads a native backend library at most once, always applying [configure] (e.g. the Vulkan pipeline
+ * cache) before loading so ggml sees the environment variables at first device enumeration.
  */
 internal class NativeLibraryLoader(
   private val configure: () -> Unit,

@@ -285,7 +285,7 @@ class CustomModelsAndMirrorsTest {
     val hash = sha256Hex(payload)
     val builtinPin = ModelPin(
       id = "whisper",
-      gpu = GpuBackend.OPENCL,
+      gpu = GpuBackend.VULKAN,
       prompt = true,
       strict = false,
       name = "whisper-test",

@@ -41,6 +41,15 @@ fn backend_preserves_unknown_values() {
 }
 
 #[test]
+fn opencl_backend_returns_backend_error() {
+    let err = EngineOptions::new("definitely-missing.gguf")
+        .backend(Backend::OpenCl)
+        .load()
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Backend);
+}
+
+#[test]
 fn status_names_cover_known_and_unknown() {
     assert_eq!(status_name(roar_sys::ROAR_OK), "ok");
     assert_eq!(status_name(roar_sys::ROAR_ERR_INVALID_ARG), "invalid_arg");
