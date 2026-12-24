@@ -15,6 +15,11 @@ const windows = process.platform === "win32";
 const read = (p) => readFileSync(join(root, p), "utf8");
 const readCatalog = () => JSON.parse(read("core/models.json"));
 
+// The release checks (scripts and their tests) and this file must name the things they reject
+// (retired and proprietary files, build-machine paths).
+const namesBannedThings = (rel) =>
+  /^scripts\/(?:(?:release-apk-check|verify-aar|package-release)(?:\.sh|\.test\.mjs|\/.+)|repo-policy\.test\.mjs)$/.test(rel);
+
 function listRepoFiles() {
   return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
     cwd: root,
@@ -62,15 +67,6 @@ test("generated catalog files are current with core/models.json", () => {
 });
 
 test("no repo file mentions QNN, ONNX Runtime, roar_npu, or Qualcomm AI Hub", () => {
-  const allowlist = new Set([
-    "scripts/release-apk-check.sh",
-    "scripts/release-apk-check.test.mjs",
-    "scripts/verify-aar.sh",
-    "scripts/verify-aar.test.mjs",
-    "scripts/package-release.sh",
-    "scripts/package-release.test.mjs",
-    "scripts/repo-policy.test.mjs",
-  ]);
   const forbidden = [
     [/\bqnn\b/i, "QNN"],
     [/libQnn/i, "libQnn"],
@@ -84,7 +80,7 @@ test("no repo file mentions QNN, ONNX Runtime, roar_npu, or Qualcomm AI Hub", ()
   ];
   const violations = [];
   for (const rel of listRepoFiles()) {
-    if (allowlist.has(rel) || rel.endsWith(".jar")) continue;
+    if (namesBannedThings(rel) || rel.endsWith(".jar")) continue;
     const buf = readFileSync(join(root, rel));
     if (buf.includes(0)) continue;
     const text = buf.toString("utf8");
@@ -104,18 +100,6 @@ test("no repo file mentions QNN, ONNX Runtime, roar_npu, or Qualcomm AI Hub", ()
 });
 
 test("no tracked source outside the allowlist mentions retired OpenCL identifiers", () => {
-  // Allowlist: release/packaging verification scripts & tests that actively reject
-  // retired OpenCL artifacts, this policy test, and README.md upgrade notes.
-  const allowlist = new Set([
-    "scripts/release-apk-check.sh",
-    "scripts/release-apk-check.test.mjs",
-    "scripts/verify-aar.sh",
-    "scripts/verify-aar.test.mjs",
-    "scripts/package-release.sh",
-    "scripts/package-release.test.mjs",
-    "scripts/repo-policy.test.mjs",
-    "README.md",
-  ]);
   const forbidden = [
     [/libroar_opencl/i, "libroar_opencl"],
     [/SpeechOpencl/i, "SpeechOpencl"],
@@ -124,7 +108,7 @@ test("no tracked source outside the allowlist mentions retired OpenCL identifier
   ];
   const violations = [];
   for (const rel of listTrackedFiles()) {
-    if (allowlist.has(rel) || rel.endsWith(".jar")) continue;
+    if (namesBannedThings(rel) || rel === "README.md" || rel.endsWith(".jar")) continue; // README: upgrade notes
     const buf = readFileSync(join(root, rel));
     if (buf.includes(0)) continue;
     const text = buf.toString("utf8");
@@ -690,13 +674,6 @@ test("release.yml uses only actions/* and --no-daemon, and no script or workflow
 });
 
 test("no repo file contains private home paths or personal email addresses", () => {
-  const pathAllow = new Set([
-    "scripts/repo-policy.test.mjs",
-    "scripts/verify-aar.sh",
-    "scripts/verify-aar.test.mjs",
-    "scripts/package-release.sh",
-    "scripts/package-release.test.mjs",
-  ]);
   const emailAllow = new Set(["LICENSES.md", "scripts/repo-policy.test.mjs"]);
 
   const absPathRe = /\/srv\/|\/home\/[A-Za-z0-9._-]+|\/Users\/[A-Za-z0-9._-]+/;
@@ -709,7 +686,7 @@ test("no repo file contains private home paths or personal email addresses", () 
     if (buf.includes(0)) continue;
     const text = buf.toString("utf8");
 
-    if (!pathAllow.has(rel)) {
+    if (!namesBannedThings(rel)) {
       const m = absPathRe.exec(text);
       if (m) violations.push(`${rel}: private absolute path ("${m[0]}")`);
     }
