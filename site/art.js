@@ -13,7 +13,10 @@
     set(x, y, k) { if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.d[y * this.w + x] = k; return this; }
     // Fill a polygon: a cell is in when its centre is inside. `only` restricts it to cells already holding those keys.
     poly(k, pts, only) {
-      for (let y = 0; y < this.h; y++) for (let x = 0; x < this.w; x++) {
+      let x0 = this.w, y0 = this.h, x1 = -1, y1 = -1;
+      for (const [px, py] of pts) { if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py; }
+      const ym = Math.min(this.h - 1, Math.ceil(y1)), xm = Math.min(this.w - 1, Math.ceil(x1));
+      for (let y = Math.max(0, Math.floor(y0)); y <= ym; y++) for (let x = Math.max(0, Math.floor(x0)); x <= xm; x++) {
         const px = x + 0.5, py = y + 0.5; let inside = false;
         for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
           const [xi, yi] = pts[i], [xj, yj] = pts[j];
@@ -58,7 +61,7 @@
   }
   const ascii = (rows) => { const g = new Grid(Math.max(...rows.map((r) => r.length)), rows.length); rows.forEach((r, y) => [...r].forEach((k, x) => k !== " " && g.set(x, y, k))); return g; };
 
-  const S = {}; // name -> Grid
+  const S = {}, lazy = (name, fn) => Object.defineProperty(S, name, { configurable: true, enumerable: true, get() { const v = fn(); Object.defineProperty(S, name, { value: v, enumerable: true }); return v; } }); // name -> Grid (heavy vector sprites build on first use)
 
   // ---------- the dragon ----------
   // One drawing in curves: a long narrow muzzle, and a single line running nose, brow, horn, neck.
@@ -81,7 +84,7 @@
   };
 
   // ---------- A: Banner Crest, 48 grid: the full head and neck, outlined, with sound ----------
-  S.crest = (() => {
+  lazy("crest", () => {
     const g = new Grid(48, 48);
     const d = new Grid(48, 48);
     d.path("g", DR.horn2, null, 53).path("r", DR.fins, null, 53).path("R", DR.neck, null, 53).path("r", DR.back, "R", 53).path("G", DR.throat, "R", 53);
@@ -92,7 +95,7 @@
     d.outline("K"); g.stamp(d, 0, 1);
     g.dots("R", [[44, 17, 1, 1], [45, 18, 1, 5], [44, 23, 1, 1]]).dots("o", [[46, 14, 1, 2], [47, 16, 1, 9], [46, 25, 1, 2]]);
     return g;
-  })();
+  });
 
   // ---------- B: Ember Jaw, 48 grid: head only, flat colour, no outline ----------
   // `shut` turns the lower jaw up around its hinge, in degrees; the open mouth is the mark.
@@ -107,16 +110,25 @@
     return g.path("G", DR.horn).path("K", DR.brow).path("y", DR.eye);
   };
   // Masters: one per grid, so the mark always lands on whole pixels. 48 serves 48, 96, 192; 32 serves 32, 64; 24 and 16 serve themselves.
-  S.jaw = head(48); S.jaw32 = head(32); S.jaw24 = head(24);
-  // The roar: jaw shut, half, open, then the sound leaves in two bursts. 64 x 48 frames.
+  lazy("jaw", () => head(48)); lazy("jaw32", () => head(32)); lazy("jaw24", () => head(24));
+  // The roar: jaw shut, half, open, then the sound leaves in two bursts. 64 x 48 frames (reusing S.jaw for open frames).
   const arc = (g, x, y, h, k) => g.dots(k, [[x, y - h, 1, 2], [x + 1, y - h + 2, 1, 2 * h - 4], [x, y + h - 2, 1, 2]]);
-  const RF = [22, 11, 0, 0, 0, 0].map((a, i) => { const g = new Grid(64, 48).stamp(head(48, a), 0, 0); if (i === 3 || i === 4) arc(g, 50, 20, 5, "R"); if (i === 4 || i === 5) arc(g, 54, 20, 8, "o"); if (i === 5) arc(g, 58, 20, 11, "y"); return g; });
-  S.roar = new Grid(384, 48); RF.forEach((g, i) => S.roar.stamp(g, i * 64, 0));
+  lazy("roar", () => {
+    const open = S.jaw, strip = new Grid(384, 48);
+    [head(48, 22), head(48, 11), open, open, open, open].forEach((h, i) => {
+      const g = new Grid(64, 48).stamp(h, 0, 0);
+      if (i === 3 || i === 4) arc(g, 50, 20, 5, "R");
+      if (i === 4 || i === 5) arc(g, 54, 20, 8, "o");
+      if (i === 5) arc(g, 58, 20, 11, "y");
+      strip.stamp(g, i * 64, 0);
+    });
+    return strip;
+  });
 
   // ---------- C: Pennant Wyrm, 48 grid ----------
   // The same head in brass is the charge on every banner in the deck.
-  S.charge = new Grid(32, 32).stamp(head(32), 0, 0, { R: "G", r: "g", o: "L", G: "C", g: "c" }).path("R", DR.eye);
-  S.wyrm = (() => {
+  lazy("charge", () => new Grid(32, 32).stamp(S.jaw32, 0, 0, { R: "G", r: "g", o: "L", G: "C", g: "c" }).path("R", DR.eye));
+  lazy("wyrm", () => {
     const g = new Grid(48, 48);
     g.poly("R", [[5, 4], [43, 4], [43, 46], [42, 46], [24, 38], [6, 46], [5, 46]]);
     // cloth folds, ordered dither between two reds
@@ -132,17 +144,17 @@
     const h = new Grid(34, 34).stamp(S.charge, 1, 1).outline("K");
     g.stamp(h, 7, 5);
     return g;
-  })();
+  });
 
   // ---------- D: Sonic Wyvern, 48 grid: the same head in one colour, roaring a level meter ----------
-  S.sonic = (() => {
+  lazy("sonic", () => {
     const g = new Grid(48, 48), part = (d) => { const p = new Grid(48, 48).path("R", d), e = new Grid(48, 48).stamp(p, 0, 0).outline("x"); e.d.forEach((k, i) => { if (k === "x") g.d[i] = "."; }); g.stamp(p, 0, 0); };
     g.path("R", DR.fins).path("R", DR.neck); part(DR.cheek); g.path(".", DR.mouth).path("R", DR.jaw).path("R", DR.skull);
     part(DR.horn2); part(DR.horn); g.path(".", DR.eye).path(".", "M26 15.5 L33 16.5 L32 17.5 L26 17 Z");
     g.path("R", DR.teeth[0]);
     [[30, 23, 2], [33, 22, 4], [36, 20, 7], [39, 18, 9]].forEach(([x, y, h]) => g.rect(".", x - 1, y - 1, 4, h + 1).rect("R", x, y, 2, h));
     return g;
-  })();
+  });
 
   // ---------- 16 x 16 redraws: one horn line, one eye, two fangs ----------
   S.jaw16 = ascii([
@@ -397,6 +409,8 @@
   // <px-scene px="4" horizon=".56" keep=".8" calm="3">: fills its box. A higher calm keeps the sky dark or pale for longer, for text.
   customElements.define("px-scene", class extends Px {
     draw() {
+      // If paired with a sibling <px-skit>, wait for px-skit to align px so sky+meadow and characters paint in the same frame.
+      if (!this.dataset.skitReady && this.parentElement?.querySelector("px-skit")) return;
       const W = this.offsetWidth, H = this.offsetHeight; if (!W || !H) return;
       const px = +this.getAttribute("px") || 4, w = Math.ceil(W / px), h = Math.ceil(H / px), n = (k, d) => (this.hasAttribute(k) ? +this.getAttribute(k) : d);
       const o = { horizon: n("horizon", 0.56), keep: n("keep", 0.8), seed: n("seed", 7), calm: n("calm", 1.5) }, framed = !!this.closest(".uxf-frame");
