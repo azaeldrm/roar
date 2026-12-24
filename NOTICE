@@ -67,7 +67,7 @@ Adapted from Hex (https://github.com/anomalyco/hex, MIT, Copyright (c) 2026 Chri
 
   core/cmake/transcribe.cmake and
   android-core/src/main/cpp/CMakeLists.txt  from android/app/src/main/cpp/CMakeLists.txt (transcribe.cpp's build)
-  core/src/engine.cpp and
+  core/src/engine_*.cpp and
   android-core/src/main/cpp/engine_jni.cpp  from android/app/src/main/cpp/hexenglish.cpp (the engine and its JNI bridge)
   core/patches/ggml-no-debugger.patch       as is
   core/cmake/check-imports.cmake            as is

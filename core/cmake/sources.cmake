@@ -13,5 +13,8 @@ set(ROAR_AUDIO_SOURCES
 
 # The speech engine over transcribe.cpp.
 set(ROAR_ENGINE_SOURCES
-    "${_roar_src_dir}/engine.cpp"
+    "${_roar_src_dir}/engine_params.cpp"
+    "${_roar_src_dir}/engine_device.cpp"
+    "${_roar_src_dir}/engine_load.cpp"
+    "${_roar_src_dir}/engine_run.cpp"
     "${_roar_src_dir}/capi_engine.cpp")

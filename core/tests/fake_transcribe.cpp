@@ -53,7 +53,7 @@ void roar_hexagon_set_dsp_lib_dir(const char *dir) {
 }
 
 void transcribe_log_set(transcribe_log_callback cb, void *) {
-    // engine.cpp installs a no-op callback so transcribe.cpp never writes recognized words.
+    // engine_load.cpp installs a no-op callback so transcribe.cpp never writes recognized words.
     fake_tc::state().log_silenced = (cb != nullptr);
 }
 
