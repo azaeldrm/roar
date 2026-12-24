@@ -5,8 +5,7 @@ endif()
 add_executable(engine_unit
     tests/engine_unit.cpp
     tests/fake_transcribe.cpp
-    src/engine.cpp
-    src/capi_engine.cpp)
+    ${ROAR_ENGINE_SOURCES})
 add_dependencies(engine_unit transcribe_src)
 target_include_directories(engine_unit PRIVATE
     include

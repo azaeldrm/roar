@@ -3,6 +3,7 @@
 include_guard(GLOBAL)
 
 include(ExternalProject)
+include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 find_program(PATCH_EXECUTABLE patch REQUIRED)
 
 get_filename_component(ROAR_CORE_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
@@ -367,22 +368,14 @@ function(roar_engine NAME CLASS)
         set(_engine_sources
             engine_jni.cpp
             ${E_SOURCES}
-            ${ROAR_CORE_DIR}/src/log.cpp
-            ${ROAR_CORE_DIR}/src/catalog.cpp
-            ${ROAR_CORE_DIR}/src/capi_audio.cpp
-            ${ROAR_CORE_DIR}/src/audio/chunker.cpp
-            ${ROAR_CORE_DIR}/src/audio/merge.cpp
-            ${ROAR_CORE_DIR}/src/audio/unicode.cpp
-            ${ROAR_CORE_DIR}/src/audio/wav.cpp
-            ${ROAR_CORE_DIR}/src/engine.cpp
-            ${ROAR_CORE_DIR}/src/capi_engine.cpp)
+            ${ROAR_AUDIO_SOURCES}
+            ${ROAR_ENGINE_SOURCES})
         set(_audio_link "")
     else()
         set(_engine_sources
             engine_jni.cpp
             ${E_SOURCES}
-            ${ROAR_CORE_DIR}/src/engine.cpp
-            ${ROAR_CORE_DIR}/src/capi_engine.cpp)
+            ${ROAR_ENGINE_SOURCES})
         set(_audio_link roar_audio)
     endif()
 

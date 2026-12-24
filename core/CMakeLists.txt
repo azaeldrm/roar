@@ -21,14 +21,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
-add_library(roar_audio STATIC
-    src/log.cpp
-    src/catalog.cpp
-    src/capi_audio.cpp
-    src/audio/chunker.cpp
-    src/audio/merge.cpp
-    src/audio/unicode.cpp
-    src/audio/wav.cpp)
+include(cmake/sources.cmake)
+
+add_library(roar_audio STATIC ${ROAR_AUDIO_SOURCES})
 target_include_directories(roar_audio PUBLIC include PRIVATE src)
 get_filename_component(_roar_audio_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 get_filename_component(_roar_audio_root_real "${_roar_audio_root}" REALPATH)

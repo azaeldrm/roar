@@ -106,9 +106,7 @@ else()
     set(_roar_host_tc_link -Wl,--start-group ${ROAR_HOST_TC_LIBS} -Wl,--end-group)
 endif()
 
-add_library(roar_core STATIC
-    src/engine.cpp
-    src/capi_engine.cpp)
+add_library(roar_core STATIC ${ROAR_ENGINE_SOURCES})
 add_dependencies(roar_core roar_tc)
 target_include_directories(roar_core PUBLIC include PRIVATE src ${TRANSCRIBE_SOURCE}/include)
 target_compile_options(roar_core PRIVATE ${_roar_host_compile_opts})
@@ -117,16 +115,7 @@ target_link_libraries(roar_core PUBLIC roar_audio Threads::Threads PRIVATE ${_ro
 
 # Recompile roar_audio + engine sources with ROAR_SHARED so every ROAR_API entry point has default visibility,
 # while version-script and --exclude-libs hide transcribe.cpp, ggml and C++ internals.
-add_library(roar SHARED
-    src/log.cpp
-    src/catalog.cpp
-    src/capi_audio.cpp
-    src/audio/chunker.cpp
-    src/audio/merge.cpp
-    src/audio/unicode.cpp
-    src/audio/wav.cpp
-    src/engine.cpp
-    src/capi_engine.cpp)
+add_library(roar SHARED ${ROAR_AUDIO_SOURCES} ${ROAR_ENGINE_SOURCES})
 add_dependencies(roar roar_tc)
 target_compile_definitions(roar PUBLIC ROAR_SHARED PRIVATE ROAR_BUILD)
 target_include_directories(roar PUBLIC include PRIVATE src ${TRANSCRIBE_SOURCE}/include)
