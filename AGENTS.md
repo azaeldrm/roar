@@ -1,12 +1,13 @@
 # AGENTS.md
 
-`roar`: on-device speech-to-text engine. `core/` (C++17 + C ABI) ← `android-core/` (plain Android library) ← `android/` + `src/` (Expo module and TypeScript SDK). `bindings/` holds the language connectors: Go, Rust, Dart, and Blood call the C ABI of `core/`; the Flutter plugin wraps `android-core/` and re-exports the Dart package.
+`roar`: on-device speech-to-text engine. `core/` (C++17 + C ABI) ← `android-core/` (plain Android library) ← `android/` + `src/` (Expo module and TypeScript SDK). `bindings/` holds the language connectors: Go, Rust, Dart, and Blood call the C ABI of `core/`; the Flutter plugin wraps `android-core/` and re-exports the Dart package. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps the files.
 
 `npm run check` is the whole gate: model catalog, TypeScript build/typecheck/tests, Expo plugin tests, release APK check tests, Hexagon toolchain script tests, AAR verification tests, release packaging tests, contract tests, policy tests, core C++ tests, and the Kotlin JVM tests (`jvm/`).
 
 ## Rules & Invariants
 
 - **Layers:** `core/` never includes JNI, Android, or Expo headers. `android-core/` never mentions Expo or React. `android/` holds only the Expo adapter. `core/` and `android-core/` never depend on or mention `bindings/` (enforced by `scripts/repo-policy.test.mjs`).
+- **One home:** Shared shell helpers live in `scripts/lib/`, and the core's source files are listed only in `core/cmake/sources.cmake`. Write agent instructions only in `AGENTS.md`. A new hygiene rule goes in `scripts/policy/hygiene.mjs` with a tamper test beside it.
 - **One catalog:** Models, URLs, hashes, sizes, and the `transcribe.cpp`, Vulkan-Headers, SPIRV-Headers, `llama.cpp`, FastRPC, and LLVM Hexagon toolchain pins live only in `core/models.json`. After editing it run `npm run gen:catalog`, then update `NOTICE`, `LICENSES.md`, and `README.md`, which the policy tests compare with it. Never edit generated files.
 - **No proprietary Qualcomm SDK or runtime:** Roar is 100% open source and zero-SDK. Never add proprietary Qualcomm runtimes, headers, prebuilt binaries, or third-party notice fetchers (enforced by `scripts/repo-policy.test.mjs` and `scripts/release-apk-check.sh`).
 - **Hexagon NPU default & toolchain:** The zero-SDK Hexagon HTP backend (`libroar_hexagon.so` + `assets/dsp/libggml-htp-v75.so`) is built and enabled by default on `arm64-v8a`. Build the pinned upstream LLVM Hexagon toolchain once with `scripts/build-hexagon-toolchain.sh` (lookup order: `-ProarHexagonToolchain=...`, env `ROAR_HEXAGON_TOOLCHAIN`, `<roar>/.local/toolchain/llvm-hmx/build`), or opt out for CPU+Vulkan-only builds with `-ProarHexagon=false`. `npm run check`, Gradle sync, JVM tests, and `x86_64`-only builds need no LLVM toolchain. Android Vulkan shaders compile with the Android NDK's bundled `glslc`; no external Vulkan SDK is required.
