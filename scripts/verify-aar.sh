@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/lib/cli.sh"
 HEADER_PATH="${ROOT_DIR}/core/include/roar.h"
 HEXAGON=1
 SELF_TEST=0
@@ -45,16 +46,6 @@ Options:
                       each copy is rejected for the expected reason
   -h, --help          Show this help message
 EOF
-}
-
-require_opt_arg() {
-  local opt="$1"
-  local remaining="$2"
-  if [[ "${remaining}" -lt 2 ]]; then
-    echo "ERROR: Option ${opt} requires a value." >&2
-    usage >&2
-    exit 1
-  fi
 }
 
 while [[ $# -gt 0 ]]; do

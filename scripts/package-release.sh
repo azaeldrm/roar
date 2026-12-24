@@ -10,6 +10,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/lib/cli.sh"
 
 VERSION=""
 AAR_PATH=""
@@ -42,16 +43,6 @@ Outputs written to --out:
   roar-<ver>.tgz
   SHA256SUMS.txt
 EOF
-}
-
-require_opt_arg() {
-  local opt="$1"
-  local remaining="$2"
-  if [[ "${remaining}" -lt 2 ]]; then
-    echo "ERROR: Option ${opt} requires a value." >&2
-    usage >&2
-    exit 1
-  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -769,22 +760,6 @@ if errors:
 
 print(f"  OK: npm tarball validated ({len(npm_files)} files, version={stripped_ver}, prebuilt libs verified, exec bits intact)")
 PY
-
-sha256_write() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@"
-  else
-    shasum -a 256 "$@"
-  fi
-}
-
-sha256_check() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$1"
-  else
-    shasum -a 256 -c "$1"
-  fi
-}
 
 ARTIFACTS=(
   "${AAR_FILENAME}"

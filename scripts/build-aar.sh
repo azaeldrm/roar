@@ -7,6 +7,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/lib/cli.sh"
 ANDROID_CORE_DIR="${ROOT_DIR}/android-core"
 
 VERSION=""
@@ -35,16 +36,6 @@ Outputs written to --out:
   roar-android-<ver>-maven.zip
   SHA256SUMS.txt
 EOF
-}
-
-require_opt_arg() {
-  local opt="$1"
-  local remaining="$2"
-  if [[ "${remaining}" -lt 2 ]]; then
-    echo "ERROR: Option ${opt} requires a value." >&2
-    usage >&2
-    exit 1
-  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -193,22 +184,6 @@ if [[ "${HEXAGON}" -eq 0 ]]; then
   VERIFY_ARGS+=(--no-hexagon)
 fi
 "${ROOT_DIR}/scripts/verify-aar.sh" "${VERIFY_ARGS[@]}" "${OUT_AAR}"
-
-sha256_write() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@"
-  else
-    shasum -a 256 "$@"
-  fi
-}
-
-sha256_check() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$1"
-  else
-    shasum -a 256 -c "$1"
-  fi
-}
 
 echo "=== Writing ${OUT_DIR_ABS}/SHA256SUMS.txt ==="
 (
