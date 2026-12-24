@@ -678,7 +678,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The zero-SDK Hexagon DSP binary (`assets/dsp/libggml-htp-v75.so`) is compiled with upstream LLVM (`clang`/`lld`
 targeting `hexagon-unknown-unknown-elf`, pinned at https://github.com/llvm/llvm-project.git commit
-`a3d24e4a4eb6066c4f3cb0cab31c452994c1c635`), and half-precision conversion helpers in `core/hexagon/dsp/rt.c` are
+`a3d24e4a4eb6066c4f3cb0cab31c452994c1c635`), and half-precision conversion helpers in `core/hexagon/dsp/rt_half.inc` are
 ported from LLVM `compiler-rt` (`fp_lib.h`, `fp_trunc_impl.inc`, `fp_extend_impl.inc`). Both are licensed under the
 Apache License v2.0 with LLVM Exceptions; see the full text immediately below under "LLVM libc++ (Android NDK)".
 

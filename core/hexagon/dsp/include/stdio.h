@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Freestanding stdio.h for Hexagon DSP.
-// snprintf/vsnprintf are provided in core/hexagon/dsp/rt.c so the DSP library
+// snprintf/vsnprintf are provided in core/hexagon/dsp/rt_printf.inc so the DSP library
 // does not depend on unproven firmware stdio exports.
 #ifndef ROAR_DSP_STDIO_H
 #define ROAR_DSP_STDIO_H

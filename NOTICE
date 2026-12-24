@@ -61,7 +61,7 @@ enabled by default on arm64-v8a, opt out with -ProarHexagon=false; no proprietar
                    patterns referenced in core/hexagon/htp/hmx-utils.h and core/hexagon/dsp/include/HAP_compute_res.h.
   LLVM Project     https://github.com/llvm/llvm-project.git, commit a3d24e4a4eb6066c4f3cb0cab31c452994c1c635
                    Upstream LLVM Hexagon toolchain (clang/lld, build tool) and compiler-rt half-precision conversion
-                   helpers ported into core/hexagon/dsp/rt.c: Apache License 2.0 with LLVM Exceptions.
+                   helpers ported into core/hexagon/dsp/rt_half.inc: Apache License 2.0 with LLVM Exceptions.
 
 Adapted from Hex (https://github.com/anomalyco/hex, MIT, Copyright (c) 2026 Christopher Langton):
 

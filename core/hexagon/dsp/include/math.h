@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Freestanding math.h for Hexagon DSP.
 // Single-precision math functions not guaranteed by firmware (floorf, ceilf,
-// sqrtf, sinf, cosf, logf, expf, powf) are implemented in core/hexagon/dsp/rt.c.
+// sqrtf, sinf, cosf, logf, expf, powf) are implemented in core/hexagon/dsp/rt_math.inc.
 #ifndef ROAR_DSP_MATH_H
 #define ROAR_DSP_MATH_H
 
