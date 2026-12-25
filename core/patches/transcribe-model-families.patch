@@ -1,10 +1,10 @@
 --- a/src/transcribe-arch.cpp
 +++ b/src/transcribe-arch.cpp
-@@ -120,19 +120,9 @@
+@@ -120,19 +120,10 @@
          return nullptr;
      }
  
-+    // roar for Android: Whisper and Cohere Transcribe 2 only, so the linker drops every other family's code.
++    // roar for Android: Whisper, Cohere Transcribe 2 and Parakeet only, so the linker drops every other family's code.
      static const Arch * const k_archs[] = {
 -        &parakeet::arch,     &cohere::arch,
 -        &canary::arch,       &qwen3_asr::arch,
@@ -19,6 +19,7 @@
 -        &silero_vad::arch,   &smart_turn::arch,
 -        &sava::arch,         &nemotron3_diar::arch,
 +        &whisper::arch,
++        &parakeet::arch,
          &cohere_v2::arch,
      };
      constexpr size_t k_n = sizeof(k_archs) / sizeof(k_archs[0]);

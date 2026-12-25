@@ -1,7 +1,7 @@
 {
   "name": "roar",
   "version": "0.2.1",
-  "description": "On-device mobile speech-to-text engine (Whisper & Cohere Transcribe 2 across CPU, Vulkan GPU, and zero-SDK Qualcomm Hexagon NPU) with live streaming chunking, verified model downloads, custom local GGUF models, and domain-aware spelling post-processing.",
+  "description": "On-device mobile speech-to-text engine (Whisper, Cohere Transcribe 2 & Parakeet across CPU, Vulkan GPU, and zero-SDK Qualcomm Hexagon NPU) with live streaming chunking, verified model downloads, custom local GGUF models, and domain-aware spelling post-processing.",
   "license": "MIT",
   "author": {
     "name": "Azael del Rosario",
@@ -21,6 +21,7 @@
     "asr",
     "whisper",
     "cohere-transcribe",
+    "parakeet",
     "on-device",
     "android",
     "expo",

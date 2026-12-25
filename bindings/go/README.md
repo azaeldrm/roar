@@ -145,7 +145,7 @@ func streamDictation(
 - `Register(CustomModel{...})` adds a custom GGUF model by HTTPS `URL` + `SHA256` (optional `Size` as `int64`) or caller-owned local `Path` (optional `SHA256`). Defaults: `Strict: false`, `Hints: nil` (meaning `true`; `*bool`). Invalid or unsafe URLs return `ErrInvalidArg`.
 - `Verify(id) (*StoredModel, error)` checks that model `id` exists (`os.ErrNotExist` if missing) and matches its expected size and SHA-256 (when configured). For a store-managed model (built-in or custom URL), a corrupted file on disk is deleted and `Verify` returns a `*DownloadError` matching `ErrChecksum`. Caller-owned local `Path` files are checked for a `GGUF` header (and optional `Size`/`SHA256`) and are never deleted. `Ensure` also deletes a corrupted managed file and downloads a fresh copy.
 - `Delete(id)` removes store-managed files and `.part` files (refused with `ErrInvalidArg` for caller-owned local `Path` models).
-- `RecommendedModel(npu, gpu)` returns `"whisper"` when an NPU or a desktop GPU is available, otherwise `"nano"`. On a phone, pass `gpu` as `false`: Whisper Large-v3-Turbo takes seconds on a phone's GPU.
+- `RecommendedModel(npu, gpu)` returns `"nano"` on every device. The arguments are accepted for compatibility and don't change the result.
 - Concurrent `Ensure` calls for the same model ID serialize safely and never write together. Cancelling `ctx` keeps `.part` so the next call resumes.
 
 ```go
@@ -203,12 +203,12 @@ All low-level C ABI primitives stay exported under the high-level pipeline.
 
 | `ModelInfo` field | Meaning |
 |---|---|
-| `ID`, `Name`, `FileName` | Model ID (`"whisper"`, `"whisperSmall"`, `"nano"`, `"cohere2b"`), display name, GGUF file name |
+| `ID`, `Name`, `FileName` | Model ID (`"whisper"`, `"whisperSmall"`, `"nano"`, `"cohere2b"`, `"parakeetUltra"`, `"parakeet110m"`), display name, GGUF file name |
 | `Size`, `SHA256`, `URL` | Exact byte size, lowercase hex SHA-256, default HTTPS URL |
 | `GPU`, `GPUBackend` | GPU support flag and preferred GPU backend (`BackendVulkan`) |
 | `NPU`, `NPUDecoder` | Hexagon NPU support flag and decoder backend |
 | `Hints` | Whether the model accepts prompt or phrase-boost hints |
-| `Strict` | Whether the model needs stricter speech detection (true for Cohere, false for Whisper) |
+| `Strict` | Whether the model needs stricter speech detection (true for Cohere, false for Whisper and Parakeet) |
 
 ```go
 func inspectCatalog() (int, roar.ModelInfo, error) {
@@ -274,7 +274,7 @@ func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (
 
 `Engine.TranscribeLong(ctx, samples, strict, opts)` splits recordings of any length at pauses (up to 30 s per piece), carries the detected language from the first piece, and merges pieces with `MergeTexts`. `Split(samples, strict)` exposes the offline splitter directly (`[]SplitPiece`).
 
-- **`strict`:** enables stricter speech detection that requires a continuous voiced stretch, preventing models that make up words on silence (such as Cohere models) from hallucinating. Match the model's `ModelInfo.Strict` flag (`false` for Whisper, `true` for Cohere).
+- **`strict`:** enables stricter speech detection that requires a continuous voiced stretch, preventing models that make up words on silence (such as Cohere models) from hallucinating. Match the model's `ModelInfo.Strict` flag (`false` for Whisper and Parakeet, `true` for Cohere).
 - **Short and empty `Split` behavior:** `Split` returns no pieces for empty audio and pads any piece shorter than `MinPieceSamples` (1.1 s) with trailing zeros, so `len(sp.Audio)` can be longer than `sp.Piece.End - sp.Piece.Start`.
 
 ```go

@@ -24,7 +24,7 @@ internal interface SpeechLib {
   fun load(file: String, threads: Int): Long
   fun outOfMemory(): Boolean
   fun free(handle: Long)
-  /** UTF-8 text, or null when it failed or [abort] stopped it. [hints] are UTF-8 bytes for Whisper's prompt or Cohere's vocabulary boost. */
+  /** UTF-8 text, or null when it failed or [abort] stopped it. [hints] are UTF-8 bytes for Whisper's prompt or Cohere's and Parakeet's vocabulary boost. */
   fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long): ByteArray?
   /** Same as [transcribe], with an optional BCP-47 short [language] code carried from an earlier streaming piece. */
   fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long, language: String?): ByteArray? =

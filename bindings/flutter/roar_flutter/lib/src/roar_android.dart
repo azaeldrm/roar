@@ -25,7 +25,8 @@ class RoarAndroid {
   /// Whether Android's bundled Kotlin `Roar` engine is available on this platform.
   bool get isAvailable => _effectivePlatform.isAvailable;
 
-  /// Built-in catalog model IDs (`["whisper", "whisperSmall", "nano", "cohere2b"]`).
+  /// Built-in catalog model IDs (`["whisper", "whisperSmall", "nano", "cohere2b",
+  /// "parakeetUltra", "parakeet110m"]`).
   Future<List<String>> models() => _effectivePlatform.models();
 
   /// Custom model IDs currently registered on this Android `Roar` instance.
@@ -41,15 +42,11 @@ class RoarAndroid {
   /// Whether the Vulkan GPU engine is usable on this phone.
   Future<bool> vulkanSupported() => _effectivePlatform.vulkanSupported();
 
-  /// Recommended default catalog model ID for this device's hardware
-  /// (`"whisper"` with a supported NPU, else `"nano"`).
+  /// Recommended default catalog model ID: `"nano"` on every device.
   ///
-  /// [gpu] is accepted for compatibility and doesn't change the result: on the
-  /// GPU alone, Whisper Large-v3-Turbo takes seconds for a short clip.
-  Future<String> recommendedModel({bool? npu, bool? gpu}) async {
-    final hasNpu = npu ?? await npuSupported();
-    return hasNpu ? 'whisper' : 'nano';
-  }
+  /// [npu] and [gpu] are accepted for compatibility and don't change the
+  /// result.
+  Future<String> recommendedModel({bool? npu, bool? gpu}) async => 'nano';
 
   /// Refreshes and returns the current state of [model].
   Future<RoarModelState> modelState(String model) =>

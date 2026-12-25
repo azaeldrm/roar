@@ -19,6 +19,8 @@ class FakeRoarAndroidPlatform extends RoarAndroidPlatform {
     'whisperSmall',
     'nano',
     'cohere2b',
+    'parakeetUltra',
+    'parakeet110m',
   ];
   final Map<String, RoarModelState> states = <String, RoarModelState>{
     'whisper': const RoarModelState(
@@ -52,6 +54,22 @@ class FakeRoarAndroidPlatform extends RoarAndroidPlatform {
       problem: null,
       bytes: 0,
       size: 2000,
+    ),
+    'parakeetUltra': const RoarModelState(
+      model: 'parakeetUltra',
+      status: RoarModelStatus.absent,
+      percent: 0,
+      problem: null,
+      bytes: 0,
+      size: 700,
+    ),
+    'parakeet110m': const RoarModelState(
+      model: 'parakeet110m',
+      status: RoarModelStatus.absent,
+      percent: 0,
+      problem: null,
+      bytes: 0,
+      size: 100,
     ),
   };
 
@@ -1081,7 +1099,14 @@ void main() {
         expect(fake.mobileDataSetting, isTrue);
         expect(
           controller.states?.keys.toSet(),
-          equals({'whisper', 'whisperSmall', 'nano', 'cohere2b'}),
+          equals({
+            'whisper',
+            'whisperSmall',
+            'nano',
+            'cohere2b',
+            'parakeetUltra',
+            'parakeet110m',
+          }),
         );
 
         // Live update for catalog model updates states.

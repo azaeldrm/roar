@@ -22,13 +22,10 @@ final RegExp _idRegex = RegExp(r'^[A-Za-z][A-Za-z0-9._-]{0,63}$');
 final RegExp _sha256Regex = RegExp(r'^[0-9a-fA-F]{64}$');
 final RegExp _contentRangeRegex = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
 
-/// Recommends the default built-in model ID for the current hardware.
+/// Recommended default built-in model ID: `"nano"` on every device.
 ///
-/// Returns `"whisper"` when an NPU or a desktop GPU is available, otherwise
-/// `"nano"`. On a phone, leave [gpu] false: Roar's Android SDKs recommend
-/// `"whisper"` only with an NPU, because it takes seconds on a phone's GPU.
-String recommendedModel({bool npu = false, bool gpu = false}) =>
-    (npu || gpu) ? 'whisper' : 'nano';
+/// [npu] and [gpu] are accepted for compatibility and don't change the result.
+String recommendedModel({bool npu = false, bool gpu = false}) => 'nano';
 
 /// Resumable, SHA-256-verified model downloader and store backed by Roar's
 /// runtime C catalog (`RoarLibrary.models`).
@@ -66,9 +63,12 @@ final class ModelStore {
        _httpClientFactory = httpClientFactory ?? HttpClient.new,
        _freeSpaceProvider = freeSpaceProvider;
 
-  /// Recommends the default built-in model ID for hardware capabilities.
+  /// Recommended default built-in model ID: `"nano"` on every device.
+  ///
+  /// [npu] and [gpu] are accepted for compatibility and don't change the
+  /// result.
   static String recommendedModel({bool npu = false, bool gpu = false}) =>
-      (npu || gpu) ? 'whisper' : 'nano';
+      'nano';
 
   /// Directory where downloaded models and `.part` files are stored.
   Directory get directory => _directory;

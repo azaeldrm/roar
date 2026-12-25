@@ -3,13 +3,13 @@ import type { CatalogModelId } from "./catalog";
 import { clearRegisteredModels } from "./registry";
 
 /**
- * The built-in speech models Roar offers: Whisper large-v3-turbo, Whisper small, Cohere Transcribe 2.0-nano, and
- * Cohere Transcribe 2.0 (2B), all through transcribe.cpp (`Catalog.kt`).
+ * The built-in speech models Roar offers: Whisper large-v3-turbo, Whisper small, Cohere Transcribe 2.0-nano,
+ * Cohere Transcribe 2.0 (2B), Parakeet Ultra, and Parakeet 110M, all through transcribe.cpp (`Catalog.kt`).
  *
- * Hardware routing: Hexagon NPU encoder + Vulkan GPU decoder for all four when an NPU is available; without an NPU,
- * Vulkan GPU for all four; CPU last.
+ * Hardware routing: Hexagon NPU encoder + Vulkan GPU decoder when an NPU is available (Parakeet decodes on the CPU);
+ * without an NPU, Vulkan GPU; CPU last.
  */
-export type ModelId = "whisper" | "whisperSmall" | "nano" | "cohere2b";
+export type ModelId = "whisper" | "whisperSmall" | "nano" | "cohere2b" | "parakeetUltra" | "parakeet110m";
 
 /** Identifier for a caller-registered custom speech model (`[A-Za-z][A-Za-z0-9._-]{0,63}`). */
 export type CustomModelId = string & {};
@@ -18,7 +18,7 @@ export type CustomModelId = string & {};
 export type AnyModelId = ModelId | CustomModelId;
 
 /** Model architecture family supported by Roar's engine. */
-export type ModelFamily = "whisper" | "cohere";
+export type ModelFamily = "whisper" | "cohere" | "parakeet";
 
 /** Preferred non-NPU GPU backend for a custom model. `"opencl"` is deprecated and means `"vulkan"`. */
 export type ModelGpuBackend = "vulkan" | "opencl" | "none";
@@ -26,13 +26,13 @@ export type ModelGpuBackend = "vulkan" | "opencl" | "none";
 type CustomModelBase<M extends CustomModelId = CustomModelId> = {
   /** Unique identifier (`[A-Za-z][A-Za-z0-9._-]{0,63}`), distinct from built-in catalog IDs. */
   id: M;
-  /** Model architecture family (`"whisper"` or `"cohere"`). */
+  /** Model architecture family (`"whisper"`, `"cohere"`, or `"parakeet"`). */
   family: ModelFamily;
   /** Human-readable display name (defaults to `id`). */
   name?: string;
   /** Whether vocabulary hints are enabled for this model (defaults to `true`). */
   hints?: boolean;
-  /** Whether strict VAD/silence gating is used (defaults to `false` for whisper, `true` for cohere). */
+  /** Whether strict VAD/silence gating is used (defaults to `true` for cohere, `false` otherwise). */
   strict?: boolean;
   /** Whether the Hexagon NPU encoder may be used when available (defaults to `true`). */
   npu?: boolean;
@@ -158,7 +158,7 @@ type Native = {
   /** Opens the microphone and records for `model` (`onLevel` ~20 times a second) until stop or cancel (1 minute cap).
    * Finished stretches are transcribed in the background with `hints` while the person speaks. */
   start(model: AnyModelId, hints: string | null): Promise<void>;
-  /** Stops recording and resolves with what the model heard, `hints` in Whisper's prompt or Cohere's vocabulary boost;
+  /** Stops recording and resolves with what the model heard, `hints` in Whisper's prompt or Cohere's and Parakeet's vocabulary boost;
    * null when cancelled meanwhile. */
   stop(hints: string | null): Promise<Heard<AnyModelId> | null>;
   /** Drops the recording, or stops the transcription under way. */

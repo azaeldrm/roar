@@ -23,7 +23,8 @@ abstract class RoarAndroidPlatform {
   /// Whether Android's bundled Kotlin `Roar` engine is available on this host.
   bool get isAvailable;
 
-  /// Built-in catalog model IDs (`["whisper", "whisperSmall", "nano", "cohere2b"]`).
+  /// Built-in catalog model IDs (`["whisper", "whisperSmall", "nano", "cohere2b",
+  /// "parakeetUltra", "parakeet110m"]`).
   Future<List<String>> models();
 
   /// Currently registered custom model IDs.

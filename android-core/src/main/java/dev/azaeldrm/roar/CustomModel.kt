@@ -9,7 +9,7 @@ package dev.azaeldrm.roar
 data class CustomModel @JvmOverloads constructor(
   /** Unique model ID matching `[A-Za-z][A-Za-z0-9._-]{0,63}` (must not collide with a catalog model ID). */
   val id: String,
-  /** Model architecture family: `"whisper"` or `"cohere"`. */
+  /** Model architecture family: `"whisper"`, `"cohere"`, or `"parakeet"`. */
   val family: String,
   /** Local GGUF file path owned by the caller, or null when using [url]. */
   val path: String? = null,
@@ -23,7 +23,7 @@ data class CustomModel @JvmOverloads constructor(
   val name: String = id,
   /** Whether prompt or vocabulary hints are forwarded to the engine; defaults to `true`. */
   val hints: Boolean = true,
-  /** Whether speech detection requires a voiced stretch; defaults to `false` for `"whisper"`, `true` for `"cohere"`. */
+  /** Whether speech detection requires a voiced stretch; defaults to `true` for `"cohere"`, `false` otherwise. */
   val strict: Boolean = (family == "cohere"),
   /** Whether the model may run on the Hexagon NPU when available; defaults to `true`. */
   val npu: Boolean = true,

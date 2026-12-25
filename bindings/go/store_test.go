@@ -160,17 +160,12 @@ func serveRangePayload(w http.ResponseWriter, r *http.Request, payload []byte) {
 }
 
 func TestRecommendedModel(t *testing.T) {
-	if got := RecommendedModel(false, false); got != "nano" {
-		t.Fatalf("RecommendedModel(false, false) = %q, want nano", got)
-	}
-	if got := RecommendedModel(true, false); got != "whisper" {
-		t.Fatalf("RecommendedModel(true, false) = %q, want whisper", got)
-	}
-	if got := RecommendedModel(false, true); got != "whisper" {
-		t.Fatalf("RecommendedModel(false, true) = %q, want whisper", got)
-	}
-	if got := RecommendedModel(true, true); got != "whisper" {
-		t.Fatalf("RecommendedModel(true, true) = %q, want whisper", got)
+	for _, npu := range []bool{false, true} {
+		for _, gpu := range []bool{false, true} {
+			if got := RecommendedModel(npu, gpu); got != "nano" {
+				t.Fatalf("RecommendedModel(%v, %v) = %q, want nano", npu, gpu, got)
+			}
+		}
 	}
 }
 

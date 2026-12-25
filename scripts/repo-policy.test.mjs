@@ -225,6 +225,8 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
     "handy-computer/whisper-small-gguf",
     "handy-computer/cohere-transcribe-2.0-nano-gguf",
     "handy-computer/cohere-transcribe-2.0-gguf",
+    "handy-computer/parakeet-ultra-gguf",
+    "handy-computer/parakeet-tdt_ctc-110m-gguf",
   ]) {
     assert.ok(notice.includes(upstreamRepo), `NOTICE must retain upstream origin ${upstreamRepo}`);
     assert.ok(licenses.includes(upstreamRepo), `LICENSES.md must retain upstream origin ${upstreamRepo}`);
@@ -233,6 +235,12 @@ test("NOTICE, LICENSES.md, and README.md agree with core/models.json", () => {
   const whisperSmallNotice = notice.match(/Whisper small,[\s\S]*?(?=\n\n  Cohere|\n*$)/)?.[0] ?? "";
   assert.match(whisperSmallNotice, /Apache License 2\.0/, "NOTICE must attribute Whisper small as Apache License 2.0");
   assert.doesNotMatch(whisperSmallNotice, /\bMIT\b/, "NOTICE must not attribute Whisper small as MIT");
+
+  const parakeetNotice = notice.match(/Parakeet Ultra,[\s\S]*$/)?.[0] ?? "";
+  for (const author of ["by Moondream", "by NVIDIA", "https://creativecommons.org/licenses/by/4.0/"]) {
+    assert.ok(parakeetNotice.includes(author), `NOTICE must credit the Parakeet models: ${author}`);
+  }
+  assert.ok(licenses.includes("Creative Commons Attribution 4.0 International Public License"), "LICENSES.md must include the CC-BY-4.0 text");
 
   assert.ok(notice.includes("XNNPACK"), "NOTICE must include Google XNNPACK attribution");
   assert.ok(licenses.includes(catalog.vulkanHeaders.commit), "LICENSES.md must state vulkanHeaders commit");

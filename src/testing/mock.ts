@@ -5,6 +5,7 @@ import {
   type CustomModel,
   type CustomModelId,
   type Heard,
+  type ModelFamily,
   type ModelGpuBackend,
   type ModelId,
   type ModelState,
@@ -29,7 +30,7 @@ const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 
 type MockRegistered = {
   id: string;
-  family: "whisper" | "cohere";
+  family: ModelFamily;
   name: string;
   hints: boolean;
   strict: boolean;
@@ -74,8 +75,8 @@ function normalizeSpec(raw: unknown): MockRegistered {
     throw codedError("duplicateModel", `Model "${id}" is a built-in catalog model`);
   }
   const family = m.family;
-  if (family !== "whisper" && family !== "cohere") {
-    throw codedError("badModel", "Model family must be \"whisper\" or \"cohere\"");
+  if (family !== "whisper" && family !== "cohere" && family !== "parakeet") {
+    throw codedError("badModel", "Model family must be \"whisper\", \"cohere\", or \"parakeet\"");
   }
   const gpu = m.gpu ?? "vulkan";
   if (gpu !== "vulkan" && gpu !== "opencl" && gpu !== "none") {

@@ -70,6 +70,21 @@ class ModelPinTest {
     assertEquals(NpuDecoder.VULKAN, c.npuDecoder)
   }
 
+  @Test fun pinsParakeetFromCatalogWithACpuDecoder() {
+    for ((pin, file) in listOf(ModelPin.parakeetUltra to Catalog.parakeetUltra, ModelPin.parakeet110m to Catalog.parakeet110m)) {
+      assertEquals(file.url, pin.url)
+      assertTrue(ModelPin.allowed(URL(pin.url)))
+      assertEquals(file.size, pin.size)
+      assertEquals(file.sha256, pin.sha256)
+      assertEquals(GpuBackend.VULKAN, pin.gpu)
+      assertTrue(pin.prompt)
+      assertFalse(pin.strict)
+      assertEquals(NpuDecoder.CPU, pin.npuDecoder)
+    }
+    assertEquals(740, ModelPin.parakeetUltra.megabytes)
+    assertEquals(135, ModelPin.parakeet110m.megabytes)
+  }
+
   @Test fun runsOnlyOnTheSnapdragon8Gen3() {
     assertTrue(ModelPin.npuSupported(listOf("arm64-v8a"), "SM8650", "pineapple"))
     assertTrue(ModelPin.npuSupported(listOf("arm64-v8a"), "SM8650-AC", null))
@@ -144,6 +159,8 @@ class ModelPinTest {
     assertEquals("whisper-small-q8_0-${Catalog.whisperSmall.sha256.take(16)}.gguf", ModelPin.whisperSmall.fileName)
     assertEquals("cohere-transcribe-2.0-nano-q8_0-${Catalog.nano.sha256.take(16)}.gguf", ModelPin.nano.fileName)
     assertEquals("cohere-transcribe-2.0-q8_0-${Catalog.cohere2b.sha256.take(16)}.gguf", ModelPin.cohere2b.fileName)
+    assertEquals("parakeet-ultra-q8_0-${Catalog.parakeetUltra.sha256.take(16)}.gguf", ModelPin.parakeetUltra.fileName)
+    assertEquals("parakeet-tdt_ctc-110m-q8_0-${Catalog.parakeet110m.sha256.take(16)}.gguf", ModelPin.parakeet110m.fileName)
   }
 
   @Test fun customPinsUseCustomPrefixAndValueEquality() {
@@ -163,13 +180,15 @@ class ModelPinTest {
     assertEquals(ModelPin.whisperSmall, ModelPin.named("whisperSmall"))
     assertEquals(ModelPin.nano, ModelPin.named("nano"))
     assertEquals(ModelPin.cohere2b, ModelPin.named("cohere2b"))
+    assertEquals(ModelPin.parakeetUltra, ModelPin.named("parakeetUltra"))
+    assertEquals(ModelPin.parakeet110m, ModelPin.named("parakeet110m"))
     assertEquals(Catalog.models, ModelPin.all.map { it.id })
-    assertEquals(listOf("whisper", "whisperSmall", "nano", "cohere2b"), ModelPin.all.map { it.id })
+    assertEquals(listOf("whisper", "whisperSmall", "nano", "cohere2b", "parakeetUltra", "parakeet110m"), ModelPin.all.map { it.id })
     assertNull(ModelPin.named("phone"))
     assertEquals(ModelPin.all.size * 2, ModelPin.all.flatMap { listOf(it.fileName, it.partName) }.distinct().size)
   }
 
-  @Test fun leftoversCleanStaleWhisperAndCohereEntriesWhileKeepingCurrentCustomAndGuardFiles() {
+  @Test fun leftoversCleanStaleBuiltInEntriesWhileKeepingCurrentCustomAndGuardFiles() {
     val current = ModelPin.all.flatMap { listOf(it.fileName, it.partName) }
     val stale = listOf(
       ModelPin.nano.fileName.removeSuffix(".gguf") + ".tmp",
@@ -182,6 +201,8 @@ class ModelPinTest {
       "whisper-large-v3-turbo-q5_k_m-06fc9923c09fb3ae.part",
       "whisper-npu-encoder-716f9505c9403eaa",
       "whisper-npu-encoder-716f9505c9403eaa.part",
+      "parakeet-ultra-q8_0-0000000000000001.gguf",
+      "parakeet-tdt_ctc-110m-q8_0-0000000000000001.part",
     )
     val customAndUnrelated = listOf(
       "custom-myModel-0123456789abcdef.gguf",
@@ -193,6 +214,7 @@ class ModelPinTest {
       "whisper-notes",
       "cohere-settings.json",
       "whisper-mine.gguf",
+      "parakeet-mine.gguf",
     )
     assertEquals(stale, ModelPin.leftovers(current + stale + customAndUnrelated))
   }

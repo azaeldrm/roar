@@ -137,7 +137,7 @@ test "consumer uses Hints, Dictation, DictationEvents, Chunker, Pieces, WAV, and
         // 1. ABI, catalog, threads_for, Hints
         assert roar.abi_version() == roar.ABI_VERSION
         let all_models = roar.models()?
-        assert all_models.len() == 4u64
+        assert all_models.len() == 6u64
         let ws = roar.find_model("whisperSmall")?
         assert !ws.url.is_empty() && !ws.file_name.is_empty()
         let t_count = roar.threads_for([1800000i64, 2400000i64, 3000000i64], 4i32)?

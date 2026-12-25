@@ -53,7 +53,7 @@ TEST(log_callback_receives_lines_and_null_drops) {
 
 TEST(catalog_lists_and_finds_models_and_respects_struct_size) {
   int32_t n = roar_model_count();
-  CHECK_EQ(n, 4);
+  CHECK_EQ(n, 6);
 
   for (int32_t i = 0; i < n; ++i) {
     roar_model_info m;
@@ -104,6 +104,18 @@ TEST(catalog_lists_and_finds_models_and_respects_struct_size) {
   CHECK_EQ(cohere.npu, 1);
   CHECK_EQ(cohere.npu_decoder, ROAR_BACKEND_GPU);
   CHECK_EQ(cohere.gpu_backend, ROAR_BACKEND_VULKAN);
+
+  for (const char *id : {"parakeetUltra", "parakeet110m"}) {
+    roar_model_info parakeet;
+    roar_model_info_init(&parakeet);
+    CHECK_EQ(roar_model_find(id, &parakeet), ROAR_OK);
+    CHECK_EQ(parakeet.gpu, 1);
+    CHECK_EQ(parakeet.hints, 1);
+    CHECK_EQ(parakeet.strict, 0);
+    CHECK_EQ(parakeet.npu, 1);
+    CHECK_EQ(parakeet.npu_decoder, ROAR_BACKEND_CPU);
+    CHECK_EQ(parakeet.gpu_backend, ROAR_BACKEND_VULKAN);
+  }
 
   CHECK_EQ(roar_model_at(-1, &info), ROAR_ERR_INVALID_ARG);
   CHECK_EQ(roar_model_at(n, &info), ROAR_ERR_INVALID_ARG);

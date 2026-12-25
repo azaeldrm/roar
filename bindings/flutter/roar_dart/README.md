@@ -168,11 +168,11 @@ Future<StoredModel> manageModels(
 ) async {
   final store = ModelStore(directory: modelsDir);
 
-  // Choose default built-in model ID for hardware capabilities.
-  final defaultId = recommendedModel(gpu: true);
+  // The recommended built-in model ID ("nano").
+  final defaultId = recommendedModel();
 
   // Optional HTTPS mirror (never alters built-in pinned size/SHA-256).
-  store.setMirror(defaultId, 'https://mirror.example.com/models/whisper.gguf');
+  store.setMirror(defaultId, 'https://mirror.example.com/models/nano.gguf');
   store.setMirror(defaultId, null);
 
   // Register a custom local-path or HTTPS URL model.
@@ -228,7 +228,7 @@ Every low-level C ABI primitive remains exported from `package:roar_dart/roar_da
 
 | Field on `RoarModelInfo` | Meaning |
 |---|---|
-| `id`, `name`, `fileName` | Catalog ID (`whisper`, `whisperSmall`, `nano`, `cohere2b`), display name, installed GGUF filename |
+| `id`, `name`, `fileName` | Catalog ID (`whisper`, `whisperSmall`, `nano`, `cohere2b`, `parakeetUltra`, `parakeet110m`), display name, installed GGUF filename |
 | `size`, `sha256`, `url` | Pinned byte size, 64-char SHA-256 hex digest, download URL |
 | `gpu`, `npu`, `npuDecoder`, `gpuBackend` | Hardware capability and preferred backend flags |
 | `hints`, `strict` | Whether the model accepts hints and whether it needs strict speech detection |

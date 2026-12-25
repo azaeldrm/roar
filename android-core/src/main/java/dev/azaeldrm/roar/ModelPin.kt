@@ -43,7 +43,7 @@ internal data class ModelPin(
   val isCustom: Boolean = false,
   /** Caller-owned local GGUF path when registered via `path`, or null for downloadable models. */
   val localPath: String? = null,
-  /** Custom model family (`"whisper"` or `"cohere"`), or null for catalog models. */
+  /** Custom model family (`"whisper"`, `"cohere"`, or `"parakeet"`), or null for catalog models. */
   val family: String? = null,
   /** Display name (defaults to [name]). */
   val displayName: String = name,
@@ -115,14 +115,20 @@ internal data class ModelPin(
     /** Cohere Transcribe 2.0 (2B, Apache 2.0) full Q8_0 GGUF: Hexagon NPU (+ Vulkan/CPU decoder), Vulkan GPU, CPU. */
     val cohere2b = fromFile(Catalog.cohere2b)
 
+    /** Parakeet Ultra (Moondream and NVIDIA, CC-BY-4.0) Q8_0 GGUF: Hexagon NPU, Vulkan GPU, CPU. The decoder is always on the CPU. */
+    val parakeetUltra = fromFile(Catalog.parakeetUltra)
+
+    /** Parakeet TDT-CTC 110M (NVIDIA, CC-BY-4.0) Q8_0 GGUF, English: Hexagon NPU, Vulkan GPU, CPU. The decoder is always on the CPU. */
+    val parakeet110m = fromFile(Catalog.parakeet110m)
+
     /** Every built-in model named in the catalog (matches [Catalog.models] order). */
-    val all = listOf(whisper, whisperSmall, nano, cohere2b)
+    val all = listOf(whisper, whisperSmall, nano, cohere2b, parakeetUltra, parakeet110m)
 
     fun named(id: String): ModelPin? = all.firstOrNull { it.id == id }
 
     /** Every name roar gives a built-in entry in the models folder: a model, then its hash (16 or more hex digits).
      * Custom models use `custom-<id>-<sha16>.gguf`, so startup cleanup leaves them alone. */
-    private val entryName = Regex("(whisper|cohere)-.+-[0-9a-f]{16,}(\\.(gguf|part|tmp))?")
+    private val entryName = Regex("(whisper|cohere|parakeet)-.+-[0-9a-f]{16,}(\\.(gguf|part|tmp))?")
 
     /** Stale entries in the models folder from earlier pins or versions. The folder is the host app's too, so only
      * names roar itself writes for built-in pins count, never custom models or unrelated entries. */

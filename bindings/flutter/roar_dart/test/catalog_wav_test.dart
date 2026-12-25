@@ -26,10 +26,10 @@ void main() {
   });
 
   group('model catalog', () {
-    test('lists 4 models and finds each by id', () {
-      expect(lib.modelCount, equals(4));
+    test('lists 6 models and finds each by id', () {
+      expect(lib.modelCount, equals(6));
       final all = lib.models;
-      expect(all.length, equals(4));
+      expect(all.length, equals(6));
 
       for (final entry in all) {
         expect(entry.id, isNotEmpty);

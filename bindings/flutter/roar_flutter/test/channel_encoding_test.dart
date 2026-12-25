@@ -46,6 +46,8 @@ void main() {
                     'whisperSmall',
                     'nano',
                     'cohere2b',
+                    'parakeetUltra',
+                    'parakeet110m',
                   ];
                 case RoarChannelContract.methodRegisteredModels:
                   return <String>['custom-local'];
@@ -140,13 +142,21 @@ void main() {
 
         expect(
           await android.models(),
-          equals(['whisper', 'whisperSmall', 'nano', 'cohere2b']),
+          equals([
+            'whisper',
+            'whisperSmall',
+            'nano',
+            'cohere2b',
+            'parakeetUltra',
+            'parakeet110m',
+          ]),
         );
         expect(await android.registeredModels(), equals(['custom-local']));
         expect(await android.npuSupported(), isTrue);
         expect(await android.gpuSupported(), isTrue);
         expect(await android.vulkanSupported(), isFalse);
-        expect(await android.recommendedModel(), equals('whisper'));
+        expect(await android.recommendedModel(), equals('nano'));
+        expect(await android.recommendedModel(npu: true), equals('nano'));
         expect(
           await android.recommendedModel(npu: false, gpu: false),
           equals('nano'),

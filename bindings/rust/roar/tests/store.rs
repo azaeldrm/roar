@@ -29,8 +29,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn recommended_model_mirrors_hardware_rule() {
-    assert_eq!(recommended_model(true), "whisper");
+fn recommended_model_is_nano_on_every_device() {
+    assert_eq!(recommended_model(true), "nano");
     assert_eq!(recommended_model(false), "nano");
 }
 

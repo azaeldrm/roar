@@ -25,7 +25,7 @@ roar-stt = { path = "path/to/bindings/rust/roar", features = ["download"] }
 
 ### 2. Get a model & 3. Transcribe a file
 
-`ModelStore::ensure` downloads (or resumes) the recommended catalog model (`"whisper"` with NPU/GPU, `"nano"` on CPU) on first run, verifies its exact size and SHA-256, and reuses the cached file thereafter. A model you place yourself in the store directory must use the catalog's hash-suffixed file name (for example `whisper-small-q8_0-9b9c8811bbcc82a7.gguf`, from `ModelInfo::file_name` or `ResolvedModel::file_name`). `transcribe_file` reads a 16 kHz mono WAV, splits automatically over 30 s, and applies the model's `strict` and `hints` settings:
+`ModelStore::ensure` downloads (or resumes) the recommended catalog model (`"nano"`) on first run, verifies its exact size and SHA-256, and reuses the cached file thereafter. A model you place yourself in the store directory must use the catalog's hash-suffixed file name (for example `whisper-small-q8_0-9b9c8811bbcc82a7.gguf`, from `ModelInfo::file_name` or `ResolvedModel::file_name`). `transcribe_file` reads a 16 kHz mono WAV, splits automatically over 30 s, and applies the model's `strict` and `hints` settings:
 
 ```rust,no_run
 use std::fs;
@@ -279,7 +279,7 @@ use roar::{abi_version, check_abi, model_at, model_count, model_find, models, AB
 
 check_abi().unwrap();
 assert_eq!(abi_version(), ABI_VERSION);
-assert_eq!(model_count().unwrap(), 4);
+assert_eq!(model_count().unwrap(), 6);
 
 let all = models().unwrap();
 assert_eq!(model_at(0).unwrap(), all[0]);

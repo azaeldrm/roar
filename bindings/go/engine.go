@@ -256,7 +256,7 @@ func (e *Engine) Transcribe(ctx context.Context, samples []float32, opts *RunOpt
 //
 // strict enables stricter speech detection requiring a continuous voiced stretch
 // so models that hallucinate words on silence (such as Cohere models) stay quiet;
-// match the model's catalog ModelInfo.Strict flag (false for Whisper, true for Cohere).
+// match the model's catalog ModelInfo.Strict flag (false for Whisper and Parakeet, true for Cohere).
 func (e *Engine) TranscribeLong(ctx context.Context, samples []float32, strict bool, opts *RunOptions) (*Transcript, error) {
 	return e.run(ctx, "transcribe_long", samples, true, strict, opts)
 }

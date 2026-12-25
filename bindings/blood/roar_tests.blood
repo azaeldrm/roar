@@ -265,12 +265,12 @@ test "all 8 C struct sizes, alignments, and field offsets match layout-lp64.json
 // 3. Catalog & Backend enum
 // ============================================================================
 
-test "catalog has 4 models, find_model works, unknown id fails, Backend unknown round-trips" {
+test "catalog has 6 models, find_model works, unknown id fails, Backend unknown round-trips" {
     provide { Native } {
-        assert model_count()? == 4i32
+        assert model_count()? == 6i32
         let all = models()?
-        assert all.len() == 4u64
-        for i in 0..4u64 {
+        assert all.len() == 6u64
+        for i in 0..6u64 {
             let m = all[i]
             assert !m.id.is_empty()
             assert !m.name.is_empty()

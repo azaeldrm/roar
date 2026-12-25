@@ -7,6 +7,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import kotlin.math.floor
 
 internal object ModelValidation {
+  /** Architectures left in the engine by core/patches/transcribe-model-families.patch. */
+  private val FAMILIES = setOf("whisper", "cohere", "parakeet")
   private val idRegex = Regex("^[A-Za-z][A-Za-z0-9._-]{0,63}$")
   private val sha256Regex = Regex("^[0-9a-fA-F]{64}$")
 
@@ -88,7 +90,7 @@ internal object ModelValidation {
     if (ModelPin.named(model.id) != null) {
       throw CoordinatorError("duplicateModel", "Model id '${model.id}' conflicts with a built-in catalog model")
     }
-    if (model.family != "whisper" && model.family != "cohere") {
+    if (model.family !in FAMILIES) {
       throw CoordinatorError("badModel", "Unsupported model family: ${model.family}")
     }
     val gpuBackend = when (model.gpu) {
@@ -104,7 +106,11 @@ internal object ModelValidation {
     }
 
     val displayName = model.name.ifBlank { model.id }
-    val npuDecoder = if (model.npu) NpuDecoder.VULKAN else null
+    val npuDecoder = when {
+      !model.npu -> null
+      model.family == "parakeet" -> NpuDecoder.CPU // its decoder has no GPU version
+      else -> NpuDecoder.VULKAN
+    }
 
     if (hasPath) {
       val path = model.path!!

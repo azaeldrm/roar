@@ -312,6 +312,25 @@ TEST(hexagon_backend_split_decoder_and_dsp_dir) {
     CHECK_EQ(roar_engine_load(&p, &eng, &detail), ROAR_ERR_INVALID_ARG);
 }
 
+TEST(parakeet_decoder_is_reported_on_the_cpu) {
+    fake_tc::reset();
+    fake_tc::state().devices = {
+        {TRANSCRIBE_DEVICE_TYPE_IGPU, "Vulkan0", "Adreno"},
+    };
+    roar_engine_params p;
+    roar_engine_params_init(&p);
+    p.model_path = "/tmp/fake.gguf";
+    p.backend = ROAR_BACKEND_VULKAN;
+    for (const char *arch : {"parakeet", "cohere_v2"}) {
+        fake_tc::state().model_arch = arch;
+        roar_engine *eng = nullptr;
+        CHECK_EQ(roar_engine_load(&p, &eng, nullptr), ROAR_OK);
+        CHECK_EQ(roar_engine_backend(eng), ROAR_BACKEND_VULKAN);
+        CHECK_EQ(roar_engine_decoder_backend(eng), std::strcmp(arch, "parakeet") == 0 ? ROAR_BACKEND_CPU : ROAR_BACKEND_VULKAN);
+        roar_engine_free(eng);
+    }
+}
+
 TEST(prompt_vs_vocabulary_and_privacy_of_logs) {
     fake_tc::reset();
     std::vector<std::string> logs;

@@ -446,7 +446,7 @@ impl Engine {
     /// `strict` enables stricter speech detection requiring a sustained stretch of voiced audio
     /// before treating a span as speech, preventing models that hallucinate on silence from
     /// emitting phantom words. Match the model's [`ModelInfo::strict`](crate::ModelInfo::strict)
-    /// catalog flag (`false` for Whisper, `true` for Cohere models).
+    /// catalog flag (`false` for Whisper and Parakeet, `true` for Cohere models).
     pub fn transcribe_long(
         &mut self,
         samples: &[f32],

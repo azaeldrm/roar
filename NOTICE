@@ -1,13 +1,13 @@
-roar: on-device mobile speech-to-text engine (Whisper, Whisper Small, Cohere Nano, and Cohere 2B, through
-transcribe.cpp).
+roar: on-device mobile speech-to-text engine (Whisper, Whisper Small, Cohere Nano, Cohere 2B, Parakeet Ultra, and
+Parakeet 110M, through transcribe.cpp).
 The full licence texts are in LICENSES.md beside this file.
 
 Built into libroar.so, libroar_vulkan.so, and libroar_hexagon.so (fetched at build time, not stored in this repository):
 
   transcribe.cpp   https://github.com/handy-computer/transcribe.cpp, commit fcdf11ce393741db1bf7a84c9d3b6d74c6684866 (0.6.0)
                    MIT, Copyright (c) 2026 The transcribe.cpp authors. Patched for roar:
-                   core/patches/transcribe-model-families.patch leaves only Whisper and Cohere Transcribe 2 in its model
-                   registry;
+                   core/patches/transcribe-model-families.patch leaves only Whisper, Cohere Transcribe 2, and Parakeet in
+                   its model registry;
                    core/patches/ggml-no-debugger.patch (from Hex) keeps ggml_abort's backtrace in process;
                    core/patches/transcribe-cohere-hints.patch adds vocabulary phrase boosting (boost 5, first-token 0) to Cohere Transcribe 2;
                    core/patches/transcribe-decoder-device.patch lets the encoder and decoder run on different ggml backends (Hexagon + CPU/GPU);
@@ -80,17 +80,17 @@ Built into the package's JavaScript:
 
   SCOWL word list  http://wordlist.aspell.net (Debian's wamerican), Copyright 2000-2011 by Kevin Atkinson, shortened by
                    scripts/ordinary-words.py into src/ordinary-words.ts: which words are ordinary English, so
-                   the spelling of names in what Cohere heard is corrected only where a name was said
+                   the spelling of names in what Cohere and Parakeet heard is corrected only where a name was said
 
 Downloaded by the person, at their request, not shipped in the package:
 
-  All four built-in Q8_0 GGUF files are downloaded from the Hugging Face mirror
-  https://huggingface.co/azaeldrm/roar-models at commit d63bbb4b7907fc82cd7d5c988d92ea622b5785b5
+  All six built-in Q8_0 GGUF files are downloaded from the Hugging Face mirror
+  https://huggingface.co/azaeldrm/roar-models at commit fda53dc9360b3abc18355711f361d61cbd368ed3
   (unmodified copies, verified by exact byte size and SHA-256). Each file is originally from its
   handy-computer GGUF repository at the revision listed below and keeps its original license:
 
   Whisper large-v3-turbo, Q8_0 GGUF
-                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-large-v3-turbo-Q8_0.gguf
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/whisper-large-v3-turbo-Q8_0.gguf
                    Originally from: https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf
                    at revision 18ada752005f5fddef499256f9a458d0b37a203a (whisper-large-v3-turbo-Q8_0.gguf),
                    886381728 bytes, SHA-256 257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220
@@ -98,7 +98,7 @@ Downloaded by the person, at their request, not shipped in the package:
                    converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).
 
   Whisper small, Q8_0 GGUF
-                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/whisper-small-Q8_0.gguf
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/whisper-small-Q8_0.gguf
                    Originally from: https://huggingface.co/handy-computer/whisper-small-gguf
                    at revision 4afdc7942ecf1997f359deae48a63506b062eac4 (whisper-small-Q8_0.gguf),
                    269751136 bytes, SHA-256 9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860
@@ -106,7 +106,7 @@ Downloaded by the person, at their request, not shipped in the package:
                    converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).
 
   Cohere Transcribe 2.0-nano, Q8_0 GGUF
-                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-nano-Q8_0.gguf
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/cohere-transcribe-2.0-nano-Q8_0.gguf
                    Originally from: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
                    at revision e964315c3683c5c767418452ccce0819f455ac11 (cohere-transcribe-2.0-nano-Q8_0.gguf),
                    527797280 bytes, SHA-256 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
@@ -114,9 +114,28 @@ Downloaded by the person, at their request, not shipped in the package:
                    converted to GGUF and quantized to Q8_0 by handy-computer.
 
   Cohere Transcribe 2.0 (2B), Q8_0 GGUF
-                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/d63bbb4b7907fc82cd7d5c988d92ea622b5785b5/cohere-transcribe-2.0-Q8_0.gguf
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/cohere-transcribe-2.0-Q8_0.gguf
                    Originally from: https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf
                    at revision c5ee570b152bafdede71a08da15a10526d889209 (cohere-transcribe-2.0-Q8_0.gguf),
                    2352361856 bytes, SHA-256 5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca
                    Apache License 2.0, by Cohere (weights: https://huggingface.co/CohereLabs/cohere-transcribe-2.0);
                    converted to GGUF and quantized to Q8_0 by handy-computer.
+
+  Parakeet Ultra, Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/parakeet-ultra-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/parakeet-ultra-gguf
+                   at revision a1539be1b849ea7463b88343e5277b373d0c4ea9 (parakeet-ultra-Q8_0.gguf),
+                   740363168 bytes, SHA-256 007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59
+                   Creative Commons Attribution 4.0 International (CC-BY-4.0, https://creativecommons.org/licenses/by/4.0/),
+                   by Moondream (weights: https://huggingface.co/moondream/parakeet-ultra), trained further from
+                   parakeet-tdt-0.6b-v3 by NVIDIA (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3);
+                   converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).
+
+  Parakeet TDT-CTC 110M, Q8_0 GGUF
+                   Downloaded from: https://huggingface.co/azaeldrm/roar-models/resolve/fda53dc9360b3abc18355711f361d61cbd368ed3/parakeet-tdt_ctc-110m-Q8_0.gguf
+                   Originally from: https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf
+                   at revision 1c3f0d5378fdd358905cc410a93ed9e64f52d170 (parakeet-tdt_ctc-110m-Q8_0.gguf),
+                   135373280 bytes, SHA-256 7dd44c74a331d788a4e5f8b16913b3feb29ced22cf5613aad0e0f6cd30516296
+                   Creative Commons Attribution 4.0 International (CC-BY-4.0, https://creativecommons.org/licenses/by/4.0/),
+                   by NVIDIA (weights: https://huggingface.co/nvidia/parakeet-tdt_ctc-110m);
+                   converted to GGUF and quantized to Q8_0 by handy-computer (see its NOTICE in LICENSES.md).

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -118,6 +119,9 @@ roar_status try_load_one(const char *model_path, int threads,
             const bool is_whisper = transcribe_model_accepts_ext_kind(
                 model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_WHISPER_RUN);
             use_vocab = !is_whisper && transcribe_model_supports(model, TRANSCRIBE_FEATURE_VOCABULARY);
+            // Parakeet's small decoder always runs on the CPU, whichever device was asked for.
+            const char *arch = transcribe_model_arch_string(model);
+            if (arch && std::strcmp(arch, "parakeet") == 0) used_decoder = ROAR_BACKEND_CPU;
             status = transcribe_session_init(model, &options, &session);
         }
     } catch (const std::bad_alloc &) {

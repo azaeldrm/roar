@@ -179,7 +179,7 @@ impl<'b, 'a> IntoIterator for &'b Pieces<'a> {
 /// Splits a finished 16 kHz mono recording into pieces of at most 30 seconds.
 ///
 /// `strict` enables stricter speech detection (match [`ModelInfo::strict`](crate::ModelInfo::strict):
-/// `false` for Whisper, `true` for Cohere models).
+/// `false` for Whisper and Parakeet, `true` for Cohere models).
 ///
 /// Empty audio returns `0` pieces. Any piece shorter than
 /// [`MIN_PIECE_SAMPLES`](crate::MIN_PIECE_SAMPLES) (1.1 s) is padded with trailing zeros inside

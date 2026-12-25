@@ -8,7 +8,13 @@ Everything runs **100% locally on the device**. No audio or transcript text ever
 
 ## Hardware & Model Matrix
 
-Roar ships four built-in `Q8_0` GGUF catalog entries downloaded on demand from the Hugging Face mirror [`azaeldrm/roar-models`](https://huggingface.co/azaeldrm/roar-models) at commit `d63bbb4b7907fc82cd7d5c988d92ea622b5785b5` (or from a caller-configured HTTPS mirror via `setModelMirror`). Those four files are unmodified copies of the `Q8_0` GGUFs converted by [`handy-computer`](https://huggingface.co/handy-computer) from OpenAI's Whisper weights (MIT for `whisper`, Apache-2.0 for `whisperSmall`) and Cohere's Transcribe 2.0 weights (Apache-2.0 for `nano` and `cohere2b`), at the upstream revisions listed in [`NOTICE`](NOTICE) and [`LICENSES.md`](LICENSES.md). Apps can also register custom local or HTTPS-hosted Whisper and Cohere Transcribe 2 `.gguf` models.
+Roar ships six built-in `Q8_0` GGUF catalog entries downloaded on demand from the Hugging Face mirror [`azaeldrm/roar-models`](https://huggingface.co/azaeldrm/roar-models) at commit `fda53dc9360b3abc18355711f361d61cbd368ed3` (or from a caller-configured HTTPS mirror via `setModelMirror`). Those six files are unmodified copies of the `Q8_0` GGUFs converted by [`handy-computer`](https://huggingface.co/handy-computer), at the upstream revisions listed in [`NOTICE`](NOTICE) and [`LICENSES.md`](LICENSES.md), from these weights:
+
+- **Whisper**, by OpenAI: MIT for `whisper`, Apache-2.0 for `whisperSmall`.
+- **Cohere Transcribe 2.0**, by Cohere: Apache-2.0 for `nano` and `cohere2b`.
+- **Parakeet**: CC-BY-4.0, which asks you to credit the authors in your app. `parakeetUltra` is by Moondream, trained further from NVIDIA's Parakeet v3; `parakeet110m` is by NVIDIA.
+
+Apps can also register custom local or HTTPS-hosted Whisper, Cohere Transcribe 2, and Parakeet `.gguf` models.
 
 | Model ID | Model & Quant | NPU route (Hexagon v75) | GPU route (no NPU) | CPU fallback | Size | Hints / Spelling |
 |---|---|---|---|---|---|---|
@@ -16,6 +22,16 @@ Roar ships four built-in `Q8_0` GGUF catalog entries downloaded on demand from t
 | `whisperSmall` | Whisper Small (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU (`armv8.2-a+dotprod+fp16`) | 270 MB | Whisper prompt |
 | `nano` | Cohere Transcribe 2.0-nano (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 528 MB | Post-processed via `fixSpelling` (SCOWL) |
 | `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 2.35 GB | Decoder PhraseBoost trie + `fixSpelling` |
+| `parakeetUltra` | Moondream Parakeet Ultra (`Q8_0`) | Hexagon encoder + CPU decoder | Vulkan GPU encoder + CPU decoder | CPU | 740 MB | Decoder phrase boost + `fixSpelling` |
+| `parakeet110m` | NVIDIA Parakeet TDT-CTC 110M (`Q8_0`) | Hexagon encoder + CPU decoder | Vulkan GPU encoder + CPU decoder | CPU | 135 MB | Decoder phrase boost + `fixSpelling` |
+
+### Which model to choose
+
+- **`nano`** is the recommended default, and what `recommendedModel()` returns on every device: fast, and more accurate than any other model its size or smaller.
+- **`cohere2b`** is the most accurate, and the largest.
+- **`parakeetUltra`** is the fastest accurate model on an NPU. It covers 25 European languages (Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish, and Ukrainian).
+- **`parakeet110m`** is the smallest and fastest, for English dictation. It makes more mistakes than the others, mostly on technical terms, so pass hints.
+- **`whisper`** covers the most languages, and **`whisperSmall`** does so in a smaller download.
 
 ### Routing & Fallback
 
@@ -23,11 +39,12 @@ For every model, fallback stays on the same model and retries the same audio wit
 
 - **Snapdragon 8 Gen 3 (`SM8650` / `pineapple`, Hexagon v75, `arm64-v8a`) with the DSP asset packaged:**
   `Hexagon encoder + Vulkan decoder` → `Hexagon encoder + CPU decoder` → `Vulkan GPU` → `CPU`.
-- **Other `arm64-v8a` phones (no Hexagon v75 NPU):** `Vulkan GPU` → `CPU`, for all four models.
+- **Other `arm64-v8a` phones (no Hexagon v75 NPU):** `Vulkan GPU` → `CPU`, for every model.
+- **Parakeet:** the decoder is small and always runs on the CPU, so the NPU phone starts at `Hexagon encoder + CPU decoder`, and `Vulkan GPU` means the encoder.
 - **Driver protection:** After a Vulkan load or runtime failure (excluding out-of-memory and cancellation), Roar skips all Vulkan routes for the rest of the process (`Hexagon + CPU` and `CPU` remain available). A persistent crash guard tracks unfinished first Vulkan loads per app version and OS fingerprint and disables Vulkan automatically after two crashes in a row.
-- **Arm Mali:** Roar has its own shaders for Mali GPUs with 16-wide subgroups (subgroup arithmetic in compute, `shaderFloat16`, `scalarBlockLayout`). The Android library asks the Vulkan driver for these before using it: a Mali that has them runs all four models on Vulkan, from Vulkan 1.1 up; any other Mali stays on the CPU, which was 2.1–4.0× faster than the general shaders on a Mali-G710. Every other GPU needs Vulkan 1.2+.
+- **Arm Mali:** Roar has its own shaders for Mali GPUs with 16-wide subgroups (subgroup arithmetic in compute, `shaderFloat16`, `scalarBlockLayout`). The Android library asks the Vulkan driver for these before using it: a Mali that has them runs every model on Vulkan, from Vulkan 1.1 up; any other Mali stays on the CPU, which was 2.1–4.0× faster than the general shaders on a Mali-G710. Every other GPU needs Vulkan 1.2+.
 - **Adreno:** Roar has its own matrix-multiply and attention shaders for Qualcomm Adreno GPUs. An Adreno whose limits are too small for them uses the general mobile shaders. The environment variable `GGML_VK_ADRENO=0` turns them off.
-- **GPU coverage:** Tested on Adreno 750 and one Arm Mali-G710 (see [Arm Mali-G710](#arm-mali-g710-vulkan-11-command-line)). **Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; on a Mali that passes the check, Vulkan is expected but not proven to beat the CPU. C and C++ callers choose the backend themselves: `ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check.
+- **GPU coverage:** Tested on Adreno 750 and one Arm Mali-G710 (see [Arm Mali-G710](#arm-mali-g710-vulkan-11-command-line)). **Parakeet has not been tested on any Mali. Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; on a Mali that passes the check, Vulkan is expected but not proven to beat the CPU. C and C++ callers choose the backend themselves: `ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check.
 
 ---
 
@@ -62,6 +79,25 @@ The same 11 s clip through `transcribeFile`, model already loaded and warmed up,
 
 *\*`whisperSmall` WER was measured on Vulkan alone (4.81%) and PC (4.71%); the 80-clip Hexagon+Vulkan run was not executed.*
 *On 80 clips of `whisper` on Hexagon+Vulkan, two runs matched on 78 of 80 clips (OpenCL matched on 80 of 80).*
+
+### Parakeet
+
+The same S24 Ultra, with a CPU decoder on every route. Speed is the median of three runs on the 11 s clip, in two rounds; WER is over the 80 dictation clips with each clip's hints, before `fixSpelling`.
+
+| Model | Route | 11 s clip (two rounds) | Encoder / decoder | WER (80 clips) |
+|---|---|---|---|---|
+| `parakeet110m` | Hexagon NPU | 150 ms, 147 ms | 87 / 30, 84 / 48 ms | 7.62% |
+| `parakeet110m` | Vulkan GPU | 245 ms, 260 ms | — | 7.86% |
+| `parakeet110m` | CPU | 283 ms, 426 ms | — | 8.06% |
+| `parakeetUltra` | Hexagon NPU | 222 ms, 254 ms | 134 / 69, 136 / 91 ms | 4.87% |
+| `parakeetUltra` | Vulkan GPU | 668 ms, 691 ms | — | 4.55% |
+| `parakeetUltra` | CPU | 1,267 ms, 889 ms | — | 4.46% |
+
+- With `fixSpelling` (on by default in the TypeScript SDK), WER on the NPU drops to 4.60% for `parakeetUltra` and 7.43% for `parakeet110m`.
+- Over the 80 clips on the NPU, RTF was 0.032 (`parakeetUltra`) and 0.020 (`parakeet110m`), with 0 failed clips on every route.
+- The first clip after loading took 345–941 ms on the NPU; Roar's warm-up normally absorbs it.
+- The NPU rounds differently from the CPU, so its text isn't always the same: 58 of 80 clips matched for `parakeetUltra`, and 46 of 80 for `parakeet110m`.
+- On silence and noise, both models returned no text.
 
 ### Vulkan GPU alone (no Hexagon NPU), v0.2.0
 
@@ -144,9 +180,9 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
 ## Key Optimizations
 
 - **3 isolated native libraries** (`android-core/src/main/cpp/CMakeLists.txt`):
-  - `libroar.so` (`arm64-v8a`, `x86_64`) — CPU Whisper & Cohere Transcribe 2 + full `roar_*` C ABI and JNI (`Core`, `SpeechCpu`). Other model families are pruned via `transcribe-model-families.patch`, 16 KB page-size aligned, `armv8.2-a+dotprod+fp16` keeping ggml's `tinyBLAS`.
-  - `libroar_vulkan.so` (`arm64-v8a`, ~7.10 MB stripped / ~2.51 MB compressed) — `ggml-vulkan` + CPU + full `roar_*` C ABI and JNI (`SpeechVulkan`). Includes `core/patches/ggml-vulkan-mobile.patch` (mobile matrix-multiply and flash-attention shaders, GPU submit-work caps to avoid driver watchdogs, on-disk `VkPipelineCache`, Q8_0/F16/F32 shader pruning, optional low GPU priority), `core/patches/ggml-vulkan-mali.patch` (Arm Mali matrix-multiply, attention, and elementwise shaders), and `core/patches/ggml-vulkan-adreno.patch` (Qualcomm Adreno matrix-multiply and attention shaders). Built with pinned `Vulkan-Headers` and `SPIRV-Headers` from `core/models.json` and the Android NDK's bundled `glslc` (no external Vulkan SDK); links the system `libvulkan.so` without packaging it.
-  - `libroar_hexagon.so` (`arm64-v8a`, ~7.62 MB stripped / ~2.76 MB compressed) + `assets/dsp/libggml-htp-v75.so` — Zero-SDK Hexagon v75 NPU encoder + Vulkan GPU decoder + CPU + full `roar_*` C ABI and JNI (`SpeechHexagon`). Built from pinned upstream `llama.cpp` (`ggml-hexagon`), public `qualcomm/fastrpc` headers, clean-room DSP runtime shims (`core/hexagon/`), and upstream Apache-2.0 LLVM. Loaded lazily only on supported Hexagon v75 devices; the DSP library is unpacked and SHA-256 verified into app private storage on first load. No proprietary Qualcomm SDK or runtime is linked or packaged.
+  - `libroar.so` (`arm64-v8a`, `x86_64`) — CPU Whisper, Cohere Transcribe 2 & Parakeet + full `roar_*` C ABI and JNI (`Core`, `SpeechCpu`). Other model families are pruned via `transcribe-model-families.patch`, 16 KB page-size aligned, `armv8.2-a+dotprod+fp16` keeping ggml's `tinyBLAS`.
+  - `libroar_vulkan.so` (`arm64-v8a`, ~7.38 MB stripped / ~2.65 MB compressed) — `ggml-vulkan` + CPU + full `roar_*` C ABI and JNI (`SpeechVulkan`). Includes `core/patches/ggml-vulkan-mobile.patch` (mobile matrix-multiply and flash-attention shaders, GPU submit-work caps to avoid driver watchdogs, on-disk `VkPipelineCache`, Q8_0/F16/F32 shader pruning, optional low GPU priority), `core/patches/ggml-vulkan-mali.patch` (Arm Mali matrix-multiply, attention, and elementwise shaders), and `core/patches/ggml-vulkan-adreno.patch` (Qualcomm Adreno matrix-multiply and attention shaders). Built with pinned `Vulkan-Headers` and `SPIRV-Headers` from `core/models.json` and the Android NDK's bundled `glslc` (no external Vulkan SDK); links the system `libvulkan.so` without packaging it.
+  - `libroar_hexagon.so` (`arm64-v8a`, ~7.90 MB stripped / ~2.91 MB compressed) + `assets/dsp/libggml-htp-v75.so` — Zero-SDK Hexagon v75 NPU encoder + Vulkan GPU decoder + CPU + full `roar_*` C ABI and JNI (`SpeechHexagon`). Built from pinned upstream `llama.cpp` (`ggml-hexagon`), public `qualcomm/fastrpc` headers, clean-room DSP runtime shims (`core/hexagon/`), and upstream Apache-2.0 LLVM. Loaded lazily only on supported Hexagon v75 devices; the DSP library is unpacked and SHA-256 verified into app private storage on first load. No proprietary Qualcomm SDK or runtime is linked or packaged.
   - Every library is checked by `core/cmake/check-imports.cmake` and `scripts/verify-aar.sh` for 16 KB page alignment, exact `DT_NEEDED`, exact symbol exports, zero forbidden imports (`fork`/`exec`/`prctl`/`dlopen`/`system`), and zero build-machine path leaks.
 - **Transcribe while talking** (`core/src/audio/`, `Session.kt`, `Recorder.kt`):
   - The causal 50 ms chunker (`roar_chunker`) cuts at natural pauses (>= 350 ms below adaptive noise floor after 12 s) or 30 s lowest-energy safety valve (with 1 s overlap), while keeping a fixed speech threshold (RMS 0.004) for leading/trailing speech edge preservation.
@@ -384,7 +420,7 @@ roar.listener = object : Roar.Listener {
 roar.setModelMirror("nano", "https://models.example.com/roar/nano.gguf")
 roar.downloadModel("nano")
 
-// Or register a custom local or HTTPS-hosted Whisper / Cohere Transcribe 2 .gguf
+// Or register a custom local or HTTPS-hosted Whisper / Cohere Transcribe 2 / Parakeet .gguf
 // (Java callers can use CustomModel.builder(id, family)...build()):
 roar.registerModel(
   CustomModel(
@@ -424,7 +460,7 @@ roar.load("nano", object : Roar.LoadCallback {
 })
 
 // samples is copied before transcribe() returns (caller may reuse/wipe immediately);
-// language = null detects language on all four built-in models (older Cohere v1 custom models use English when null).
+// language = null detects language on every built-in model that has more than one (older Cohere v1 custom models use English when null).
 roar.transcribe("nano", samples, hints = "Traefik", language = null, object : Roar.Callback {
   override fun onResult(heard: Heard?) { /* heard?.text, heard?.route, heard?.fallbackReason */ }
   override fun onError(error: RoarException) { /* silent, noModel, failed, ... */ }
@@ -564,7 +600,7 @@ const chosen = recommendedModel();
 setModelMirror(chosen, "https://models.example.com/roar/nano.gguf");
 downloadModel(chosen, { mobileData: false });
 
-// Or register a custom local or HTTPS-hosted Whisper / Cohere Transcribe 2 .gguf:
+// Or register a custom local or HTTPS-hosted Whisper / Cohere Transcribe 2 / Parakeet .gguf:
 registerModel({
   id: "my-whisper",
   family: "whisper",
@@ -587,7 +623,7 @@ const text = await recorder.stop();
 off();
 ```
 
-`ModelId` remains the closed union of the four catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` returns the same, because Vulkan is the only GPU backend.
+`ModelId` remains the closed union of the six catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b" | "parakeetUltra" | "parakeet110m"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` and `"parakeet"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` returns the same, because Vulkan is the only GPU backend.
 
 ### Subpath Exports
 
@@ -638,6 +674,11 @@ Hexagon backend details live in [`core/hexagon/README.md`](core/hexagon/README.m
 1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The connector READMEs and `site/index.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
 3. Push a semver tag (for example `git tag v0.2.1 && git push origin v0.2.1`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
+
+## Migrating from 0.2.1 to the next release
+
+- **`recommendedModel()` returns `nano` on every device.** It used to return `whisper` on phones with a supported NPU, and in the Go, Rust, and Dart packages also with a desktop GPU. The parameters are still accepted and no longer change the result. Choose `whisper` yourself if you want it.
+- **`ModelId` has two new values,** `parakeetUltra` and `parakeet110m`, so a TypeScript `Record<ModelId, …>` or an exhaustive `switch` needs them too.
 
 ## Migrating from 0.2.0 to 0.2.1
 

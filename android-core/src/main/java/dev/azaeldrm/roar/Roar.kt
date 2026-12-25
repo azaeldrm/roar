@@ -207,7 +207,7 @@ class Roar @JvmOverloads constructor(
   /** Duration in milliseconds of the engine's most recent model load. */
   val lastLoadMs: Long get() = Engine.loadMs
 
-  /** All built-in model IDs offered by the catalog (`["whisper", "whisperSmall", "nano", "cohere2b"]`). */
+  /** All built-in model IDs offered by the catalog (`["whisper", "whisperSmall", "nano", "cohere2b", "parakeetUltra", "parakeet110m"]`). */
   val models: List<String> get() = Catalog.models
 
   /** IDs of custom models currently registered on this [Roar] instance. */

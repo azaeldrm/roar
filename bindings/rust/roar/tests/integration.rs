@@ -64,9 +64,9 @@ fn status_names_cover_known_and_unknown() {
 
 #[test]
 fn catalog_lists_and_finds_models() {
-    assert_eq!(model_count().unwrap(), 4);
+    assert_eq!(model_count().unwrap(), 6);
     let all = models().unwrap();
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 6);
 
     for (i, info) in all.iter().enumerate() {
         assert_eq!(model_at(i).unwrap(), *info);

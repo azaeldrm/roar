@@ -89,15 +89,19 @@ describe("createRecorder", () => {
     expect(RoarVoice.stop).toHaveBeenCalledWith("roar");
   });
 
-  it("fixes spelling for Cohere Nano & Cohere 2B, leaving Whisper untouched", async () => {
+  it("fixes spelling for Cohere and Parakeet models, leaving Whisper untouched", async () => {
     const rec = createRecorder(() => "cohere2b", () => "AgentScreen.tsx, --children, devbox");
     RoarVoice.stop
       .mockResolvedValueOnce(heard("Open agent screen.tsx on Dev Box for the children.", "cohere2b", { processor: "NPU" }))
       .mockResolvedValueOnce(heard("Open agent screen.tsx on Dev Box.", "whisper"))
       .mockResolvedValueOnce(heard("Open agent screen.tsx.", "cohere2b", { fellBack: true, processor: "CPU" }))
-      .mockResolvedValueOnce(heard("Open agent screen.tsx.", "nano", { processor: "NPU" }));
+      .mockResolvedValueOnce(heard("Open agent screen.tsx.", "nano", { processor: "NPU" }))
+      .mockResolvedValueOnce(heard("Open agent screen.tsx.", "parakeetUltra", { processor: "NPU" }))
+      .mockResolvedValueOnce(heard("Open agent screen.tsx.", "parakeet110m", { processor: "CPU" }));
     expect(await rec.stop()).toBe("Open AgentScreen.tsx on devbox for the children.");
     expect(await rec.stop()).toBe("Open agent screen.tsx on Dev Box.");
+    expect(await rec.stop()).toBe("Open AgentScreen.tsx.");
+    expect(await rec.stop()).toBe("Open AgentScreen.tsx.");
     expect(await rec.stop()).toBe("Open AgentScreen.tsx.");
     expect(await rec.stop()).toBe("Open AgentScreen.tsx.");
   });
@@ -248,9 +252,10 @@ describe("createRecorder", () => {
     expect(RoarVoice.start).toHaveBeenCalledTimes(1);
   });
 
-  it("records with registered custom models and applies defaultPostProcess spelling fixes for custom cohere models only", async () => {
+  it("records with registered custom models and applies defaultPostProcess spelling fixes for custom cohere and parakeet models only", async () => {
     registerModel({ id: "custom-cohere", family: "cohere", path: "/data/c.gguf" });
     registerModel({ id: "custom-whisper", family: "whisper", path: "/data/w.gguf" });
+    registerModel({ id: "custom-parakeet", family: "parakeet", path: "/data/p.gguf" });
 
     const cohereRec = createRecorder(() => "custom-cohere", () => "AgentScreen.tsx, devbox");
     await cohereRec.start();
@@ -266,6 +271,8 @@ describe("createRecorder", () => {
 
     // Direct defaultPostProcess call checks
     expect(defaultPostProcess("Open agent screen.tsx.", "AgentScreen.tsx", heard("Open agent screen.tsx.", "custom-cohere")))
+      .toBe("Open AgentScreen.tsx.");
+    expect(defaultPostProcess("Open agent screen.tsx.", "AgentScreen.tsx", heard("Open agent screen.tsx.", "custom-parakeet")))
       .toBe("Open AgentScreen.tsx.");
     expect(defaultPostProcess("Open agent screen.tsx.", "AgentScreen.tsx", heard("Open agent screen.tsx.", "custom-whisper")))
       .toBe("Open agent screen.tsx.");

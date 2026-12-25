@@ -12,6 +12,7 @@
 
 struct transcribe_model {
     bool supports_vocab = false;
+    std::string arch;
     bool is_whisper = false;
     bool freed = false;
 };
@@ -148,9 +149,14 @@ transcribe_status transcribe_model_load_file(const char *path,
     auto *m = new transcribe_model{};
     m->supports_vocab = st.model_supports_vocab;
     m->is_whisper = st.model_is_whisper;
+    m->arch = st.model_arch;
     ++st.models_alive;
     *out_model = m;
     return TRANSCRIBE_OK;
+}
+
+const char *transcribe_model_arch_string(const struct transcribe_model *model) {
+    return model ? model->arch.c_str() : "";
 }
 
 bool transcribe_model_accepts_ext_kind(const struct transcribe_model *model,

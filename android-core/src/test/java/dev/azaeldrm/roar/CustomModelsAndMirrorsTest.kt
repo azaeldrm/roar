@@ -141,7 +141,7 @@ class CustomModelsAndMirrorsTest {
 
     // Bad family / gpu / neither path nor url / both path and url / missing url sha256 / bad sha256 / non-positive size
     assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
-      registry.register(CustomModel("m1", "parakeet", path = validFile.path))
+      registry.register(CustomModel("m1", "moonshine", path = validFile.path))
     }.code)
     assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
       registry.register(CustomModel("m2", "whisper", path = validFile.path, gpu = "metal"))
@@ -187,6 +187,11 @@ class CustomModelsAndMirrorsTest {
     val builtCohere = CustomModel.builder("jc", "cohere").path(validFile.path).build()
     assertTrue(builtCohere.strict)
     assertTrue(builtCohere.hints)
+
+    val builtParakeet = CustomModel.builder("jp", "parakeet").path(validFile.path).build()
+    assertFalse(builtParakeet.strict)
+    assertTrue(builtParakeet.hints)
+    assertEquals("parakeet", ModelValidation.toPin(builtParakeet).family)
 
     // Map parser defaults & Double size from JS bridges
     val parsed = ModelValidation.fromMap(mapOf(

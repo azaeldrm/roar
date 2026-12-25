@@ -58,7 +58,7 @@ export type RecordingOptions<M extends AnyModelId = ModelId> = {
   onHeard?: (heard: Heard<M>) => void;
   /** Custom user-facing error line overrides per `VoiceErrorCode`. */
   errorLines?: Partial<Record<VoiceErrorCode, string>>;
-  /** Custom transcript post-processor (defaults to applying `fixSpelling` for Cohere models). */
+  /** Custom transcript post-processor (defaults to applying `fixSpelling` for Cohere and Parakeet models). */
   postProcess?: (said: string, hints: string, heard: Heard<M>) => string;
   /** Custom microphone permission check/requester (defaults to Android `RECORD_AUDIO` prompt). */
   requestMicrophone?: () => Promise<boolean>;
@@ -79,14 +79,18 @@ export async function openAppSettings(): Promise<void> {
   await loadReactNative()?.Linking?.openSettings();
 }
 
-/** Default spelling post-processing: applies `fixSpelling` for Cohere models (Cohere Nano, Cohere 2B, and registered
- * custom `cohere` models, which benefit from hint-guided spelling repair), leaving Whisper output as decoded. */
+/** Default spelling post-processing: applies `fixSpelling` for Cohere and Parakeet models (built-in, and registered
+ * custom `cohere` and `parakeet` models), which benefit from hint-guided spelling repair. Whisper output stays as decoded. */
 export function defaultPostProcess(said: string, hints: string, heard: Heard<AnyModelId>): string {
-  const isCohere =
+  const family = getRegisteredModel(heard.model)?.family;
+  const repairs =
     heard.model === "nano" ||
     heard.model === "cohere2b" ||
-    getRegisteredModel(heard.model)?.family === "cohere";
-  return isCohere ? fixSpelling(said, hints) : said;
+    heard.model === "parakeetUltra" ||
+    heard.model === "parakeet110m" ||
+    family === "cohere" ||
+    family === "parakeet";
+  return repairs ? fixSpelling(said, hints) : said;
 }
 
 /**

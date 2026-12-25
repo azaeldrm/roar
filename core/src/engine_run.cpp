@@ -65,7 +65,7 @@ transcribe_status run_once(const roar_engine *eng, const float *samples, size_t 
     std::vector<const char *> term_ptrs;
     std::string prompt;
     if (eng->use_vocab) {
-        // Cohere Transcribe 2: vocabulary terms go to the decoder phrase boost (no context-text prompt).
+        // Cohere Transcribe 2 and Parakeet: vocabulary terms go to the decoder phrase boost (no context-text prompt).
         terms = split_hints(hints);
         term_ptrs.reserve(terms.size());
         for (const std::string &t : terms) term_ptrs.push_back(t.c_str());

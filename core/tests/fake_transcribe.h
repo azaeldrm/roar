@@ -57,6 +57,7 @@ struct State {
     std::deque<transcribe_status> session_plans;
     bool model_supports_vocab = false;
     bool model_is_whisper = false;
+    std::string model_arch;
     bool out_of_memory_on_load = false; // finding a device or keeping the DSP folder allocates
     bool throw_on_load = false;
     bool throw_on_session_free = false;

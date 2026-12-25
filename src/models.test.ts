@@ -47,8 +47,8 @@ describe("models and engine selection", () => {
   });
 
   it("offers cohere2b only when NPU support is available and maps it to whisper otherwise", () => {
-    expect(offeredModels(true)).toEqual(["whisper", "whisperSmall", "nano", "cohere2b"]);
-    expect(offeredModels(false)).toEqual(["whisper", "whisperSmall", "nano"]);
+    expect(offeredModels(true)).toEqual(["whisper", "whisperSmall", "nano", "cohere2b", "parakeetUltra", "parakeet110m"]);
+    expect(offeredModels(false)).toEqual(["whisper", "whisperSmall", "nano", "parakeetUltra", "parakeet110m"]);
     expect(effectiveEngine("cohere2b", false)).toBe("whisper");
     expect(effectiveEngine("cohere2b", true)).toBe("cohere2b");
     expect(chooseEngine({ ...base, prefer: "cohere2b", npu: false })).toBe("whisper");
@@ -58,26 +58,23 @@ describe("models and engine selection", () => {
     expect(chooseEngine({ ...base, prefer: "cohere2b" })).toBe("cohere2b");
   });
 
-  it("supports Whisper, Whisper Small, and Cohere Nano on every phone", () => {
+  it("supports every model but Cohere 2B on every phone", () => {
     expect(chooseEngine({ ...base, prefer: "whisperSmall", npu: true })).toBe("whisperSmall");
     expect(chooseEngine({ ...base, prefer: "nano", npu: false })).toBe("nano");
+    expect(chooseEngine({ ...base, prefer: "parakeetUltra", npu: false })).toBe("parakeetUltra");
+    expect(chooseEngine({ ...base, prefer: "parakeet110m", npu: false })).toBe("parakeet110m");
     expect(engineCanRun("nano", { nano: readyModel("nano") } as any)).toBe(true);
     expect(engineCanRun("whisperSmall", { whisperSmall: modelOf("whisperSmall") } as any)).toBe(false);
     expect(engineCanRun("cohere2b", { cohere2b: readyModel("cohere2b"), whisper: modelOf("whisper") } as any, false)).toBe(false);
     expect(engineCanRun("cohere2b", { cohere2b: readyModel("cohere2b") } as any, true)).toBe(true);
   });
 
-  it("recommends the best default model for hardware capabilities", () => {
-    expect(recommendedModel({ npu: true, gpu: true })).toBe("whisper");
-    expect(recommendedModel({ npu: true, gpu: false })).toBe("whisper");
-    expect(recommendedModel({ npu: false, gpu: true })).toBe("nano");
-    expect(recommendedModel({ npu: false, gpu: false })).toBe("nano");
-    // Read from the phone: without an NPU, a usable GPU must not pick Whisper Turbo.
-    RoarVoice.npuSupported.mockReturnValueOnce(false);
-    expect(gpuSupported()).toBe(true);
-    expect(recommendedModel()).toBe("nano");
-    RoarVoice.npuSupported.mockReturnValueOnce(true);
-    expect(recommendedModel()).toBe("whisper");
+  it("recommends Cohere Nano on every phone", () => {
+    for (const npu of [true, false]) {
+      for (const gpu of [true, false]) expect(recommendedModel({ npu, gpu })).toBe("nano");
+      RoarVoice.npuSupported.mockReturnValue(npu);
+      expect(recommendedModel()).toBe("nano");
+    }
   });
 
   it("reports vulkanSupported and gpuSupported safely with and without native module", () => {

@@ -64,11 +64,12 @@ class RoutingAndCrashGuardTest {
   // ─── 1. Route order across every phone class and every model ───
 
   @Test fun routeOrderMatchesEveryPhoneClassAndModel() {
-    // All four built-in models, Whisper turbo included, take the same routes.
+    // Every built-in model takes the same routes, except that Parakeet's decoder never goes to the GPU.
     for (m in ModelPin.all) {
+      val split = if (m.npuDecoder == NpuDecoder.VULKAN) listOf(RouteKind.HEXAGON_VULKAN) else emptyList()
       // NPU phone (Snapdragon 8 Gen 3 with Vulkan 1.2):
       assertEquals(
-        listOf(RouteKind.HEXAGON_VULKAN, RouteKind.HEXAGON_CPU, RouteKind.VULKAN, RouteKind.CPU),
+        split + listOf(RouteKind.HEXAGON_CPU, RouteKind.VULKAN, RouteKind.CPU),
         ModelPin.routeOrder(m, npuUsable = true, vulkanUsable = true),
       )
       // NPU phone when Vulkan is broken or missing: Hexagon+CPU stays allowed.
@@ -99,6 +100,14 @@ class RoutingAndCrashGuardTest {
       ModelPin.routeOrder(customNpuNoGpu, npuUsable = true, vulkanUsable = true),
     )
     assertEquals(listOf(RouteKind.CPU), ModelPin.routeOrder(customNpuNoGpu, npuUsable = false, vulkanUsable = true))
+
+    val customParakeet = ModelValidation.toPin(CustomModel("c-parakeet", "parakeet", url = "https://example.com/p.gguf", sha256 = "d".repeat(64)))
+    assertEquals(
+      listOf(RouteKind.HEXAGON_CPU, RouteKind.VULKAN, RouteKind.CPU),
+      ModelPin.routeOrder(customParakeet, npuUsable = true, vulkanUsable = true),
+    )
+    val parakeetNoNpu = ModelValidation.toPin(CustomModel("c-parakeet", "parakeet", url = "https://example.com/p.gguf", sha256 = "d".repeat(64), npu = false))
+    assertEquals(listOf(RouteKind.VULKAN, RouteKind.CPU), ModelPin.routeOrder(parakeetNoNpu, npuUsable = true, vulkanUsable = true))
 
     // The deprecated gpu="opencl" is the same model as gpu="vulkan".
     fun customGpu(gpu: String) = ModelValidation.toPin(CustomModel("c-gpu", "whisper", url = "https://example.com/c.gguf", sha256 = "c".repeat(64), gpu = gpu))

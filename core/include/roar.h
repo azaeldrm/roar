@@ -72,7 +72,7 @@ typedef struct roar_model_info {
     const char *sha256;
     const char *url;        /* download URL; never NULL */
     int32_t gpu;            /* runs on the GPU where there is one */
-    int32_t hints;          /* takes hints (Whisper's prompt or Cohere's phrase boost) */
+    int32_t hints;          /* takes hints (Whisper's prompt, or Cohere's and Parakeet's phrase boost) */
     int32_t strict;         /* needs a stretch of speech: it makes words up on silence */
     int32_t npu;            /* encoder runs on Hexagon where there is one */
     int32_t npu_decoder;    /* roar_backend of the decoder when running on Hexagon */

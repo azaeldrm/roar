@@ -57,8 +57,8 @@ func TestCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Models() error: %v", err)
 	}
-	if len(models) != 4 {
-		t.Fatalf("len(Models()) = %d, want 4", len(models))
+	if len(models) != 6 {
+		t.Fatalf("len(Models()) = %d, want 6", len(models))
 	}
 	for i, m := range models {
 		if m.ID == "" || m.Name == "" || m.FileName == "" || m.SHA256 == "" || m.URL == "" || m.Size == 0 {

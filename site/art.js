@@ -326,6 +326,10 @@
     "cohere-b": { field: { R: "#4B6243", r: "#33452F" }, pal: { ...PEB, V: "#B08BB0", v: "#D3B4D0", w: "#7C5A7C" }, charge() {
       const g = new Grid(34, 34); fill(g, "B", (x, y) => Math.min(near(x, y, 17, 33, 17, 10), near(x, y, 17, 27, 8, 19), near(x, y, 17, 24, 26, 15)) < 1.3); g.outline("K");
       stone(g, ["O", "o", "q"], 17, 7.5, 5, 6.5); stone(g, ["V", "v", "w"], 8, 17, 6, 4.6, 0.7); stone(g, ["V", "v", "w"], 26.5, 13.5, 6, 4.6, -0.7); stone(g, ["S", "s", "t"], 10, 27, 4.4, 3.2, 0.45); stone(g, ["S", "s", "t"], 24.5, 25.5, 4.4, 3.2, -0.45); return g; } },
+    // a parakeet in profile: round head, hooked beak, folded wing, long tail
+    "parakeet-a": { field: { R: "#2F5552", r: "#1F3B3A" }, pal: { ...PEB, M: "#8FB36A", m: "#C0DA92", n: "#5C7C42", E: "#1F2830" }, charge() {
+      const g = new Grid(34, 34); pill(g, ["B", "b", "d"], 12, 22, 6, 31, 2); pill(g, ["M", "m", "n"], 19, 15, 13, 23, 5.6); g.poly("O", [[25, 7], [29.5, 9], [29, 14], [26, 12]]);
+      stone(g, ["B", "b", "d"], 21, 9.5, 6, 5.6); stone(g, ["S", "s", "t"], 14, 19.5, 3.4, 6.4, 0.62); g.rect("E", 22, 8, 2, 2); g.rect("B", 16, 27, 2, 3); g.rect("B", 20, 25, 2, 5); g.rect("B", 11, 30, 15, 2); return g.outline("K"); } },
     // three links, each over one neighbour and under the other
     "whisper-a": { field: { R: "#3E4A50", r: "#28323A" }, pal: { S: "#EADFC6", O: "#C9AE80", V: "#9DB0A4", s: "#FFF6E0", o: "#E2CC9C", v: "#BCCBBF" }, charge() {
       const g = new Grid(34, 34), L = [0, 1, 2].map((i) => { const a = Math.PI / 2 + (i * Math.PI) / 3, u = Math.cos(a) * 8.2, v = Math.sin(a) * 8.2; return (x, y) => Math.abs(near(x, y, 17 - u, 17 - v, 17 + u, 17 + v) - 5.7); });

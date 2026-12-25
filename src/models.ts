@@ -54,13 +54,11 @@ export function effectiveEngine(engine: ModelId, npu = npuSupported()): ModelId 
 }
 
 /**
- * Recommended default model for this phone: `whisper` with a supported NPU, else `nano`.
- * On the GPU alone, Whisper Large-v3-Turbo takes seconds for a short clip.
- * `gpu` is accepted for compatibility and doesn't change the result.
+ * Recommended default model: `nano` on every phone.
+ * `npu` and `gpu` are accepted for compatibility and don't change the result.
  */
-export function recommendedModel(opts?: { npu?: boolean; gpu?: boolean }): ModelId {
-  const npu = opts?.npu ?? npuSupported();
-  return npu ? "whisper" : "nano";
+export function recommendedModel(_opts?: { npu?: boolean; gpu?: boolean }): ModelId {
+  return "nano";
 }
 
 /** Whether `engine` can run right now with the installed models. */

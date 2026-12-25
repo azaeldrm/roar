@@ -246,7 +246,7 @@ describe("React hooks (`useModelStates` and `useVoiceEngine`)", () => {
     const updated = states[0] as Record<string, roar.ModelState<roar.AnyModelId>>;
     expect(updated.whisper.status).toBe("ready");
     expect(updated.cohere2b.status).toBe("absent");
-    expect(Object.keys(updated).sort()).toEqual(["cohere2b", "nano", "whisper", "whisperSmall"]);
+    expect(Object.keys(updated).sort()).toEqual(["cohere2b", "nano", "parakeet110m", "parakeetUltra", "whisper", "whisperSmall"]);
     expect("my-custom-model" in updated).toBe(false);
   });
 

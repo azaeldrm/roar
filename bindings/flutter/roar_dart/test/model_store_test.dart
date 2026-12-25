@@ -141,14 +141,14 @@ void main() {
   }
 
   group('recommendedModel', () {
-    test('recommends whisper with an NPU or desktop GPU, else nano', () {
+    test('is nano on every device', () {
       expect(recommendedModel(), equals('nano'));
-      expect(recommendedModel(npu: true), equals('whisper'));
-      expect(recommendedModel(gpu: true), equals('whisper'));
-      expect(recommendedModel(npu: true, gpu: true), equals('whisper'));
+      expect(recommendedModel(npu: true), equals('nano'));
+      expect(recommendedModel(gpu: true), equals('nano'));
+      expect(recommendedModel(npu: true, gpu: true), equals('nano'));
       expect(ModelStore.recommendedModel(), equals('nano'));
-      expect(ModelStore.recommendedModel(npu: true), equals('whisper'));
-      expect(ModelStore.recommendedModel(gpu: true), equals('whisper'));
+      expect(ModelStore.recommendedModel(npu: true), equals('nano'));
+      expect(ModelStore.recommendedModel(gpu: true), equals('nano'));
     });
   });
 

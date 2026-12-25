@@ -92,7 +92,7 @@ On-device speech-to-text plugin for Flutter: plug-and-play Android dictation ove
 - `status` transitions through `idle` -> `starting` -> `recording` -> `transcribing` -> `idle`.
 - `start()` checks that the model is ready **before** requesting microphone permission, ignores calls when not `idle`, and never steals a recording owned by another controller.
 - `stop()` while `starting` cancels cleanly and returns `null`; stale async replies are dropped; `dispose()` cancels only its own recording and never notifies listeners afterwards.
-- Expo's Cohere spelling repair (`fixSpelling`) is **not** ported. Supply `postProcess` when you want custom transcript cleanup:
+- Expo's Cohere and Parakeet spelling repair (`fixSpelling`) is **not** ported. Supply `postProcess` when you want custom transcript cleanup:
 
 ```dart
 import 'package:roar_flutter/roar_flutter.dart';
@@ -121,7 +121,7 @@ For live streaming dictation on desktop (or custom audio pipelines anywhere), us
 
 ### Android model store (`RoarModelStatesController` & `RoarAndroid`)
 
-`RoarModelStatesController` tracks live download states for all built-in catalog models (`whisper`, `whisperSmall`, `nano`, `cohere2b`), ignoring custom-model events so its map keys stay strictly the catalog IDs:
+`RoarModelStatesController` tracks live download states for all built-in catalog models (`whisper`, `whisperSmall`, `nano`, `cohere2b`, `parakeetUltra`, `parakeet110m`), ignoring custom-model events so its map keys stay strictly the catalog IDs:
 
 ```dart
 import 'package:roar_flutter/roar_flutter.dart';

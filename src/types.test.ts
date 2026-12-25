@@ -40,7 +40,7 @@ type AssertEqual<A, B> =
 type AssertTrue<T extends true> = T;
 
 // 1. Existing v0.1 consumer types stay exact and backward-compatible.
-type _ModelIdClosed = AssertTrue<AssertEqual<ModelId, "whisper" | "whisperSmall" | "nano" | "cohere2b">>;
+type _ModelIdClosed = AssertTrue<AssertEqual<ModelId, "whisper" | "whisperSmall" | "nano" | "cohere2b" | "parakeetUltra" | "parakeet110m">>;
 type _HeardDefaultModel = AssertTrue<AssertEqual<Heard["model"], ModelId>>;
 type _ModelStateDefaultModel = AssertTrue<AssertEqual<ModelState["model"], ModelId>>;
 type _LastDictationDefaultModel = AssertTrue<AssertEqual<LastDictation["model"], ModelId>>;
@@ -56,6 +56,8 @@ function _legacyConsumerCode(
     whisperSmall: 2,
     nano: 3,
     cohere2b: 4,
+    parakeetUltra: 5,
+    parakeet110m: 6,
   };
   const idFromHeard: ModelId = heardItem.model;
   const idFromState: ModelId = stateItem.model;
@@ -121,6 +123,12 @@ const _validUrlModel: CustomModel = {
   gpu: "opencl",
 };
 
+const _validParakeetModel: CustomModel = {
+  id: "local-parakeet",
+  family: "parakeet",
+  path: "/data/local/parakeet.gguf",
+};
+
 // @ts-expect-error neither path nor url provided
 const _missingSource: CustomModel = {
   id: "broken-1",
@@ -151,7 +159,7 @@ const _pathWithSize: CustomModel = {
   size: 1000,
 };
 
-// @ts-expect-error only "whisper" | "cohere" are valid families
+// @ts-expect-error only "whisper" | "cohere" | "parakeet" are valid families
 const _badFamily: ModelFamily = "llama";
 
 // 4. Generic flow-through for custom IDs, DownloadOptions, VoiceErrorCode, and useRoarDictation.

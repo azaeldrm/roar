@@ -607,7 +607,10 @@ enum RoarAndroidModelFamily {
   whisper('whisper'),
 
   /// Cohere Transcribe 2 GGUF architecture.
-  cohere('cohere');
+  cohere('cohere'),
+
+  /// NVIDIA Parakeet GGUF architecture.
+  parakeet('parakeet');
 
   const RoarAndroidModelFamily(this.wireName);
 

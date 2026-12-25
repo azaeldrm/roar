@@ -225,7 +225,7 @@ void main() {
       final wavBytes = await File(wavPath!).readAsBytes();
       final lib = RoarFlutter.openLibrary();
       expect(lib.abiVersion, equals(roarAbiVersion));
-      expect(lib.models.length, equals(4));
+      expect(lib.models.length, equals(6));
 
       final samples = lib.readWav(wavBytes);
       // Verify updated core split behaviour: empty -> 0 pieces, < 1.1 s -> padded to 17,600.

@@ -42,17 +42,11 @@ use download::SpaceChecker;
 use model::{CustomSource, NormalizedCustom};
 use validate::{is_valid_model_id, parse_safe_https_url, sha256_file, validate_sha256};
 
-/// Returns the recommended built-in model ID for the device's hardware capabilities.
+/// Returns the recommended built-in model ID: `"nano"` on every device.
 ///
-/// Returns `"whisper"` when an NPU or a desktop GPU is available (`has_accelerator == true`), and
-/// `"nano"` otherwise. On a phone, pass `true` only for an NPU: Whisper Large-v3-Turbo takes
-/// seconds on a phone's GPU.
-pub fn recommended_model(has_accelerator: bool) -> &'static str {
-    if has_accelerator {
-        "whisper"
-    } else {
-        "nano"
-    }
+/// `has_accelerator` is accepted for compatibility and doesn't change the result.
+pub fn recommended_model(_has_accelerator: bool) -> &'static str {
+    "nano"
 }
 
 /// Manages local model files, catalog resolution, SHA-256 verification, custom models, mirrors,

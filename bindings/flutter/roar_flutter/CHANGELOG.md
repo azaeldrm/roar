@@ -1,3 +1,8 @@
+## Unreleased
+
+* New built-in models: `parakeetUltra` and `parakeet110m`, and `RoarAndroidModelFamily.parakeet` for custom models.
+* `RoarAndroid.recommendedModel()` returns `nano` on every device.
+
 ## 0.2.1
 
 * OpenCL was removed from Roar: `RoarBackend.opencl` is deprecated, and Vulkan is the only GPU backend.
