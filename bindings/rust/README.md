@@ -10,7 +10,7 @@ On-device speech-to-text for Rust (`roar-stt`, imported as `roar`, targeting `ro
 
 ```toml
 [dependencies]
-roar-stt = { git = "https://github.com/azaeldrm/roar", tag = "v0.2.1", features = ["download", "vendored"] }
+roar-stt = { git = "https://github.com/azaeldrm/roar", tag = "v0.3.0", features = ["download", "vendored"] }
 ```
 
 - **`vendored`** builds Roar's C++ core from the same Git checkout via CMake (needs CMake and a C++17 compiler) and links it statically. Drop `vendored` to link your own `libroar` (see [Library lookup](#library-lookup)).

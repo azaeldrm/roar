@@ -1,6 +1,6 @@
 name: roar_dart
 description: Pure Dart FFI bindings and async worker-isolate wrapper for Roar on-device speech-to-text.
-version: 0.2.1
+version: 0.3.0
 repository: https://github.com/azaeldrm/roar
 
 environment:

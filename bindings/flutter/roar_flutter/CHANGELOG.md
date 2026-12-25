@@ -1,4 +1,4 @@
-## Unreleased
+## 0.3.0
 
 * New built-in models: `parakeetUltra` and `parakeet110m`, and `RoarAndroidModelFamily.parakeet` for custom models.
 * `RoarAndroid.recommendedModel()` returns `nano` on every device.

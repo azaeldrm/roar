@@ -194,7 +194,7 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
 
 ## Installation
 
-Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.2.1` as a version placeholder — substitute the tag you are installing):
+Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.3.0` as a version placeholder — substitute the tag you are installing):
 
 | Release file | Audience |
 |---|---|
@@ -207,7 +207,7 @@ Roar is **not** published on the npm registry or Maven Central. Prebuilt release
 Verify downloaded release files against `SHA256SUMS.txt` before installing:
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
@@ -217,10 +217,10 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 ### 1. Install from the prebuilt release tarball (recommended)
 
-Download and verify `roar-v0.2.1.tgz` (or install directly from its release URL):
+Download and verify `roar-v0.3.0.tgz` (or install directly from its release URL):
 
 ```sh
-npm install https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-v0.2.1.tgz
+npm install https://github.com/azaeldrm/roar/releases/download/v0.3.0/roar-v0.3.0.tgz
 ```
 
 Or pin it in `package.json`:
@@ -228,7 +228,7 @@ Or pin it in `package.json`:
 ```json
 {
   "dependencies": {
-    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-v0.2.1.tgz"
+    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.3.0/roar-v0.3.0.tgz"
   }
 }
 ```
@@ -276,10 +276,10 @@ In prebuilt mode, **Roar itself needs no Android NDK, CMake, or LLVM Hexagon too
 
 ### 2. Local checkout with prebuilt native libraries (`roarPrebuiltDir`)
 
-If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's C++ and Hexagon DSP code by extracting `roar-native-android-v0.2.1.tar.gz` into a directory and pointing Gradle at it:
+If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's C++ and Hexagon DSP code by extracting `roar-native-android-v0.3.0.tar.gz` into a directory and pointing Gradle at it:
 
 ```sh
-mkdir -p roar-native && tar xzf roar-native-android-v0.2.1.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.3.0.tar.gz -C roar-native
 export ROAR_PREBUILT_DIR="$PWD/roar-native"
 # or pass -ProarPrebuiltDir=/path/to/roar-native to Gradle
 ```
@@ -345,13 +345,13 @@ node_modules/roar/scripts/release-apk-check.sh --no-hexagon android/app/build/ou
 
 ### Option A: Local Maven repository (`-maven.zip`, recommended)
 
-Download and verify `roar-android-v0.2.1-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
+Download and verify `roar-android-v0.3.0-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-android-v0.2.1-maven.zip
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/roar-android-v0.3.0-maven.zip
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-unzip -q roar-android-v0.2.1-maven.zip -d roar-maven
+unzip -q roar-android-v0.3.0-maven.zip -d roar-maven
 ```
 
 ```groovy
@@ -370,13 +370,13 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation "dev.azaeldrm.roar:roar-android:0.2.1"
+  implementation "dev.azaeldrm.roar:roar-android:0.3.0"
 }
 ```
 
 ### Option B: Standalone `.aar`
 
-Download and verify `roar-android-v0.2.1.aar`, copy it to `app/libs/`, and depend on it directly:
+Download and verify `roar-android-v0.3.0.aar`, copy it to `app/libs/`, and depend on it directly:
 
 ```groovy
 // app/build.gradle
@@ -385,7 +385,7 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation files("libs/roar-android-v0.2.1.aar")
+  implementation files("libs/roar-android-v0.3.0.aar")
 }
 ```
 
@@ -478,13 +478,13 @@ roar.unload(object : Roar.UnloadCallback {
 
 ### Prebuilt Android native tarball
 
-Download, verify, and extract `roar-native-android-v0.2.1.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
+Download, verify, and extract `roar-native-android-v0.3.0.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-native-android-v0.2.1.tar.gz
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/roar-native-android-v0.3.0.tar.gz
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-mkdir -p roar-native && tar xzf roar-native-android-v0.2.1.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.3.0.tar.gz -C roar-native
 ```
 
 On Android, three libraries export the full `roar_*` C ABI from `include/roar.h` (each bound with `-Wl,-Bsymbolic`). **Link exactly ONE of them** into your binary:
@@ -673,9 +673,9 @@ Hexagon backend details live in [`core/hexagon/README.md`](core/hexagon/README.m
 
 1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The connector READMEs and `site/index.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
-3. Push a semver tag (for example `git tag v0.2.1 && git push origin v0.2.1`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
+3. Push a semver tag (for example `git tag v0.3.0 && git push origin v0.3.0`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
 
-## Migrating from 0.2.1 to the next release
+## Migrating from 0.2.1 to 0.3.0
 
 - **`recommendedModel()` returns `nano` on every device.** It used to return `whisper` on phones with a supported NPU, and in the Go, Rust, and Dart packages also with a desktop GPU. The parameters are still accepted and no longer change the result. Choose `whisper` yourself if you want it.
 - **`ModelId` has two new values,** `parakeetUltra` and `parakeet110m`, so a TypeScript `Record<ModelId, …>` or an exhaustive `switch` needs them too.

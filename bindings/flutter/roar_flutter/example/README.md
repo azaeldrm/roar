@@ -9,8 +9,8 @@ point `ROAR_MAVEN_REPO` (or `-ProarMavenRepo=<dir>`) at the unzipped folder
 (`android/build.gradle.kts` already wires it into `allprojects { repositories { ... } }`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.1/roar-android-v0.2.1-maven.zip
-unzip -q roar-android-v0.2.1-maven.zip -d roar-maven
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.3.0/roar-android-v0.3.0-maven.zip
+unzip -q roar-android-v0.3.0-maven.zip -d roar-maven
 ROAR_MAVEN_REPO="$PWD/roar-maven" flutter build apk --release --target-platform android-arm64
 ```
 
