@@ -1,0 +1,311 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v0.1.0). Defaults to <package.json version>-dev.g<short sha>."
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      stripped_version: ${{ steps.meta.outputs.stripped_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(node -p "require('./package.json').version")"
+          if [ "$EVENT_NAME" = "push" ]; then
+            version="$REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+          else
+            short_sha="${GITHUB_SHA:0:7}"
+            version="${pkg_version}-dev.g${short_sha}"
+          fi
+
+          stripped="${version#v}"
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! [[ "$stripped" =~ $semver_re ]]; then
+            echo "::error::Invalid semver release version '$version' (stripped: '$stripped')"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$stripped" != "$pkg_version" ]; then
+            echo "::warning::Tag '$version' (stripped '$stripped') differs from package.json version '$pkg_version'"
+          fi
+
+          is_prerelease="false"
+          if [[ "$stripped" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          {
+            echo "version=$version"
+            echo "stripped_version=$stripped"
+            echo "is_prerelease=$is_prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $version (stripped: $stripped, prerelease: $is_prerelease)"
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            python3-venv \
+            unzip
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android-core/gradle/wrapper/gradle-wrapper.properties', 'android-core/settings.gradle', 'android-core/build.gradle', 'android-core/gradle/roar-native.gradle', 'android/build.gradle', 'jvm/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Cache core downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            core/build/check/transcribe_src-prefix/src
+            !core/build/check/transcribe_src-prefix/src/transcribe_src
+            !core/build/check/transcribe_src-prefix/src/transcribe_src-stamp
+          key: core-downloads-${{ runner.os }}-${{ hashFiles('core/models.json') }}
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run repository checks
+        run: npm run check
+
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=""
+          for candidate in \
+            "$sdk_root/cmdline-tools/latest/bin/sdkmanager" \
+            "$sdk_root/cmdline-tools/bin/sdkmanager" \
+            "$sdk_root/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              sdkmanager="$candidate"
+              break
+            fi
+          done
+          if [ -z "$sdkmanager" ]; then
+            echo "::error::sdkmanager not found under $sdk_root"
+            exit 1
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$sdk_root" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+
+      # GitHub Actions caches created on a tag ref are not visible to other tags.
+      # Run this workflow once on main via workflow_dispatch before pushing the
+      # first release tag so tag builds can restore the default-branch LLVM cache.
+      - name: Restore LLVM Hexagon toolchain cache
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .local/toolchain/llvm-hmx/build
+          key: hexagon-llvm-${{ runner.os }}-${{ hashFiles('core/models.json', 'scripts/build-hexagon-toolchain.sh') }}
+
+      - name: Build and prune LLVM Hexagon toolchain
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        env:
+          LINK_JOBS: "2"
+        run: |
+          set -euo pipefail
+          bash scripts/build-hexagon-toolchain.sh
+
+          llvm_root=".local/toolchain/llvm-hmx"
+          llvm_build="$llvm_root/build"
+          llvm_pruned="$llvm_root/build-pruned"
+          rm -rf "$llvm_pruned"
+          mkdir -p "$llvm_pruned/lib"
+          mv "$llvm_build/bin" "$llvm_pruned/bin"
+          mv "$llvm_build/lib/clang" "$llvm_pruned/lib/clang"
+          mv "$llvm_build/.roar-llvm-commit" "$llvm_pruned/.roar-llvm-commit"
+          rm -rf "$llvm_build" "$llvm_root/src" "$llvm_root/pytools"
+          mv "$llvm_pruned" "$llvm_build"
+
+          # Verify the early-exit path accepts the pruned toolchain before caching.
+          bash scripts/build-hexagon-toolchain.sh
+          du -sh "$llvm_build"
+          df -h /
+
+      - name: Save LLVM Hexagon toolchain cache
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .local/toolchain/llvm-hmx/build
+          key: hexagon-llvm-${{ runner.os }}-${{ hashFiles('core/models.json', 'scripts/build-hexagon-toolchain.sh') }}
+
+      - name: Build Android AAR and Maven zip
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-aar.sh --version "$VERSION" --out "$RUNNER_TEMP/aar-out"
+
+      - name: Verify AAR with tampered self-test
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify-aar.sh --self-test "$RUNNER_TEMP/aar-out/roar-android-${VERSION}.aar"
+
+      - name: Package release artifacts
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-release.sh \
+            --version "$VERSION" \
+            --aar "$RUNNER_TEMP/aar-out/roar-android-${VERSION}.aar" \
+            --maven-zip "$RUNNER_TEMP/aar-out/roar-android-${VERSION}-maven.zip" \
+            --out "$RUNNER_TEMP/release-dist"
+          (cd "$RUNNER_TEMP/release-dist" && sha256sum -c SHA256SUMS.txt)
+          ls -lh "$RUNNER_TEMP/release-dist"
+
+      - name: Reclaim intermediate build space before smoke tests
+        run: |
+          set -euo pipefail
+          rm -rf android-core/build android-core/.cxx "$RUNNER_TEMP/aar-out"
+          df -h /
+
+      - name: Run consumer smoke tests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ROAR_SMOKE_GRADLE_WORKERS: "2"
+        run: |
+          set -euo pipefail
+          bash scripts/consumer-smoke.sh \
+            --version "$VERSION" \
+            --release-dir "$RUNNER_TEMP/release-dist"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: roar-release-artifacts
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: roar-release-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Verify release files and checksums
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          for f in \
+            "roar-android-${VERSION}.aar" \
+            "roar-android-${VERSION}-maven.zip" \
+            "roar-native-android-${VERSION}.tar.gz" \
+            "roar-${VERSION}.tgz" \
+            "SHA256SUMS.txt"; do
+            if [ ! -f "$DIST_DIR/$f" ]; then
+              echo "::error::Missing expected release artifact: $f"
+              exit 1
+            fi
+          done
+          (cd "$DIST_DIR" && sha256sum -c SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          files=(
+            "$DIST_DIR/roar-android-${VERSION}.aar"
+            "$DIST_DIR/roar-android-${VERSION}-maven.zip"
+            "$DIST_DIR/roar-native-android-${VERSION}.tar.gz"
+            "$DIST_DIR/roar-${VERSION}.tgz"
+            "$DIST_DIR/SHA256SUMS.txt"
+          )
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" --clobber "${files[@]}"
+          else
+            flags=(--title "$VERSION" --generate-notes)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$VERSION" "${flags[@]}" "${files[@]}"
+          fi
