@@ -1,0 +1,110 @@
+/// Golden tests for [[Hints]], [[build_hints]], [[tokens_in]], and [[tech_words]]
+/// verified against `testdata/hints-golden.json` (all 448 cases).
+namespace roar
+
+priv fn json_str_array(arr: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let cur = arr
+    let out: Vec<str> = []
+    loop {
+        match cur.next_elem()? {
+            .Some(el) => out.push(el.as_str()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn json_opt_str_array(obj: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .Some(f) => json_str_array(f)?,
+        .None => [],
+    }
+}
+
+test "hints-golden.json: all tokensIn, techWords, and buildHints cases match exactly" {
+    provide { std.sys.Host, Native } {
+        // Keep Native live so Blood's test runner preserves LD_LIBRARY_PATH for `-lroar`.
+        assert abi_version() == ABI_VERSION
+        let json_text = std.sys.Fs.read_text("testdata/hints-golden.json")?
+        let root = std.json.Cursor.new(json_text)
+        assert root.field("hintBudget")?.as_u64()? == HINT_BUDGET
+
+        // 1. tokensIn (160 cases)
+        let ti_cur = root.field("tokensIn")?
+        let ti_count: u64 = 0u64
+        loop {
+            match ti_cur.next_elem()? {
+                .Some(c) => {
+                    let input = c.field("input")?.as_str()?
+                    let want = c.field("want")?.as_u64()?
+                    let got = tokens_in(input)
+                    assert got == want
+                    ti_count += 1u64
+                }
+                .None => break,
+            }
+        }
+        assert ti_count == 160u64
+
+        // 2. techWords (80 cases)
+        let tw_cur = root.field("techWords")?
+        let tw_count: u64 = 0u64
+        loop {
+            match tw_cur.next_elem()? {
+                .Some(c) => {
+                    let inputs = json_str_array(c.field("input")?)?
+                    let want = json_str_array(c.field("want")?)?
+                    let got = tech_words(inputs.view_of())
+                    assert got == want
+                    tw_count += 1u64
+                }
+                .None => break,
+            }
+        }
+        assert tw_count == 80u64
+
+        // 3. buildHints (208 cases)
+        let bh_cur = root.field("buildHints")?
+        let bh_count: u64 = 0u64
+        loop {
+            match bh_cur.next_elem()? {
+                .Some(c) => {
+                    let inp = c.field("input")?
+                    let want = c.field("want")?.as_str()?
+                    let folder = inp.opt_str("folder")?
+                    let budget = inp.opt_u64("budget")? ?? HINT_BUDGET
+                    let h = Hints {
+                        priority: json_opt_str_array(inp, "priority")?,
+                        machines: json_opt_str_array(inp, "machines")?,
+                        folder,
+                        names: json_opt_str_array(inp, "names")?,
+                        terms: json_opt_str_array(inp, "terms")?,
+                        recent: json_opt_str_array(inp, "recent")?,
+                        budget,
+                    }
+                    let got = h.build()
+                    assert got == want
+                    bh_count += 1u64
+                }
+                .None => break,
+            }
+        }
+        assert bh_count == 208u64
+    }
+}
+
+test "Hints fluent builder methods match struct initialization" {
+    provide { Native } {
+        assert abi_version() == ABI_VERSION
+        let built = Hints.new()
+            .add_priority("RoarVoice")
+            .add_term("OpenCL")
+            .add_term("Hexagon")
+            .with_folder("/workspace/code/roar/")
+            .add_recent("check npu_encoder.cpp")
+            .build()
+        assert built == "npu_encoder.cpp, Hexagon, OpenCL, roar, RoarVoice"
+        assert Hints.new().build_opt() == .None
+        assert Hints.new().add_name("immich").with_budget(10u64).build_opt() == .Some("immich")
+    }
+}

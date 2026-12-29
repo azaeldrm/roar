@@ -1,0 +1,3839 @@
+{
+ "hintBudget": 200,
+ "buildHints": [
+  {
+   "input": {},
+   "want": ""
+  },
+  {
+   "input": {
+    "priority": [
+     "RoarVoice"
+    ],
+    "terms": [
+     "OpenCL",
+     "Hexagon"
+    ],
+    "recent": [
+     "check npu_encoder.cpp"
+    ]
+   },
+   "want": "npu_encoder.cpp, Hexagon, OpenCL, RoarVoice"
+  },
+  {
+   "input": {
+    "machines": [
+     "homelab",
+     "homelab-compute"
+    ],
+    "names": [
+     "immich",
+     "grafana"
+    ],
+    "folder": "/workspace/code/roar/",
+    "recent": [
+     "see Composer.tsx"
+    ]
+   },
+   "want": "Composer.tsx, grafana, immich, roar, homelab-compute, homelab"
+  },
+  {
+   "input": {
+    "machines": [
+     "<|endoftext|>",
+     "homelab",
+     "Homelab"
+    ]
+   },
+   "want": "homelab, endoftext"
+  },
+  {
+   "input": {
+    "folder": "/"
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "folder": null,
+    "names": [
+     "a, b"
+    ]
+   },
+   "want": "a, b"
+  },
+  {
+   "input": {
+    "names": [
+     "x"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [
+     "homelab-compute"
+    ],
+    "folder": "~/code/roar",
+    "recent": [
+     "file0.tsx file1.tsx file2.tsx file3.tsx file4.tsx file5.tsx file6.tsx file7.tsx file8.tsx file9.tsx file10.tsx file11.tsx file12.tsx file13.tsx file14.tsx file15.tsx file16.tsx file17.tsx file18.tsx file19.tsx file20.tsx file21.tsx file22.tsx file23.tsx file24.tsx file25.tsx file26.tsx file27.tsx file28.tsx file29.tsx file30.tsx file31.tsx file32.tsx file33.tsx file34.tsx file35.tsx file36.tsx file37.tsx file38.tsx file39.tsx file40.tsx file41.tsx file42.tsx file43.tsx file44.tsx file45.tsx file46.tsx file47.tsx file48.tsx file49.tsx file50.tsx file51.tsx file52.tsx file53.tsx file54.tsx file55.tsx file56.tsx file57.tsx file58.tsx file59.tsx file60.tsx file61.tsx file62.tsx file63.tsx file64.tsx file65.tsx file66.tsx file67.tsx file68.tsx file69.tsx file70.tsx file71.tsx file72.tsx file73.tsx file74.tsx file75.tsx file76.tsx file77.tsx file78.tsx file79.tsx file80.tsx file81.tsx file82.tsx file83.tsx file84.tsx file85.tsx file86.tsx file87.tsx file88.tsx file89.tsx file90.tsx file91.tsx file92.tsx file93.tsx file94.tsx file95.tsx file96.tsx file97.tsx file98.tsx file99.tsx file100.tsx file101.tsx file102.tsx file103.tsx file104.tsx file105.tsx file106.tsx file107.tsx file108.tsx file109.tsx file110.tsx file111.tsx file112.tsx file113.tsx file114.tsx file115.tsx file116.tsx file117.tsx file118.tsx file119.tsx file120.tsx file121.tsx file122.tsx file123.tsx file124.tsx file125.tsx file126.tsx file127.tsx file128.tsx file129.tsx file130.tsx file131.tsx file132.tsx file133.tsx file134.tsx file135.tsx file136.tsx file137.tsx file138.tsx file139.tsx file140.tsx file141.tsx file142.tsx file143.tsx file144.tsx file145.tsx file146.tsx file147.tsx file148.tsx file149.tsx file150.tsx file151.tsx file152.tsx file153.tsx file154.tsx file155.tsx file156.tsx file157.tsx file158.tsx file159.tsx file160.tsx file161.tsx file162.tsx file163.tsx file164.tsx file165.tsx file166.tsx file167.tsx file168.tsx file169.tsx file170.tsx file171.tsx file172.tsx file173.tsx file174.tsx file175.tsx file176.tsx file177.tsx file178.tsx file179.tsx file180.tsx file181.tsx file182.tsx file183.tsx file184.tsx file185.tsx file186.tsx file187.tsx file188.tsx file189.tsx file190.tsx file191.tsx file192.tsx file193.tsx file194.tsx file195.tsx file196.tsx file197.tsx file198.tsx file199.tsx file200.tsx file201.tsx file202.tsx file203.tsx file204.tsx file205.tsx file206.tsx file207.tsx file208.tsx file209.tsx file210.tsx file211.tsx file212.tsx file213.tsx file214.tsx file215.tsx file216.tsx file217.tsx file218.tsx file219.tsx file220.tsx file221.tsx file222.tsx file223.tsx file224.tsx file225.tsx file226.tsx file227.tsx file228.tsx file229.tsx file230.tsx file231.tsx file232.tsx file233.tsx file234.tsx file235.tsx file236.tsx file237.tsx file238.tsx file239.tsx file240.tsx file241.tsx file242.tsx file243.tsx file244.tsx file245.tsx file246.tsx file247.tsx file248.tsx file249.tsx file250.tsx file251.tsx file252.tsx file253.tsx file254.tsx file255.tsx file256.tsx file257.tsx file258.tsx file259.tsx file260.tsx file261.tsx file262.tsx file263.tsx file264.tsx file265.tsx file266.tsx file267.tsx file268.tsx file269.tsx file270.tsx file271.tsx file272.tsx file273.tsx file274.tsx file275.tsx file276.tsx file277.tsx file278.tsx file279.tsx file280.tsx file281.tsx file282.tsx file283.tsx file284.tsx file285.tsx file286.tsx file287.tsx file288.tsx file289.tsx file290.tsx file291.tsx file292.tsx file293.tsx file294.tsx file295.tsx file296.tsx file297.tsx file298.tsx file299.tsx"
+    ]
+   },
+   "want": "file277.tsx, file278.tsx, file279.tsx, file280.tsx, file281.tsx, file282.tsx, file283.tsx, file284.tsx, file285.tsx, file286.tsx, file287.tsx, file288.tsx, file289.tsx, file290.tsx, file291.tsx, file292.tsx, file293.tsx, file294.tsx, file295.tsx, file296.tsx, file297.tsx, file298.tsx, file299.tsx, roar, homelab-compute"
+  },
+  {
+   "input": {
+    "recent": [
+     "compose .env   padded   voice.ts café   padded   name@host compose README name@host it's 日本語 voice.ts",
+     "S24 Composer.tsx",
+     "OpenCL, compose, x-y, it's, README, Composer.tsx, S24, 日本語, 3.14,   padded  , café, https://example.com/a.js, <|endoftext|>, eBPF"
+    ],
+    "budget": 56
+   },
+   "want": "name@host, voice.ts, OpenCL, x-y, README, Composer.tsx, S24, 3.14, eBPF"
+  },
+  {
+   "input": {
+    "recent": [
+     "café homelab agentscreen k8s agentscreen <|endoftext|> x-y useAuth",
+     "k8s, <|endoftext|>"
+    ],
+    "budget": 8
+   },
+   "want": "useAuth, k8s"
+  },
+  {
+   "input": {
+    "budget": 40
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 48
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "compose .env The x-y Composer.tsx café it's",
+     ""
+    ],
+    "budget": 44
+   },
+   "want": "x-y, Composer.tsx"
+  },
+  {
+   "input": {
+    "recent": [
+     "ab,   padded  , compose, .env",
+     "k8s, .env, name@host, S24, agentscreen, file., file., it's, file., The"
+    ],
+    "budget": 36
+   },
+   "want": "k8s, name@host, S24"
+  },
+  {
+   "input": {
+    "budget": 12
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "  padded   café homelab useAuth README compose it's   padded     padded   it's",
+     ".env 日本語 x-y x-y k8s GPU 3.14 .env"
+    ],
+    "budget": 4
+   },
+   "want": "GPU"
+  },
+  {
+   "input": {
+    "recent": [
+     "<|endoftext|>, C++, useAuth, GPU, OpenCL, <|endoftext|>, voice.ts, café, k8s",
+     "ab\nname@host\n3.14",
+     "3.14, -v, C++, <|endoftext|>, compose"
+    ],
+    "budget": 4
+   },
+   "want": "k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     ".env voice.ts C++ compose -v C++ ab useAuth README agentscreen GPU S24 agentscreen README",
+     "café name@host README voice.ts useAuth"
+    ],
+    "budget": 24
+   },
+   "want": "GPU, S24, name@host, README, voice.ts, useAuth"
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "  padded  \neBPF\n<|endoftext|>\nhomelab\n.env\nS24\nGPU\n日本語\nit's\nGPU"
+    ],
+    "budget": 32
+   },
+   "want": "eBPF, S24, GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "  padded  , .env, 日本語, eBPF, agentscreen, <|endoftext|>, GPU",
+     "日本語 file. homelab compose -v <|endoftext|> voice.ts",
+     "https://example.com/a.js\n日本語\nname@host\nvoice.ts\nfile.\nOpenCL\ncafé\nhomelab\nx-y\nGPU"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "Composer.tsx\nhomelab\nab\n日本語",
+     "OpenCL\n日本語\n  padded  \n3.14\nGPU\n  padded  \n-v\nuseAuth\nComposer.tsx\n-v\n  padded  \n<|endoftext|>"
+    ],
+    "budget": 16
+   },
+   "want": "OpenCL, GPU, useAuth, Composer.tsx"
+  },
+  {
+   "input": {
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "C++ homelab agentscreen README agentscreen compose GPU",
+     "",
+     "file.\neBPF\nx-y"
+    ],
+    "budget": 56
+   },
+   "want": "README, GPU, eBPF, x-y"
+  },
+  {
+   "input": {
+    "recent": [
+     "The, homelab, k8s, C++, C++, useAuth, 3.14, café, GPU, compose, README, README"
+    ],
+    "budget": 24
+   },
+   "want": "k8s, useAuth, 3.14, GPU, README"
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "name@host x-y k8s https://example.com/a.js",
+     "README\nGPU",
+     "x-y, 日本語, Composer.tsx, OpenCL, README, name@host, C++, -v, C++, README, x-y, OpenCL"
+    ],
+    "budget": 16
+   },
+   "want": "GPU, README, x-y, OpenCL"
+  },
+  {
+   "input": {
+    "recent": [
+     "OpenCL"
+    ],
+    "budget": 8
+   },
+   "want": "OpenCL"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "useAuth GPU",
+     "homelab, agentscreen",
+     "agentscreen\nOpenCL\n.env\nvoice.ts\n日本語\nname@host\nComposer.tsx\nhttps://example.com/a.js"
+    ],
+    "budget": 12
+   },
+   "want": "name@host, Composer.tsx"
+  },
+  {
+   "input": {
+    "recent": [
+     "<|endoftext|>\nvoice.ts\nThe",
+     "ab homelab README useAuth",
+     "agentscreen\neBPF\nC++\n3.14\ncompose\nagentscreen\nvoice.ts\nname@host\nC++\nhomelab\nvoice.ts\n.env\n.env"
+    ],
+    "budget": 40
+   },
+   "want": "README, useAuth, eBPF, 3.14, name@host, voice.ts"
+  },
+  {
+   "input": {
+    "budget": 4
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "homelab\nREADME\neBPF\n3.14\neBPF\ncompose",
+     "file. café useAuth 3.14 homelab k8s",
+     "OpenCL <|endoftext|> it's S24"
+    ],
+    "budget": 28
+   },
+   "want": "README, eBPF, useAuth, 3.14, k8s, OpenCL, S24"
+  },
+  {
+   "input": {
+    "budget": 48
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "file. 3.14 Composer.tsx   padded  ",
+     "ab\nagentscreen\n  padded  \nOpenCL",
+     "-v"
+    ],
+    "budget": 44
+   },
+   "want": "3.14, Composer.tsx, OpenCL"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "x-y\nfile.\nREADME\nC++\nThe\nfile.",
+     "agentscreen, 3.14, GPU, 日本語, GPU",
+     "The\nhomelab\nx-y\nComposer.tsx\neBPF\ncafé\nOpenCL\n-v\n日本語\nThe\n-v\nREADME\ncafé"
+    ],
+    "budget": 16
+   },
+   "want": "Composer.tsx, eBPF, OpenCL, README"
+  },
+  {
+   "input": {
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "priority": [],
+    "recent": [
+     "name@host\nhomelab\nab\n<|endoftext|>\n3.14\nit's\nGPU\neBPF\nThe\nagentscreen\nS24",
+     ".env name@host useAuth 日本語 file. file. ab OpenCL x-y useAuth useAuth ab ab voice.ts",
+     "homelab agentscreen .env Composer.tsx OpenCL Composer.tsx Composer.tsx GPU eBPF homelab"
+    ],
+    "budget": 4
+   },
+   "want": "eBPF"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "it's it's k8s compose"
+    ],
+    "budget": 40
+   },
+   "want": "k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     "README\nagentscreen\ncompose\nfile.\nit's\n-v\nS24\nhomelab\nTODO\nS24\nab"
+    ],
+    "budget": 20
+   },
+   "want": "README, TODO, S24"
+  },
+  {
+   "input": {
+    "recent": [
+     "x-y compose README C++ eBPF k8s https://example.com/a.js x-y",
+     "",
+     "The, OpenCL, compose, Composer.tsx, agentscreen, voice.ts, Composer.tsx, C++, Composer.tsx, useAuth, eBPF"
+    ],
+    "budget": 8
+   },
+   "want": "useAuth, eBPF"
+  },
+  {
+   "input": {
+    "recent": [
+     "The compose GPU 日本語 ab it's"
+    ],
+    "budget": 8
+   },
+   "want": "GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "https://example.com/a.js https://example.com/a.js The useAuth compose useAuth agentscreen S24 3.14 README eBPF eBPF voice.ts"
+    ],
+    "budget": 8
+   },
+   "want": "eBPF, voice.ts"
+  },
+  {
+   "input": {
+    "recent": [
+     "café, -v, 日本語, GPU, file., -v, agentscreen, The, agentscreen, C++, The, file., The",
+     "https://example.com/a.js\nfile.",
+     "useAuth .env ab 日本語 https://example.com/a.js   padded   name@host"
+    ],
+    "budget": 36
+   },
+   "want": "GPU, useAuth, name@host"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "The",
+     "name@host, voice.ts"
+    ],
+    "budget": 44
+   },
+   "want": "name@host, voice.ts"
+  },
+  {
+   "input": {
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "it's S24 The"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "GPU\nhomelab\n  padded  \nS24\nab\nhttps://example.com/a.js\nvoice.ts",
+     ""
+    ],
+    "budget": 20
+   },
+   "want": "GPU, S24, voice.ts"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 48
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     ".env\nk8s\nThe\nfile.\nx-y\nit's\ncompose\nuseAuth\n日本語\neBPF\nGPU"
+    ],
+    "budget": 52
+   },
+   "want": "k8s, x-y, useAuth, eBPF, GPU"
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "compose\n3.14",
+     "k8s\n.env\nagentscreen\nC++",
+     "-v\neBPF\nagentscreen\n  padded  \nuseAuth\nRestart\n  padded  \nThe\ncafé\nuseAuth\nhttps://example.com/a.js\nx-y\nREADME"
+    ],
+    "budget": 12
+   },
+   "want": "useAuth, x-y, README"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "name@host agentscreen https://example.com/a.js -v C++ Composer.tsx eBPF k8s file.   padded   x-y README",
+     ".env, useAuth, compose, <|endoftext|>, file., -v, it's, C++, README"
+    ],
+    "budget": 56
+   },
+   "want": "name@host, Composer.tsx, eBPF, k8s, x-y, useAuth, README"
+  },
+  {
+   "input": {
+    "recent": [
+     "voice.ts, GPU, voice.ts, README,   padded  , C++, S24, it's,   padded  , Composer.tsx, it's",
+     "C++"
+    ],
+    "budget": 36
+   },
+   "want": "GPU, voice.ts, README, S24, Composer.tsx"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 56
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "The, compose, C++, https://example.com/a.js, agentscreen, k8s, The, voice.ts, Composer.tsx, README"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "GPU, C++, GPU, README, Composer.tsx, C++, agentscreen, 日本語, it's, <|endoftext|>, <|endoftext|>, C++",
+     "-v eBPF OpenCL 日本語 file. GPU agentscreen x-y ~/code/roar/ S24 .env",
+     "3.14 file. .env it's eBPF name@host agentscreen homelab it's S24"
+    ],
+    "budget": 24
+   },
+   "want": "GPU, roar, 3.14, eBPF, name@host, S24"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "ab The C++ The S24 https://example.com/a.js 日本語 homelab it's S24 café",
+     "3.14",
+     "https://example.com/a.js, Composer.tsx, eBPF, compose, The"
+    ],
+    "budget": 20
+   },
+   "want": "S24, 3.14, Composer.tsx, eBPF"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "  padded   k8s OpenCL agentscreen   padded   README useAuth eBPF k8s S24 k8s",
+     "homelab, -v, <|endoftext|>, The, agentscreen, -v, useAuth, compose, agentscreen, eBPF, it's",
+     "S24, .env, 3.14, file., Composer.tsx, GPU, useAuth, C++"
+    ],
+    "budget": 44
+   },
+   "want": "OpenCL, README, k8s, eBPF, S24, 3.14, Composer.tsx, GPU, useAuth"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 16
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "name@host OpenCL OpenCL compose .env OpenCL S24",
+     "README\n日本語\n3.14\nhomelab\n<|endoftext|>\nab\nOpenCL",
+     "homelab\n-v\nREADME\nk8s"
+    ],
+    "budget": 56
+   },
+   "want": "name@host, S24, 3.14, OpenCL, README, k8s"
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {},
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "日本語, .env, homelab, GPU",
+     "https://example.com/a.js\nk8s\nhomelab\nC++\nhomelab\nhttps://example.com/a.js\nS24"
+    ],
+    "budget": 32
+   },
+   "want": "GPU, k8s, S24"
+  },
+  {
+   "input": {
+    "budget": 56
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "GPU, .env",
+     "k8s, .env, it's, file., file., -v, useAuth, voice.ts, README, file., voice.ts, x-y",
+     "https://example.com/a.js\n<|endoftext|>\nx-y\nk8s\n-v\nS24\nvoice.ts\nit's\nuseAuth"
+    ],
+    "budget": 52
+   },
+   "want": "GPU, README, x-y, k8s, S24, voice.ts, useAuth"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "useAuth\nhttps://example.com/a.js\n日本語\nit's\nuseAuth\n日本語\n-v\nagentscreen\nOpenCL\nagentscreen",
+     "x-y, ab, k8s"
+    ],
+    "budget": 52
+   },
+   "want": "useAuth, OpenCL, x-y, k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     "eBPF\nx-y\nComposer.tsx\nC++\nuseAuth\nGPU\nk8s",
+     "<|endoftext|> ab Composer.tsx file. ab GPU GPU café   padded   README",
+     ""
+    ],
+    "budget": 16
+   },
+   "want": "k8s, Composer.tsx, GPU, README"
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 36
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 53
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "Composer.tsx\nagentscreen\nit's\nComposer.tsx\n日本語\nC++",
+     "<|endoftext|>\nname@host\nab\nab\nit's\nab\n-v\nhomelab\nS24",
+     "useAuth file. S24 The file. name@host OpenCL x-y name@host voice.ts .env useAuth"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "homelab, https://example.com/a.js, eBPF, voice.ts, it's, C++, x-y, GPU, Composer.tsx, 3.14, k8s, eBPF",
+     "<|endoftext|> S24 café Composer.tsx C++ C++ homelab useAuth agentscreen homelab https://example.com/a.js",
+     "S24"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 16
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "S24, compose, <|endoftext|>, eBPF, k8s, useAuth,   padded  , C++, k8s, homelab, agentscreen, https://example.com/a.js,   padded  "
+    ],
+    "budget": 32
+   },
+   "want": "S24, eBPF, useAuth, k8s"
+  },
+  {
+   "input": {
+    "budget": 45
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "OpenCL x-y file. 3.14 3.14   padded   agentscreen homelab",
+     "name@host compose",
+     "eBPF\n.env\nname@host\nS24\nComposer.tsx"
+    ],
+    "budget": 24
+   },
+   "want": "3.14, eBPF, name@host, S24, Composer.tsx"
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 52
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "ab, k8s, voice.ts, S24, file., 3.14, agentscreen, ab, .env, ab, k8s, OpenCL, The"
+    ],
+    "budget": 12
+   },
+   "want": "S24, k8s, OpenCL"
+  },
+  {
+   "input": {
+    "budget": 40
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "homelab\nvoice.ts\nGPU\n日本語\n-v",
+     "Composer.tsx -v ab S24 日本語   padded   Composer.tsx",
+     "it's, S24, 3.14, agentscreen, OpenCL, The, .env, C++, -v, C++"
+    ],
+    "budget": 24
+   },
+   "want": "GPU, Composer.tsx, S24, 3.14, OpenCL"
+  },
+  {
+   "input": {
+    "budget": 52
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "",
+     "OpenCL it's useAuth homelab k8s .env x-y S24   padded   OpenCL"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "café, eBPF, compose,   padded  ",
+     "name@host .env GPU The https://example.com/a.js café   padded  "
+    ],
+    "budget": 36
+   },
+   "want": "eBPF, name@host, GPU"
+  },
+  {
+   "input": {
+    "recent": [
+     "k8s, k8s, -v, ab, -v, Composer.tsx, https://example.com/a.js, agentscreen, OpenCL, The, Composer.tsx",
+     "OpenCL S24 k8s k8s The",
+     "x-y\nname@host\nS24\nname@host\ncompose\n.env\nagentscreen\n.env\nhomelab"
+    ],
+    "budget": 4
+   },
+   "want": "S24"
+  },
+  {
+   "input": {
+    "recent": [
+     "-v, compose, homelab, OpenCL, k8s, -v, <|endoftext|>, name@host, OpenCL, C++, x-y",
+     "-v\n-v\n3.14\nuseAuth\n日本語\nC++\ncafé\n.env\nOpenCL",
+     "it's, it's, useAuth"
+    ],
+    "budget": 44
+   },
+   "want": "k8s, name@host, x-y, 3.14, OpenCL, useAuth"
+  },
+  {
+   "input": {
+    "recent": [
+     "it's, file."
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "x-y café 日本語 don't café OpenCL café"
+    ],
+    "budget": 12
+   },
+   "want": "x-y, OpenCL"
+  },
+  {
+   "input": {
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "café, file., file., https://example.com/a.js, .env,   padded  , useAuth, file., C++, C++, README"
+    ],
+    "budget": 24
+   },
+   "want": "useAuth, README"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "README, Composer.tsx, Composer.tsx, it's, k8s, -v",
+     "",
+     "OpenCL README   padded   homelab it's .env GPU homelab x-y"
+    ],
+    "budget": 52
+   },
+   "want": "Composer.tsx, k8s, OpenCL, README, GPU, x-y"
+  },
+  {
+   "input": {
+    "recent": [
+     "ab, 3.14, café, ab, file., <|endoftext|>, name@host, .env, compose, agentscreen",
+     "The\nS24\nk8s\nx-y\nx-y\ncafé\n<|endoftext|>",
+     "README <|endoftext|> café k8s x-y"
+    ],
+    "budget": 28
+   },
+   "want": "3.14, name@host, S24, README, k8s, x-y"
+  },
+  {
+   "input": {
+    "recent": [
+     "name@host, 日本語, k8s,   padded  , GPU, The, ab, name@host, eBPF, .env, voice.ts, useAuth, <|endoftext|>",
+     "app/src/ui/Composer.tsx\n.env\nvoice.ts",
+     "-v\nit's\nC++\nThe\nname@host\n-v\nC++\nC++\nagentscreen\n<|endoftext|>\n.env\nx-y\nS24\nOpenCL"
+    ],
+    "budget": 24
+   },
+   "want": "voice.ts, name@host, x-y, S24, OpenCL"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 4
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "folder": "a//b//",
+    "budget": 56
+   },
+   "want": "b"
+  },
+  {
+   "input": {
+    "recent": [
+     "it's, homelab",
+     "voice.ts café 3.14 日本語   padded     padded   ab 3.14   padded   S24 🙂 file. C++ file.",
+     "  padded  , README, OpenCL, S24,   padded  , voice.ts, eBPF, C++, -v, file., https://example.com/a.js, -v"
+    ],
+    "budget": 40
+   },
+   "want": "3.14, README, OpenCL, S24, voice.ts, eBPF"
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "C++, -v",
+     "compose S24 ab ab agentscreen k8s GPU C++ compose agentscreen <|endoftext|> 日本語 ab"
+    ],
+    "budget": 16
+   },
+   "want": "S24, k8s, GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "agentscreen, useAuth, it's",
+     "compose C++ https://example.com/a.js C++ https://example.com/a.js   padded   file. Composer.tsx useAuth homelab it's 3.14 ab S24",
+     "日本語, C++, .env"
+    ],
+    "budget": 44
+   },
+   "want": "Composer.tsx, useAuth, 3.14, S24"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 40
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 52
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 4
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "useAuth voice.ts"
+    ],
+    "budget": 28
+   },
+   "want": "useAuth, voice.ts"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 4
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 12
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "The\n<|endoftext|>"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "agentscreen, <|endoftext|>, k8s, it's, The, x-y, 日本語, café, The, The, homelab,   padded  , voice.ts, C++"
+    ],
+    "budget": 4
+   },
+   "want": "x-y"
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 52
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 48
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "3.14, it's, file., 3.14",
+     "ab\nREADME\nThe\n  padded  \nvoice.ts\nGPU",
+     "file.\n3.14\n~/code/roar/\n.env\nThe\nComposer.tsx\ncompose\nhttps://example.com/a.js\nuseAuth\nS24\n.env\neBPF"
+    ],
+    "budget": 12
+   },
+   "want": "useAuth, S24, eBPF"
+  },
+  {
+   "input": {
+    "recent": [
+     "ab café compose",
+     "file.\nThe\nREADME\nab\n-v",
+     ""
+    ],
+    "budget": 4
+   },
+   "want": "README"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "-v\nname@host\nit's\nThe\nk8s\nit's\nhttps://example.com/a.js\n.env\nfile.\n  padded  ",
+     "name@host it's GPU OpenCL -v S24 k8s ab"
+    ],
+    "budget": 36
+   },
+   "want": "name@host, GPU, OpenCL, S24, k8s"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "日本語 it's café 3.14 name@host eBPF",
+     "S24",
+     "3.14 eBPF café <|endoftext|> .env compose README café The x-y   padded   ab"
+    ],
+    "budget": 20
+   },
+   "want": "S24, 3.14, eBPF, README, x-y"
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "it's\ncafé\nThe\nk8s\n3.14\nC++\n<|endoftext|>\ncafé\nThe\nk8s\n-v"
+    ],
+    "budget": 16
+   },
+   "want": "3.14, k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     "ab, C++, homelab, OpenCL, it's, useAuth, The, x-y, OpenCL, OpenCL",
+     "OpenCL\nS24\neBPF\nhttps://example.com/a.js\n-v\nvoice.ts"
+    ],
+    "budget": 32
+   },
+   "want": "useAuth, x-y, OpenCL, S24, eBPF, voice.ts"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     ".env, GPU, GPU, OpenCL, ab, Composer.tsx, café",
+     "name@host https://example.com/a.js OpenCL GPU x-y https://example.com/a.js café -v S24 name@host -v",
+     "Composer.tsx, Composer.tsx, The, eBPF, OpenCL, name@host, -v,   padded  , The,   padded  , 3.14, name@host, k8s"
+    ],
+    "budget": 24
+   },
+   "want": "GPU, eBPF, OpenCL, 3.14, name@host, k8s"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "",
+     "The\neBPF",
+     "GPU\nComposer.tsx\n3.14\nk8s\nuseAuth\nThe\nk8s\nGPU\nagentscreen"
+    ],
+    "budget": 4
+   },
+   "want": "GPU"
+  },
+  {
+   "input": {
+    "recent": [
+     "it's\nuseAuth\nREADME\nuseAuth\neBPF\neBPF\n.env\nS24\nfile.\n3.14\nit's\nhomelab",
+     "OpenCL\n<|endoftext|>\ncafé\n  padded  \nname@host",
+     "https://example.com/a.js name@host The The"
+    ],
+    "budget": 8
+   },
+   "want": "name@host"
+  },
+  {
+   "input": {
+    "recent": [
+     "useAuth\nhomelab\n  padded  \nvoice.ts\nREADME\nREADME\nOpenCL",
+     "homelab, homelab, S24, agentscreen, café, agentscreen, C++, ab, S24, k8s, -v, S24,   padded  "
+    ],
+    "budget": 52
+   },
+   "want": "useAuth, voice.ts, README, OpenCL, k8s, S24"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "README, voice.ts",
+     "agentscreen\nComposer.tsx\n-v\n-v\nit's\nThe\ncompose\n<|endoftext|>\nOpenCL\nit's\nfile.\nhomelab\n-v",
+     "日本語 日本語 S24 homelab name@host S24 k8s 3.14 file. agentscreen 3.14 OpenCL"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "file., useAuth, voice.ts, file., eBPF,   padded  , eBPF, k8s, Composer.tsx"
+    ],
+    "budget": 56
+   },
+   "want": "useAuth, voice.ts, eBPF, k8s, Composer.tsx"
+  },
+  {
+   "input": {
+    "recent": [
+     "voice.ts, The, GPU, file., OpenCL"
+    ],
+    "budget": 56
+   },
+   "want": "voice.ts, GPU, OpenCL"
+  },
+  {
+   "input": {
+    "recent": [
+     "S24\n.env\nuseAuth\nname@host\nhomelab\nThe\n.env\ncafé\nfile.\n  padded  \n<|endoftext|>"
+    ],
+    "budget": 56
+   },
+   "want": "S24, useAuth, name@host"
+  },
+  {
+   "input": {
+    "recent": [
+     "it's The voice.ts Composer.tsx useAuth eBPF",
+     "name@host, useAuth, GPU"
+    ],
+    "budget": 44
+   },
+   "want": "voice.ts, Composer.tsx, eBPF, name@host, useAuth, GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "compose, https://example.com/a.js, it's, .env, https://example.com/a.js, The, x-y, C++",
+     "日本語\n日本語\nhttps://example.com/a.js\nhttps://example.com/a.js\ncompose\nit's\nvoice.ts\nname@host\n日本語\nx-y\ncafé"
+    ],
+    "budget": 28
+   },
+   "want": "voice.ts, name@host, x-y"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "k8s",
+     ""
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 40
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 16
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "x-y useAuth   padded     padded   agentscreen OpenCL 3.14"
+    ],
+    "budget": 24
+   },
+   "want": "x-y, useAuth, OpenCL, 3.14"
+  },
+  {
+   "input": {
+    "recent": [
+     "OpenCL café S24",
+     "S24, file., café, file., -v, Composer.tsx, café, agentscreen, useAuth, <|endoftext|>, OpenCL, .env, x-y, README",
+     "https://example.com/a.js, it's, name@host, Composer.tsx, https://example.com/a.js, Composer.tsx, OpenCL, eBPF, voice.ts, C++, file., compose, GPU"
+    ],
+    "budget": 28
+   },
+   "want": "name@host, Composer.tsx, OpenCL, eBPF, voice.ts, GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "name@host\nREADME\nk8s\nfile.\n日本語\nhttps://example.com/a.js\ncafé\nx-y\n3.14\n  padded  \n  padded  \n-v\n-v",
+     ".env useAuth homelab agentscreen README ab compose Composer.tsx OpenCL x-y Composer.tsx 3.14 -v"
+    ],
+    "budget": 28
+   },
+   "want": "useAuth, README, OpenCL, x-y, Composer.tsx, 3.14"
+  },
+  {
+   "input": {
+    "recent": [
+     "The\ncafé\nx-y\nC++\nfile.\ncafé\n.env",
+     "x-y, README, <|endoftext|>, it's, name@host, voice.ts, The, homelab, file.",
+     ".env, 3.14,   padded  , README, k8s, Composer.tsx, README, The, x-y, .env, GPU, agentscreen, 3.14"
+    ],
+    "budget": 52
+   },
+   "want": "name@host, voice.ts, k8s, Composer.tsx, README, x-y, GPU, 3.14"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "Composer.tsx S24",
+     "README, café, 日本語, agentscreen"
+    ],
+    "budget": 48
+   },
+   "want": "Composer.tsx, S24, README"
+  },
+  {
+   "input": {
+    "recent": [
+     "homelab café x-y voice.ts   padded   .env -v café .env The",
+     "café\n-v\n<|endoftext|>\n3.14\neBPF\nThe\n-v\nvoice.ts\nvoice.ts\nx-y\neBPF\n<|endoftext|>\ncafé\nuseAuth",
+     "x-y 日本語 .env homelab eBPF useAuth .env -v https://example.com/a.js 3.14 café"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 32
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "agentscreen",
+     "k8s GPU S24   padded   .env   padded   compose Composer.tsx -v"
+    ],
+    "budget": 12
+   },
+   "want": "GPU, S24, Composer.tsx"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     ""
+    ],
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 20
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 36
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "eBPF, compose"
+    ],
+    "budget": 52
+   },
+   "want": "eBPF"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "it's\nOpenCL\nab\nname@host\nuseAuth\nThe\nC++\nS24\nComposer.tsx\nhttps://example.com/a.js",
+     "voice.ts, file., README, C++, x-y, .env, .env, homelab,   padded  , <|endoftext|>, it's, compose, C++",
+     "café The file. useAuth café name@host S24 S24 name@host 3.14"
+    ],
+    "budget": 12
+   },
+   "want": "name@host, 3.14"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 8
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "S24\nname@host\nx-y\nuseAuth\n<|endoftext|>",
+     "agentscreen, voice.ts"
+    ]
+   },
+   "want": "S24, name@host, x-y, useAuth, voice.ts"
+  },
+  {
+   "input": {
+    "recent": [
+     "C++"
+    ],
+    "budget": 12
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "name@host, agentscreen, k8s, it's, it's, S24, 日本語, it's, -v, GPU, The, it's, S24",
+     "日本語, it's, S24, 日本語, ab, Composer.tsx, café, README, OpenCL",
+     "agentscreen, .env, name@host, eBPF, it's, GPU, 日本語"
+    ],
+    "budget": 44
+   },
+   "want": "k8s, S24, Composer.tsx, README, OpenCL, name@host, eBPF, GPU"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "",
+     "C++\nagentscreen\neBPF\nGPU\nOpenCL\nC++\n.env\ncompose",
+     "README"
+    ],
+    "budget": 20
+   },
+   "want": "eBPF, GPU, OpenCL, README"
+  },
+  {
+   "input": {
+    "recent": [
+     "日本語\n日本語",
+     ".env\nhomelab\nComposer.tsx\nREADME\n-v\nk8s\nagentscreen\nOpenCL\nhttps://example.com/a.js\nComposer.tsx\ncafé\nname@host\nuseAuth",
+     "-v\n-v\nvoice.ts\nOpenCL\n3.14\n<|endoftext|>\nC++"
+    ],
+    "budget": 24
+   },
+   "want": "name@host, useAuth, voice.ts, OpenCL, 3.14"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "snake_case_name, useAuth, useAuth, 日本語, .env, 3.14, The, The"
+    ],
+    "budget": 48
+   },
+   "want": "snake_case_name, useAuth, 3.14"
+  },
+  {
+   "input": {
+    "budget": 40
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "3.14 it's https://example.com/a.js 日本語   padded   eBPF C++ agentscreen"
+    ],
+    "budget": 36
+   },
+   "want": "3.14, eBPF"
+  },
+  {
+   "input": {
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "The"
+    ],
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "compose .env <|endoftext|> file. eBPF name@host The Composer.tsx <|endoftext|> useAuth The",
+     "README, Composer.tsx"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     ".env\nk8s\nThe\nuseAuth\nagentscreen\nC++\nvoice.ts\n<|endoftext|>\nname@host",
+     "ab\ncafé\nREADME\nhomelab\nname@host\nComposer.tsx\n.env\n.env\nREADME\nvoice.ts\nx-y\n3.14\nk8s"
+    ],
+    "budget": 4
+   },
+   "want": "k8s"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "useAuth OpenCL agentscreen   padded   k8s eBPF k8s homelab eBPF compose 3.14 compose",
+     ".env, it's, -v, café",
+     "it's <|endoftext|> <|endoftext|> homelab eBPF ab it's"
+    ],
+    "budget": 56
+   },
+   "want": "useAuth, OpenCL, k8s, 3.14, eBPF"
+  },
+  {
+   "input": {
+    "budget": 36
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "k8s k8s agentscreen Composer.tsx"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "The\nit's\nname@host\nThe\nREADME\nit's\ncafé\nfile.\neBPF\ncompose\n.env\n<|endoftext|>\ncafé",
+     "name@host, GPU, ab, GPU, https://example.com/a.js, -v, GPU, GPU, OpenCL, eBPF",
+     "it's https://example.com/a.js useAuth C++ The café"
+    ],
+    "budget": 16
+   },
+   "want": "README, GPU, OpenCL, eBPF, useAuth"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "café\ncompose\nuseAuth\n3.14\nname@host\nagentscreen\nOpenCL\n3.14\n-v\nname@host\nC++"
+    ],
+    "budget": 40
+   },
+   "want": "useAuth, OpenCL, 3.14, name@host"
+  },
+  {
+   "input": {
+    "machines": [],
+    "budget": 16
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "<|endoftext|>"
+    ],
+    "budget": 56
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "  padded   README it's it's k8s README",
+     ".env\nname@host\nvoice.ts\nab\nGPU\ncompose\n-v\n  padded  \nhttps://example.com/a.js\n3.14\n<|endoftext|>\nREADME\ncafé"
+    ],
+    "budget": 48
+   },
+   "want": "k8s, name@host, voice.ts, GPU, 3.14, README"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "The k8s   padded   README S24 agentscreen café   padded   voice.ts homelab 日本語",
+     "",
+     "café The"
+    ]
+   },
+   "want": "k8s, README, S24, voice.ts"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "-v\n3.14\nuseAuth\nC++"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 24
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "GPU -v C++ .env it's .env",
+     "日本語, useAuth, Composer.tsx, Composer.tsx, README, k8s, <|endoftext|>, k8s"
+    ],
+    "budget": 4
+   },
+   "want": "k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     "S24 compose",
+     "eBPF, C++, Composer.tsx, README, 日本語, 3.14, name@host, 3.14, eBPF, ab, voice.ts, homelab, https://example.com/a.js"
+    ],
+    "budget": 16
+   },
+   "want": "README, 3.14, eBPF, voice.ts"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "S24 Composer.tsx -v"
+    ],
+    "budget": 36
+   },
+   "want": "S24, Composer.tsx"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "  padded   homelab café -v .env -v OpenCL C++ useAuth homelab-compute name@host <|endoftext|> eBPF it's",
+     "file. GPU C++ name@host"
+    ],
+    "budget": 16
+   },
+   "want": "useAuth, eBPF, GPU, name@host"
+  },
+  {
+   "input": {
+    "recent": [
+     "useAuth\n日本語\nC++\nGPU\nagentscreen\nuseAuth\nuseAuth",
+     "3.14"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "budget": 52
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "recent": [
+     "README\n.env\nhomelab\nuseAuth"
+    ],
+    "budget": 20
+   },
+   "want": "README, useAuth"
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "homelab, Composer.tsx, useAuth, https://example.com/a.js, https://example.com/a.js, useAuth, ab, k8s",
+     "OpenCL   padded   useAuth <|endoftext|> homelab .env",
+     "https://example.com/a.js compose homelab README k8s k8s <|endoftext|>"
+    ],
+    "budget": 24
+   },
+   "want": "Composer.tsx, OpenCL, useAuth, README, k8s"
+  },
+  {
+   "input": {
+    "recent": [
+     "-v, README, .env, 日本語, file., OpenCL, the, voice.ts, Composer.tsx, The, agentscreen, OpenCL",
+     "GPU, S24, <|endoftext|>,   padded  , The"
+    ],
+    "budget": 0
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "useAuth",
+     "homelab",
+     "k8s, k8s, The, -v, -v, 日本語, voice.ts, Composer.tsx, x-y, https://example.com/a.js"
+    ],
+    "budget": 44
+   },
+   "want": "useAuth, k8s, voice.ts, Composer.tsx, x-y"
+  },
+  {
+   "input": {
+    "budget": 28
+   },
+   "want": ""
+  },
+  {
+   "input": {
+    "machines": [],
+    "recent": [
+     "eBPF\nname@host\n日本語\ncafé\nComposer.tsx\nx-y\nComposer.tsx\neBPF\n3.14\nhomelab\nk8s",
+     "x-y 日本語 GPU S24 it's"
+    ],
+    "budget": 56
+   },
+   "want": "name@host, Composer.tsx, eBPF, 3.14, k8s, x-y, GPU, S24"
+  },
+  {
+   "input": {
+    "recent": [
+     "OpenCL, k8s, -v, homelab, ab, The, café, The, README, k8s, eBPF,   padded  , homelab",
+     "voice.ts, The, eBPF, C++, 3.14",
+     ""
+    ],
+    "budget": 44
+   },
+   "want": "OpenCL, README, k8s, voice.ts, eBPF, 3.14"
+  }
+ ],
+ "tokensIn": [
+  {
+   "input": "homelab",
+   "want": 3
+  },
+  {
+   "input": "homelab-compute",
+   "want": 7
+  },
+  {
+   "input": "Composer.tsx",
+   "want": 5
+  },
+  {
+   "input": "app/src/ui/Composer.tsx",
+   "want": 11
+  },
+  {
+   "input": "voice.ts",
+   "want": 4
+  },
+  {
+   "input": "--build",
+   "want": 4
+  },
+  {
+   "input": "-v",
+   "want": 2
+  },
+  {
+   "input": "v0.1.5",
+   "want": 6
+  },
+  {
+   "input": "S24",
+   "want": 3
+  },
+  {
+   "input": "TODO",
+   "want": 2
+  },
+  {
+   "input": "README",
+   "want": 2
+  },
+  {
+   "input": "the",
+   "want": 1
+  },
+  {
+   "input": "The",
+   "want": 1
+  },
+  {
+   "input": "Restart",
+   "want": 3
+  },
+  {
+   "input": "useAuth",
+   "want": 3
+  },
+  {
+   "input": "snake_case_name",
+   "want": 8
+  },
+  {
+   "input": "GPU",
+   "want": 1
+  },
+  {
+   "input": "gpu",
+   "want": 1
+  },
+  {
+   "input": "<|endoftext|>",
+   "want": 7
+  },
+  {
+   "input": "<b>",
+   "want": 3
+  },
+  {
+   "input": "https://example.com/a.js",
+   "want": 14
+  },
+  {
+   "input": "42",
+   "want": 2
+  },
+  {
+   "input": "3.14",
+   "want": 4
+  },
+  {
+   "input": "a",
+   "want": 1
+  },
+  {
+   "input": "ab",
+   "want": 1
+  },
+  {
+   "input": "~/code/roar/",
+   "want": 8
+  },
+  {
+   "input": "name@host",
+   "want": 5
+  },
+  {
+   "input": "foo:bar",
+   "want": 3
+  },
+  {
+   "input": "café",
+   "want": 2
+  },
+  {
+   "input": "naïve.py",
+   "want": 5
+  },
+  {
+   "input": "日本語",
+   "want": 3
+  },
+  {
+   "input": "Zürich",
+   "want": 4
+  },
+  {
+   "input": "x-y",
+   "want": 3
+  },
+  {
+   "input": "don't",
+   "want": 3
+  },
+  {
+   "input": "it's",
+   "want": 3
+  },
+  {
+   "input": "docker",
+   "want": 2
+  },
+  {
+   "input": "compose",
+   "want": 3
+  },
+  {
+   "input": "HTTPServer",
+   "want": 4
+  },
+  {
+   "input": "eBPF",
+   "want": 2
+  },
+  {
+   "input": "very_long_identifier_name_that_goes_past_forty_characters_x",
+   "want": 32
+  },
+  {
+   "input": ".env",
+   "want": 2
+  },
+  {
+   "input": "..",
+   "want": 2
+  },
+  {
+   "input": "file.",
+   "want": 3
+  },
+  {
+   "input": "(voice.ts)",
+   "want": 6
+  },
+  {
+   "input": "k8s",
+   "want": 3
+  },
+  {
+   "input": "🙂",
+   "want": 2
+  },
+  {
+   "input": "  padded  ",
+   "want": 2
+  },
+  {
+   "input": "AgentScreen",
+   "want": 4
+  },
+  {
+   "input": "agentscreen",
+   "want": 4
+  },
+  {
+   "input": "a/b/",
+   "want": 4
+  },
+  {
+   "input": "C++",
+   "want": 3
+  },
+  {
+   "input": "path/to/",
+   "want": 5
+  },
+  {
+   "input": "OpenCL",
+   "want": 3
+  },
+  {
+   "input": "naïveBayes",
+   "want": 5
+  },
+  {
+   "input": "check npu_encoder.cpp",
+   "want": 9
+  },
+  {
+   "input": "see Composer.tsx",
+   "want": 6
+  },
+  {
+   "input": "file0.tsx file1.tsx file2.tsx file3.tsx file4.tsx file5.tsx file6.tsx file7.tsx file8.tsx file9.tsx file10.tsx file11.tsx file12.tsx file13.tsx file14.tsx file15.tsx file16.tsx file17.tsx file18.tsx file19.tsx file20.tsx file21.tsx file22.tsx file23.tsx file24.tsx file25.tsx file26.tsx file27.tsx file28.tsx file29.tsx file30.tsx file31.tsx file32.tsx file33.tsx file34.tsx file35.tsx file36.tsx file37.tsx file38.tsx file39.tsx file40.tsx file41.tsx file42.tsx file43.tsx file44.tsx file45.tsx file46.tsx file47.tsx file48.tsx file49.tsx file50.tsx file51.tsx file52.tsx file53.tsx file54.tsx file55.tsx file56.tsx file57.tsx file58.tsx file59.tsx file60.tsx file61.tsx file62.tsx file63.tsx file64.tsx file65.tsx file66.tsx file67.tsx file68.tsx file69.tsx file70.tsx file71.tsx file72.tsx file73.tsx file74.tsx file75.tsx file76.tsx file77.tsx file78.tsx file79.tsx file80.tsx file81.tsx file82.tsx file83.tsx file84.tsx file85.tsx file86.tsx file87.tsx file88.tsx file89.tsx file90.tsx file91.tsx file92.tsx file93.tsx file94.tsx file95.tsx file96.tsx file97.tsx file98.tsx file99.tsx file100.tsx file101.tsx file102.tsx file103.tsx file104.tsx file105.tsx file106.tsx file107.tsx file108.tsx file109.tsx file110.tsx file111.tsx file112.tsx file113.tsx file114.tsx file115.tsx file116.tsx file117.tsx file118.tsx file119.tsx file120.tsx file121.tsx file122.tsx file123.tsx file124.tsx file125.tsx file126.tsx file127.tsx file128.tsx file129.tsx file130.tsx file131.tsx file132.tsx file133.tsx file134.tsx file135.tsx file136.tsx file137.tsx file138.tsx file139.tsx file140.tsx file141.tsx file142.tsx file143.tsx file144.tsx file145.tsx file146.tsx file147.tsx file148.tsx file149.tsx file150.tsx file151.tsx file152.tsx file153.tsx file154.tsx file155.tsx file156.tsx file157.tsx file158.tsx file159.tsx file160.tsx file161.tsx file162.tsx file163.tsx file164.tsx file165.tsx file166.tsx file167.tsx file168.tsx file169.tsx file170.tsx file171.tsx file172.tsx file173.tsx file174.tsx file175.tsx file176.tsx file177.tsx file178.tsx file179.tsx file180.tsx file181.tsx file182.tsx file183.tsx file184.tsx file185.tsx file186.tsx file187.tsx file188.tsx file189.tsx file190.tsx file191.tsx file192.tsx file193.tsx file194.tsx file195.tsx file196.tsx file197.tsx file198.tsx file199.tsx file200.tsx file201.tsx file202.tsx file203.tsx file204.tsx file205.tsx file206.tsx file207.tsx file208.tsx file209.tsx file210.tsx file211.tsx file212.tsx file213.tsx file214.tsx file215.tsx file216.tsx file217.tsx file218.tsx file219.tsx file220.tsx file221.tsx file222.tsx file223.tsx file224.tsx file225.tsx file226.tsx file227.tsx file228.tsx file229.tsx file230.tsx file231.tsx file232.tsx file233.tsx file234.tsx file235.tsx file236.tsx file237.tsx file238.tsx file239.tsx file240.tsx file241.tsx file242.tsx file243.tsx file244.tsx file245.tsx file246.tsx file247.tsx file248.tsx file249.tsx file250.tsx file251.tsx file252.tsx file253.tsx file254.tsx file255.tsx file256.tsx file257.tsx file258.tsx file259.tsx file260.tsx file261.tsx file262.tsx file263.tsx file264.tsx file265.tsx file266.tsx file267.tsx file268.tsx file269.tsx file270.tsx file271.tsx file272.tsx file273.tsx file274.tsx file275.tsx file276.tsx file277.tsx file278.tsx file279.tsx file280.tsx file281.tsx file282.tsx file283.tsx file284.tsx file285.tsx file286.tsx file287.tsx file288.tsx file289.tsx file290.tsx file291.tsx file292.tsx file293.tsx file294.tsx file295.tsx file296.tsx file297.tsx file298.tsx file299.tsx",
+   "want": 1990
+  },
+  {
+   "input": "compose .env   padded   voice.ts café   padded   name@host compose README name@host it's 日本語 voice.ts",
+   "want": 40
+  },
+  {
+   "input": "S24 Composer.tsx",
+   "want": 8
+  },
+  {
+   "input": "OpenCL, compose, x-y, it's, README, Composer.tsx, S24, 日本語, 3.14,   padded  , café, https://example.com/a.js, <|endoftext|>, eBPF",
+   "want": 69
+  },
+  {
+   "input": "café homelab agentscreen k8s agentscreen <|endoftext|> x-y useAuth",
+   "want": 29
+  },
+  {
+   "input": "k8s, <|endoftext|>",
+   "want": 11
+  },
+  {
+   "input": "compose .env The x-y Composer.tsx café it's",
+   "want": 19
+  },
+  {
+   "input": "",
+   "want": 0
+  },
+  {
+   "input": "ab,   padded  , compose, .env",
+   "want": 11
+  },
+  {
+   "input": "k8s, .env, name@host, S24, agentscreen, file., file., it's, file., The",
+   "want": 39
+  },
+  {
+   "input": "  padded   café homelab useAuth README compose it's   padded     padded   it's",
+   "want": 25
+  },
+  {
+   "input": ".env 日本語 x-y x-y k8s GPU 3.14 .env",
+   "want": 21
+  },
+  {
+   "input": "<|endoftext|>, C++, useAuth, GPU, OpenCL, <|endoftext|>, voice.ts, café, k8s",
+   "want": 41
+  },
+  {
+   "input": "ab\nname@host\n3.14",
+   "want": 10
+  },
+  {
+   "input": "3.14, -v, C++, <|endoftext|>, compose",
+   "want": 23
+  },
+  {
+   "input": ".env voice.ts C++ compose -v C++ ab useAuth README agentscreen GPU S24 agentscreen README",
+   "want": 37
+  },
+  {
+   "input": "café name@host README voice.ts useAuth",
+   "want": 16
+  },
+  {
+   "input": "  padded  \neBPF\n<|endoftext|>\nhomelab\n.env\nS24\nGPU\n日本語\nit's\nGPU",
+   "want": 27
+  },
+  {
+   "input": "  padded  , .env, 日本語, eBPF, agentscreen, <|endoftext|>, GPU",
+   "want": 27
+  },
+  {
+   "input": "日本語 file. homelab compose -v <|endoftext|> voice.ts",
+   "want": 25
+  },
+  {
+   "input": "https://example.com/a.js\n日本語\nname@host\nvoice.ts\nfile.\nOpenCL\ncafé\nhomelab\nx-y\nGPU",
+   "want": 41
+  },
+  {
+   "input": "Composer.tsx\nhomelab\nab\n日本語",
+   "want": 12
+  },
+  {
+   "input": "OpenCL\n日本語\n  padded  \n3.14\nGPU\n  padded  \n-v\nuseAuth\nComposer.tsx\n-v\n  padded  \n<|endoftext|>",
+   "want": 36
+  },
+  {
+   "input": "C++ homelab agentscreen README agentscreen compose GPU",
+   "want": 20
+  },
+  {
+   "input": "",
+   "want": 0
+  },
+  {
+   "input": "file.\neBPF\nx-y",
+   "want": 8
+  },
+  {
+   "input": "The, homelab, k8s, C++, C++, useAuth, 3.14, café, GPU, compose, README, README",
+   "want": 41
+  },
+  {
+   "input": "name@host x-y k8s https://example.com/a.js",
+   "want": 25
+  },
+  {
+   "input": "README\nGPU",
+   "want": 3
+  },
+  {
+   "input": "x-y, 日本語, Composer.tsx, OpenCL, README, name@host, C++, -v, C++, README, x-y, OpenCL",
+   "want": 48
+  },
+  {
+   "input": "OpenCL",
+   "want": 3
+  },
+  {
+   "input": "useAuth GPU",
+   "want": 4
+  },
+  {
+   "input": "homelab, agentscreen",
+   "want": 8
+  },
+  {
+   "input": "agentscreen\nOpenCL\n.env\nvoice.ts\n日本語\nname@host\nComposer.tsx\nhttps://example.com/a.js",
+   "want": 40
+  },
+  {
+   "input": "<|endoftext|>\nvoice.ts\nThe",
+   "want": 12
+  },
+  {
+   "input": "ab homelab README useAuth",
+   "want": 9
+  },
+  {
+   "input": "agentscreen\neBPF\nC++\n3.14\ncompose\nagentscreen\nvoice.ts\nname@host\nC++\nhomelab\nvoice.ts\n.env\n.env",
+   "want": 43
+  },
+  {
+   "input": "homelab\nREADME\neBPF\n3.14\neBPF\ncompose",
+   "want": 16
+  },
+  {
+   "input": "file. café useAuth 3.14 homelab k8s",
+   "want": 18
+  },
+  {
+   "input": "OpenCL <|endoftext|> it's S24",
+   "want": 16
+  },
+  {
+   "input": "file. 3.14 Composer.tsx   padded  ",
+   "want": 14
+  },
+  {
+   "input": "ab\nagentscreen\n  padded  \nOpenCL",
+   "want": 10
+  },
+  {
+   "input": "-v",
+   "want": 2
+  },
+  {
+   "input": "x-y\nfile.\nREADME\nC++\nThe\nfile.",
+   "want": 15
+  },
+  {
+   "input": "agentscreen, 3.14, GPU, 日本語, GPU",
+   "want": 17
+  },
+  {
+   "input": "The\nhomelab\nx-y\nComposer.tsx\neBPF\ncafé\nOpenCL\n-v\n日本語\nThe\n-v\nREADME\ncafé",
+   "want": 31
+  },
+  {
+   "input": "name@host\nhomelab\nab\n<|endoftext|>\n3.14\nit's\nGPU\neBPF\nThe\nagentscreen\nS24",
+   "want": 34
+  },
+  {
+   "input": ".env name@host useAuth 日本語 file. file. ab OpenCL x-y useAuth useAuth ab ab voice.ts",
+   "want": 38
+  },
+  {
+   "input": "homelab agentscreen .env Composer.tsx OpenCL Composer.tsx Composer.tsx GPU eBPF homelab",
+   "want": 33
+  },
+  {
+   "input": "it's it's k8s compose",
+   "want": 12
+  },
+  {
+   "input": "README\nagentscreen\ncompose\nfile.\nit's\n-v\nS24\nhomelab\nTODO\nS24\nab",
+   "want": 29
+  },
+  {
+   "input": "x-y compose README C++ eBPF k8s https://example.com/a.js x-y",
+   "want": 33
+  },
+  {
+   "input": "",
+   "want": 0
+  },
+  {
+   "input": "The, OpenCL, compose, Composer.tsx, agentscreen, voice.ts, Composer.tsx, C++, Composer.tsx, useAuth, eBPF",
+   "want": 48
+  },
+  {
+   "input": "The compose GPU 日本語 ab it's",
+   "want": 12
+  },
+  {
+   "input": "https://example.com/a.js https://example.com/a.js The useAuth compose useAuth agentscreen S24 3.14 README eBPF eBPF voice.ts",
+   "want": 59
+  },
+  {
+   "input": "café, -v, 日本語, GPU, file., -v, agentscreen, The, agentscreen, C++, The, file., The",
+   "want": 42
+  },
+  {
+   "input": "https://example.com/a.js\nfile.",
+   "want": 17
+  },
+  {
+   "input": "useAuth .env ab 日本語 https://example.com/a.js   padded   name@host",
+   "want": 30
+  },
+  {
+   "input": "The",
+   "want": 1
+  },
+  {
+   "input": "name@host, voice.ts",
+   "want": 10
+  },
+  {
+   "input": "it's S24 The",
+   "want": 7
+  },
+  {
+   "input": "GPU\nhomelab\n  padded  \nS24\nab\nhttps://example.com/a.js\nvoice.ts",
+   "want": 28
+  },
+  {
+   "input": "",
+   "want": 0
+  },
+  {
+   "input": ".env\nk8s\nThe\nfile.\nx-y\nit's\ncompose\nuseAuth\n日本語\neBPF\nGPU",
+   "want": 27
+  },
+  {
+   "input": "compose\n3.14",
+   "want": 7
+  },
+  {
+   "input": "k8s\n.env\nagentscreen\nC++",
+   "want": 12
+  },
+  {
+   "input": "-v\neBPF\nagentscreen\n  padded  \nuseAuth\nRestart\n  padded  \nThe\ncafé\nuseAuth\nhttps://example.com/a.js\nx-y\nREADME",
+   "want": 43
+  },
+  {
+   "input": "name@host agentscreen https://example.com/a.js -v C++ Composer.tsx eBPF k8s file.   padded   x-y README",
+   "want": 48
+  },
+  {
+   "input": ".env, useAuth, compose, <|endoftext|>, file., -v, it's, C++, README",
+   "want": 36
+  },
+  {
+   "input": "voice.ts, GPU, voice.ts, README,   padded  , C++, S24, it's,   padded  , Composer.tsx, it's",
+   "want": 42
+  },
+  {
+   "input": "C++",
+   "want": 3
+  },
+  {
+   "input": "The, compose, C++, https://example.com/a.js, agentscreen, k8s, The, voice.ts, Composer.tsx, README",
+   "want": 49
+  },
+  {
+   "input": "GPU, C++, GPU, README, Composer.tsx, C++, agentscreen, 日本語, it's, <|endoftext|>, <|endoftext|>, C++",
+   "want": 53
+  },
+  {
+   "input": "-v eBPF OpenCL 日本語 file. GPU agentscreen x-y ~/code/roar/ S24 .env",
+   "want": 34
+  },
+  {
+   "input": "3.14 file. .env it's eBPF name@host agentscreen homelab it's S24",
+   "want": 32
+  },
+  {
+   "input": "ab The C++ The S24 https://example.com/a.js 日本語 homelab it's S24 café",
+   "want": 37
+  },
+  {
+   "input": "3.14",
+   "want": 4
+  },
+  {
+   "input": "https://example.com/a.js, Composer.tsx, eBPF, compose, The",
+   "want": 29
+  },
+  {
+   "input": "  padded   k8s OpenCL agentscreen   padded   README useAuth eBPF k8s S24 k8s",
+   "want": 30
+  },
+  {
+   "input": "homelab, -v, <|endoftext|>, The, agentscreen, -v, useAuth, compose, agentscreen, eBPF, it's",
+   "want": 44
+  },
+  {
+   "input": "S24, .env, 3.14, file., Composer.tsx, GPU, useAuth, C++",
+   "want": 31
+  },
+  {
+   "input": "name@host OpenCL OpenCL compose .env OpenCL S24",
+   "want": 22
+  },
+  {
+   "input": "README\n日本語\n3.14\nhomelab\n<|endoftext|>\nab\nOpenCL",
+   "want": 23
+  },
+  {
+   "input": "homelab\n-v\nREADME\nk8s",
+   "want": 10
+  },
+  {
+   "input": "日本語, .env, homelab, GPU",
+   "want": 12
+  },
+  {
+   "input": "https://example.com/a.js\nk8s\nhomelab\nC++\nhomelab\nhttps://example.com/a.js\nS24",
+   "want": 43
+  },
+  {
+   "input": "GPU, .env",
+   "want": 4
+  },
+  {
+   "input": "k8s, .env, it's, file., file., -v, useAuth, voice.ts, README, file., voice.ts, x-y",
+   "want": 46
+  },
+  {
+   "input": "https://example.com/a.js\n<|endoftext|>\nx-y\nk8s\n-v\nS24\nvoice.ts\nit's\nuseAuth",
+   "want": 42
+  },
+  {
+   "input": "useAuth\nhttps://example.com/a.js\n日本語\nit's\nuseAuth\n日本語\n-v\nagentscreen\nOpenCL\nagentscreen",
+   "want": 42
+  },
+  {
+   "input": "x-y, ab, k8s",
+   "want": 9
+  },
+  {
+   "input": "eBPF\nx-y\nComposer.tsx\nC++\nuseAuth\nGPU\nk8s",
+   "want": 20
+  },
+  {
+   "input": "<|endoftext|> ab Composer.tsx file. ab GPU GPU café   padded   README",
+   "want": 25
+  },
+  {
+   "input": "",
+   "want": 0
+  },
+  {
+   "input": "Composer.tsx\nagentscreen\nit's\nComposer.tsx\n日本語\nC++",
+   "want": 23
+  },
+  {
+   "input": "<|endoftext|>\nname@host\nab\nab\nit's\nab\n-v\nhomelab\nS24",
+   "want": 26
+  },
+  {
+   "input": "useAuth file. S24 The file. name@host OpenCL x-y name@host voice.ts .env useAuth",
+   "want": 38
+  },
+  {
+   "input": "homelab, https://example.com/a.js, eBPF, voice.ts, it's, C++, x-y, GPU, Composer.tsx, 3.14, k8s, eBPF",
+   "want": 58
+  },
+  {
+   "input": "<|endoftext|> S24 café Composer.tsx C++ C++ homelab useAuth agentscreen homelab https://example.com/a.js",
+   "want": 50
+  },
+  {
+   "input": "S24",
+   "want": 3
+  },
+  {
+   "input": "S24, compose, <|endoftext|>, eBPF, k8s, useAuth,   padded  , C++, k8s, homelab, agentscreen, https://example.com/a.js,   padded  ",
+   "want": 64
+  },
+  {
+   "input": "OpenCL x-y file. 3.14 3.14   padded   agentscreen homelab",
+   "want": 26
+  },
+  {
+   "input": "name@host compose",
+   "want": 8
+  }
+ ],
+ "techWords": [
+  {
+   "input": [
+    "check npu_encoder.cpp"
+   ],
+   "want": [
+    "npu_encoder.cpp"
+   ]
+  },
+  {
+   "input": [
+    "see Composer.tsx"
+   ],
+   "want": [
+    "Composer.tsx"
+   ]
+  },
+  {
+   "input": [
+    "file0.tsx file1.tsx file2.tsx file3.tsx file4.tsx file5.tsx file6.tsx file7.tsx file8.tsx file9.tsx file10.tsx file11.tsx file12.tsx file13.tsx file14.tsx file15.tsx file16.tsx file17.tsx file18.tsx file19.tsx file20.tsx file21.tsx file22.tsx file23.tsx file24.tsx file25.tsx file26.tsx file27.tsx file28.tsx file29.tsx file30.tsx file31.tsx file32.tsx file33.tsx file34.tsx file35.tsx file36.tsx file37.tsx file38.tsx file39.tsx file40.tsx file41.tsx file42.tsx file43.tsx file44.tsx file45.tsx file46.tsx file47.tsx file48.tsx file49.tsx file50.tsx file51.tsx file52.tsx file53.tsx file54.tsx file55.tsx file56.tsx file57.tsx file58.tsx file59.tsx file60.tsx file61.tsx file62.tsx file63.tsx file64.tsx file65.tsx file66.tsx file67.tsx file68.tsx file69.tsx file70.tsx file71.tsx file72.tsx file73.tsx file74.tsx file75.tsx file76.tsx file77.tsx file78.tsx file79.tsx file80.tsx file81.tsx file82.tsx file83.tsx file84.tsx file85.tsx file86.tsx file87.tsx file88.tsx file89.tsx file90.tsx file91.tsx file92.tsx file93.tsx file94.tsx file95.tsx file96.tsx file97.tsx file98.tsx file99.tsx file100.tsx file101.tsx file102.tsx file103.tsx file104.tsx file105.tsx file106.tsx file107.tsx file108.tsx file109.tsx file110.tsx file111.tsx file112.tsx file113.tsx file114.tsx file115.tsx file116.tsx file117.tsx file118.tsx file119.tsx file120.tsx file121.tsx file122.tsx file123.tsx file124.tsx file125.tsx file126.tsx file127.tsx file128.tsx file129.tsx file130.tsx file131.tsx file132.tsx file133.tsx file134.tsx file135.tsx file136.tsx file137.tsx file138.tsx file139.tsx file140.tsx file141.tsx file142.tsx file143.tsx file144.tsx file145.tsx file146.tsx file147.tsx file148.tsx file149.tsx file150.tsx file151.tsx file152.tsx file153.tsx file154.tsx file155.tsx file156.tsx file157.tsx file158.tsx file159.tsx file160.tsx file161.tsx file162.tsx file163.tsx file164.tsx file165.tsx file166.tsx file167.tsx file168.tsx file169.tsx file170.tsx file171.tsx file172.tsx file173.tsx file174.tsx file175.tsx file176.tsx file177.tsx file178.tsx file179.tsx file180.tsx file181.tsx file182.tsx file183.tsx file184.tsx file185.tsx file186.tsx file187.tsx file188.tsx file189.tsx file190.tsx file191.tsx file192.tsx file193.tsx file194.tsx file195.tsx file196.tsx file197.tsx file198.tsx file199.tsx file200.tsx file201.tsx file202.tsx file203.tsx file204.tsx file205.tsx file206.tsx file207.tsx file208.tsx file209.tsx file210.tsx file211.tsx file212.tsx file213.tsx file214.tsx file215.tsx file216.tsx file217.tsx file218.tsx file219.tsx file220.tsx file221.tsx file222.tsx file223.tsx file224.tsx file225.tsx file226.tsx file227.tsx file228.tsx file229.tsx file230.tsx file231.tsx file232.tsx file233.tsx file234.tsx file235.tsx file236.tsx file237.tsx file238.tsx file239.tsx file240.tsx file241.tsx file242.tsx file243.tsx file244.tsx file245.tsx file246.tsx file247.tsx file248.tsx file249.tsx file250.tsx file251.tsx file252.tsx file253.tsx file254.tsx file255.tsx file256.tsx file257.tsx file258.tsx file259.tsx file260.tsx file261.tsx file262.tsx file263.tsx file264.tsx file265.tsx file266.tsx file267.tsx file268.tsx file269.tsx file270.tsx file271.tsx file272.tsx file273.tsx file274.tsx file275.tsx file276.tsx file277.tsx file278.tsx file279.tsx file280.tsx file281.tsx file282.tsx file283.tsx file284.tsx file285.tsx file286.tsx file287.tsx file288.tsx file289.tsx file290.tsx file291.tsx file292.tsx file293.tsx file294.tsx file295.tsx file296.tsx file297.tsx file298.tsx file299.tsx"
+   ],
+   "want": [
+    "file299.tsx",
+    "file298.tsx",
+    "file297.tsx",
+    "file296.tsx",
+    "file295.tsx",
+    "file294.tsx",
+    "file293.tsx",
+    "file292.tsx",
+    "file291.tsx",
+    "file290.tsx",
+    "file289.tsx",
+    "file288.tsx",
+    "file287.tsx",
+    "file286.tsx",
+    "file285.tsx",
+    "file284.tsx",
+    "file283.tsx",
+    "file282.tsx",
+    "file281.tsx",
+    "file280.tsx",
+    "file279.tsx",
+    "file278.tsx",
+    "file277.tsx",
+    "file276.tsx",
+    "file275.tsx",
+    "file274.tsx",
+    "file273.tsx",
+    "file272.tsx",
+    "file271.tsx",
+    "file270.tsx",
+    "file269.tsx",
+    "file268.tsx",
+    "file267.tsx",
+    "file266.tsx",
+    "file265.tsx",
+    "file264.tsx",
+    "file263.tsx",
+    "file262.tsx",
+    "file261.tsx",
+    "file260.tsx",
+    "file259.tsx",
+    "file258.tsx",
+    "file257.tsx",
+    "file256.tsx",
+    "file255.tsx",
+    "file254.tsx",
+    "file253.tsx",
+    "file252.tsx",
+    "file251.tsx",
+    "file250.tsx",
+    "file249.tsx",
+    "file248.tsx",
+    "file247.tsx",
+    "file246.tsx",
+    "file245.tsx",
+    "file244.tsx",
+    "file243.tsx",
+    "file242.tsx",
+    "file241.tsx",
+    "file240.tsx",
+    "file239.tsx",
+    "file238.tsx",
+    "file237.tsx",
+    "file236.tsx",
+    "file235.tsx",
+    "file234.tsx",
+    "file233.tsx",
+    "file232.tsx",
+    "file231.tsx",
+    "file230.tsx",
+    "file229.tsx",
+    "file228.tsx",
+    "file227.tsx",
+    "file226.tsx",
+    "file225.tsx",
+    "file224.tsx",
+    "file223.tsx",
+    "file222.tsx",
+    "file221.tsx",
+    "file220.tsx",
+    "file219.tsx",
+    "file218.tsx",
+    "file217.tsx",
+    "file216.tsx",
+    "file215.tsx",
+    "file214.tsx",
+    "file213.tsx",
+    "file212.tsx",
+    "file211.tsx",
+    "file210.tsx",
+    "file209.tsx",
+    "file208.tsx",
+    "file207.tsx",
+    "file206.tsx",
+    "file205.tsx",
+    "file204.tsx",
+    "file203.tsx",
+    "file202.tsx",
+    "file201.tsx",
+    "file200.tsx",
+    "file199.tsx",
+    "file198.tsx",
+    "file197.tsx",
+    "file196.tsx",
+    "file195.tsx",
+    "file194.tsx",
+    "file193.tsx",
+    "file192.tsx",
+    "file191.tsx",
+    "file190.tsx",
+    "file189.tsx",
+    "file188.tsx",
+    "file187.tsx",
+    "file186.tsx",
+    "file185.tsx",
+    "file184.tsx",
+    "file183.tsx",
+    "file182.tsx",
+    "file181.tsx",
+    "file180.tsx",
+    "file179.tsx",
+    "file178.tsx",
+    "file177.tsx",
+    "file176.tsx",
+    "file175.tsx",
+    "file174.tsx",
+    "file173.tsx",
+    "file172.tsx",
+    "file171.tsx",
+    "file170.tsx",
+    "file169.tsx",
+    "file168.tsx",
+    "file167.tsx",
+    "file166.tsx",
+    "file165.tsx",
+    "file164.tsx",
+    "file163.tsx",
+    "file162.tsx",
+    "file161.tsx",
+    "file160.tsx",
+    "file159.tsx",
+    "file158.tsx",
+    "file157.tsx",
+    "file156.tsx",
+    "file155.tsx",
+    "file154.tsx",
+    "file153.tsx",
+    "file152.tsx",
+    "file151.tsx",
+    "file150.tsx",
+    "file149.tsx",
+    "file148.tsx",
+    "file147.tsx",
+    "file146.tsx",
+    "file145.tsx",
+    "file144.tsx",
+    "file143.tsx",
+    "file142.tsx",
+    "file141.tsx",
+    "file140.tsx",
+    "file139.tsx",
+    "file138.tsx",
+    "file137.tsx",
+    "file136.tsx",
+    "file135.tsx",
+    "file134.tsx",
+    "file133.tsx",
+    "file132.tsx",
+    "file131.tsx",
+    "file130.tsx",
+    "file129.tsx",
+    "file128.tsx",
+    "file127.tsx",
+    "file126.tsx",
+    "file125.tsx",
+    "file124.tsx",
+    "file123.tsx",
+    "file122.tsx",
+    "file121.tsx",
+    "file120.tsx",
+    "file119.tsx",
+    "file118.tsx",
+    "file117.tsx",
+    "file116.tsx",
+    "file115.tsx",
+    "file114.tsx",
+    "file113.tsx",
+    "file112.tsx",
+    "file111.tsx",
+    "file110.tsx",
+    "file109.tsx",
+    "file108.tsx",
+    "file107.tsx",
+    "file106.tsx",
+    "file105.tsx",
+    "file104.tsx",
+    "file103.tsx",
+    "file102.tsx",
+    "file101.tsx",
+    "file100.tsx",
+    "file99.tsx",
+    "file98.tsx",
+    "file97.tsx",
+    "file96.tsx",
+    "file95.tsx",
+    "file94.tsx",
+    "file93.tsx",
+    "file92.tsx",
+    "file91.tsx",
+    "file90.tsx",
+    "file89.tsx",
+    "file88.tsx",
+    "file87.tsx",
+    "file86.tsx",
+    "file85.tsx",
+    "file84.tsx",
+    "file83.tsx",
+    "file82.tsx",
+    "file81.tsx",
+    "file80.tsx",
+    "file79.tsx",
+    "file78.tsx",
+    "file77.tsx",
+    "file76.tsx",
+    "file75.tsx",
+    "file74.tsx",
+    "file73.tsx",
+    "file72.tsx",
+    "file71.tsx",
+    "file70.tsx",
+    "file69.tsx",
+    "file68.tsx",
+    "file67.tsx",
+    "file66.tsx",
+    "file65.tsx",
+    "file64.tsx",
+    "file63.tsx",
+    "file62.tsx",
+    "file61.tsx",
+    "file60.tsx",
+    "file59.tsx",
+    "file58.tsx",
+    "file57.tsx",
+    "file56.tsx",
+    "file55.tsx",
+    "file54.tsx",
+    "file53.tsx",
+    "file52.tsx",
+    "file51.tsx",
+    "file50.tsx",
+    "file49.tsx",
+    "file48.tsx",
+    "file47.tsx",
+    "file46.tsx",
+    "file45.tsx",
+    "file44.tsx",
+    "file43.tsx",
+    "file42.tsx",
+    "file41.tsx",
+    "file40.tsx",
+    "file39.tsx",
+    "file38.tsx",
+    "file37.tsx",
+    "file36.tsx",
+    "file35.tsx",
+    "file34.tsx",
+    "file33.tsx",
+    "file32.tsx",
+    "file31.tsx",
+    "file30.tsx",
+    "file29.tsx",
+    "file28.tsx",
+    "file27.tsx",
+    "file26.tsx",
+    "file25.tsx",
+    "file24.tsx",
+    "file23.tsx",
+    "file22.tsx",
+    "file21.tsx",
+    "file20.tsx",
+    "file19.tsx",
+    "file18.tsx",
+    "file17.tsx",
+    "file16.tsx",
+    "file15.tsx",
+    "file14.tsx",
+    "file13.tsx",
+    "file12.tsx",
+    "file11.tsx",
+    "file10.tsx",
+    "file9.tsx",
+    "file8.tsx",
+    "file7.tsx",
+    "file6.tsx",
+    "file5.tsx",
+    "file4.tsx",
+    "file3.tsx",
+    "file2.tsx",
+    "file1.tsx",
+    "file0.tsx"
+   ]
+  },
+  {
+   "input": [
+    "compose .env   padded   voice.ts café   padded   name@host compose README name@host it's 日本語 voice.ts",
+    "S24 Composer.tsx",
+    "OpenCL, compose, x-y, it's, README, Composer.tsx, S24, 日本語, 3.14,   padded  , café, https://example.com/a.js, <|endoftext|>, eBPF"
+   ],
+   "want": [
+    "eBPF",
+    "3.14",
+    "S24",
+    "Composer.tsx",
+    "README",
+    "x-y",
+    "OpenCL",
+    "voice.ts",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "café homelab agentscreen k8s agentscreen <|endoftext|> x-y useAuth",
+    "k8s, <|endoftext|>"
+   ],
+   "want": [
+    "k8s",
+    "useAuth",
+    "x-y"
+   ]
+  },
+  {
+   "input": [
+    "compose .env The x-y Composer.tsx café it's",
+    ""
+   ],
+   "want": [
+    "Composer.tsx",
+    "x-y"
+   ]
+  },
+  {
+   "input": [
+    "ab,   padded  , compose, .env",
+    "k8s, .env, name@host, S24, agentscreen, file., file., it's, file., The"
+   ],
+   "want": [
+    "S24",
+    "name@host",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "  padded   café homelab useAuth README compose it's   padded     padded   it's",
+    ".env 日本語 x-y x-y k8s GPU 3.14 .env"
+   ],
+   "want": [
+    "3.14",
+    "GPU",
+    "k8s",
+    "x-y",
+    "README",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "<|endoftext|>, C++, useAuth, GPU, OpenCL, <|endoftext|>, voice.ts, café, k8s",
+    "ab\nname@host\n3.14",
+    "3.14, -v, C++, <|endoftext|>, compose"
+   ],
+   "want": [
+    "3.14",
+    "name@host",
+    "k8s",
+    "voice.ts",
+    "OpenCL",
+    "GPU",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    ".env voice.ts C++ compose -v C++ ab useAuth README agentscreen GPU S24 agentscreen README",
+    "café name@host README voice.ts useAuth"
+   ],
+   "want": [
+    "useAuth",
+    "voice.ts",
+    "README",
+    "name@host",
+    "S24",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "  padded  \neBPF\n<|endoftext|>\nhomelab\n.env\nS24\nGPU\n日本語\nit's\nGPU"
+   ],
+   "want": [
+    "GPU",
+    "S24",
+    "eBPF"
+   ]
+  },
+  {
+   "input": [
+    "  padded  , .env, 日本語, eBPF, agentscreen, <|endoftext|>, GPU",
+    "日本語 file. homelab compose -v <|endoftext|> voice.ts",
+    "https://example.com/a.js\n日本語\nname@host\nvoice.ts\nfile.\nOpenCL\ncafé\nhomelab\nx-y\nGPU"
+   ],
+   "want": [
+    "GPU",
+    "x-y",
+    "OpenCL",
+    "voice.ts",
+    "name@host",
+    "eBPF"
+   ]
+  },
+  {
+   "input": [
+    "Composer.tsx\nhomelab\nab\n日本語",
+    "OpenCL\n日本語\n  padded  \n3.14\nGPU\n  padded  \n-v\nuseAuth\nComposer.tsx\n-v\n  padded  \n<|endoftext|>"
+   ],
+   "want": [
+    "Composer.tsx",
+    "useAuth",
+    "GPU",
+    "3.14",
+    "OpenCL"
+   ]
+  },
+  {
+   "input": [
+    "C++ homelab agentscreen README agentscreen compose GPU",
+    "",
+    "file.\neBPF\nx-y"
+   ],
+   "want": [
+    "x-y",
+    "eBPF",
+    "GPU",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "The, homelab, k8s, C++, C++, useAuth, 3.14, café, GPU, compose, README, README"
+   ],
+   "want": [
+    "README",
+    "GPU",
+    "3.14",
+    "useAuth",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "name@host x-y k8s https://example.com/a.js",
+    "README\nGPU",
+    "x-y, 日本語, Composer.tsx, OpenCL, README, name@host, C++, -v, C++, README, x-y, OpenCL"
+   ],
+   "want": [
+    "OpenCL",
+    "x-y",
+    "README",
+    "name@host",
+    "Composer.tsx",
+    "GPU",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "OpenCL"
+   ],
+   "want": [
+    "OpenCL"
+   ]
+  },
+  {
+   "input": [
+    "useAuth GPU",
+    "homelab, agentscreen",
+    "agentscreen\nOpenCL\n.env\nvoice.ts\n日本語\nname@host\nComposer.tsx\nhttps://example.com/a.js"
+   ],
+   "want": [
+    "Composer.tsx",
+    "name@host",
+    "voice.ts",
+    "OpenCL",
+    "GPU",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "<|endoftext|>\nvoice.ts\nThe",
+    "ab homelab README useAuth",
+    "agentscreen\neBPF\nC++\n3.14\ncompose\nagentscreen\nvoice.ts\nname@host\nC++\nhomelab\nvoice.ts\n.env\n.env"
+   ],
+   "want": [
+    "voice.ts",
+    "name@host",
+    "3.14",
+    "eBPF",
+    "useAuth",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "homelab\nREADME\neBPF\n3.14\neBPF\ncompose",
+    "file. café useAuth 3.14 homelab k8s",
+    "OpenCL <|endoftext|> it's S24"
+   ],
+   "want": [
+    "S24",
+    "OpenCL",
+    "k8s",
+    "3.14",
+    "useAuth",
+    "eBPF",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "file. 3.14 Composer.tsx   padded  ",
+    "ab\nagentscreen\n  padded  \nOpenCL",
+    "-v"
+   ],
+   "want": [
+    "OpenCL",
+    "Composer.tsx",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "x-y\nfile.\nREADME\nC++\nThe\nfile.",
+    "agentscreen, 3.14, GPU, 日本語, GPU",
+    "The\nhomelab\nx-y\nComposer.tsx\neBPF\ncafé\nOpenCL\n-v\n日本語\nThe\n-v\nREADME\ncafé"
+   ],
+   "want": [
+    "README",
+    "OpenCL",
+    "eBPF",
+    "Composer.tsx",
+    "x-y",
+    "GPU",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "name@host\nhomelab\nab\n<|endoftext|>\n3.14\nit's\nGPU\neBPF\nThe\nagentscreen\nS24",
+    ".env name@host useAuth 日本語 file. file. ab OpenCL x-y useAuth useAuth ab ab voice.ts",
+    "homelab agentscreen .env Composer.tsx OpenCL Composer.tsx Composer.tsx GPU eBPF homelab"
+   ],
+   "want": [
+    "eBPF",
+    "GPU",
+    "Composer.tsx",
+    "OpenCL",
+    "voice.ts",
+    "useAuth",
+    "x-y",
+    "name@host",
+    "S24",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "it's it's k8s compose"
+   ],
+   "want": [
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "README\nagentscreen\ncompose\nfile.\nit's\n-v\nS24\nhomelab\nTODO\nS24\nab"
+   ],
+   "want": [
+    "S24",
+    "TODO",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "x-y compose README C++ eBPF k8s https://example.com/a.js x-y",
+    "",
+    "The, OpenCL, compose, Composer.tsx, agentscreen, voice.ts, Composer.tsx, C++, Composer.tsx, useAuth, eBPF"
+   ],
+   "want": [
+    "eBPF",
+    "useAuth",
+    "Composer.tsx",
+    "voice.ts",
+    "OpenCL",
+    "x-y",
+    "k8s",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "The compose GPU 日本語 ab it's"
+   ],
+   "want": [
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "https://example.com/a.js https://example.com/a.js The useAuth compose useAuth agentscreen S24 3.14 README eBPF eBPF voice.ts"
+   ],
+   "want": [
+    "voice.ts",
+    "eBPF",
+    "README",
+    "3.14",
+    "S24",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "café, -v, 日本語, GPU, file., -v, agentscreen, The, agentscreen, C++, The, file., The",
+    "https://example.com/a.js\nfile.",
+    "useAuth .env ab 日本語 https://example.com/a.js   padded   name@host"
+   ],
+   "want": [
+    "name@host",
+    "useAuth",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "The",
+    "name@host, voice.ts"
+   ],
+   "want": [
+    "voice.ts",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "it's S24 The"
+   ],
+   "want": [
+    "S24"
+   ]
+  },
+  {
+   "input": [
+    "GPU\nhomelab\n  padded  \nS24\nab\nhttps://example.com/a.js\nvoice.ts",
+    ""
+   ],
+   "want": [
+    "voice.ts",
+    "S24",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    ".env\nk8s\nThe\nfile.\nx-y\nit's\ncompose\nuseAuth\n日本語\neBPF\nGPU"
+   ],
+   "want": [
+    "GPU",
+    "eBPF",
+    "useAuth",
+    "x-y",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "compose\n3.14",
+    "k8s\n.env\nagentscreen\nC++",
+    "-v\neBPF\nagentscreen\n  padded  \nuseAuth\nRestart\n  padded  \nThe\ncafé\nuseAuth\nhttps://example.com/a.js\nx-y\nREADME"
+   ],
+   "want": [
+    "README",
+    "x-y",
+    "useAuth",
+    "eBPF",
+    "k8s",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "name@host agentscreen https://example.com/a.js -v C++ Composer.tsx eBPF k8s file.   padded   x-y README",
+    ".env, useAuth, compose, <|endoftext|>, file., -v, it's, C++, README"
+   ],
+   "want": [
+    "README",
+    "useAuth",
+    "x-y",
+    "k8s",
+    "eBPF",
+    "Composer.tsx",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "voice.ts, GPU, voice.ts, README,   padded  , C++, S24, it's,   padded  , Composer.tsx, it's",
+    "C++"
+   ],
+   "want": [
+    "Composer.tsx",
+    "S24",
+    "README",
+    "voice.ts",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "The, compose, C++, https://example.com/a.js, agentscreen, k8s, The, voice.ts, Composer.tsx, README"
+   ],
+   "want": [
+    "README",
+    "Composer.tsx",
+    "voice.ts",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "GPU, C++, GPU, README, Composer.tsx, C++, agentscreen, 日本語, it's, <|endoftext|>, <|endoftext|>, C++",
+    "-v eBPF OpenCL 日本語 file. GPU agentscreen x-y ~/code/roar/ S24 .env",
+    "3.14 file. .env it's eBPF name@host agentscreen homelab it's S24"
+   ],
+   "want": [
+    "S24",
+    "name@host",
+    "eBPF",
+    "3.14",
+    "roar",
+    "x-y",
+    "GPU",
+    "OpenCL",
+    "Composer.tsx",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "ab The C++ The S24 https://example.com/a.js 日本語 homelab it's S24 café",
+    "3.14",
+    "https://example.com/a.js, Composer.tsx, eBPF, compose, The"
+   ],
+   "want": [
+    "eBPF",
+    "Composer.tsx",
+    "3.14",
+    "S24"
+   ]
+  },
+  {
+   "input": [
+    "  padded   k8s OpenCL agentscreen   padded   README useAuth eBPF k8s S24 k8s",
+    "homelab, -v, <|endoftext|>, The, agentscreen, -v, useAuth, compose, agentscreen, eBPF, it's",
+    "S24, .env, 3.14, file., Composer.tsx, GPU, useAuth, C++"
+   ],
+   "want": [
+    "useAuth",
+    "GPU",
+    "Composer.tsx",
+    "3.14",
+    "S24",
+    "eBPF",
+    "k8s",
+    "README",
+    "OpenCL"
+   ]
+  },
+  {
+   "input": [
+    "name@host OpenCL OpenCL compose .env OpenCL S24",
+    "README\n日本語\n3.14\nhomelab\n<|endoftext|>\nab\nOpenCL",
+    "homelab\n-v\nREADME\nk8s"
+   ],
+   "want": [
+    "k8s",
+    "README",
+    "OpenCL",
+    "3.14",
+    "S24",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "日本語, .env, homelab, GPU",
+    "https://example.com/a.js\nk8s\nhomelab\nC++\nhomelab\nhttps://example.com/a.js\nS24"
+   ],
+   "want": [
+    "S24",
+    "k8s",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "GPU, .env",
+    "k8s, .env, it's, file., file., -v, useAuth, voice.ts, README, file., voice.ts, x-y",
+    "https://example.com/a.js\n<|endoftext|>\nx-y\nk8s\n-v\nS24\nvoice.ts\nit's\nuseAuth"
+   ],
+   "want": [
+    "useAuth",
+    "voice.ts",
+    "S24",
+    "k8s",
+    "x-y",
+    "README",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "useAuth\nhttps://example.com/a.js\n日本語\nit's\nuseAuth\n日本語\n-v\nagentscreen\nOpenCL\nagentscreen",
+    "x-y, ab, k8s"
+   ],
+   "want": [
+    "k8s",
+    "x-y",
+    "OpenCL",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "eBPF\nx-y\nComposer.tsx\nC++\nuseAuth\nGPU\nk8s",
+    "<|endoftext|> ab Composer.tsx file. ab GPU GPU café   padded   README",
+    ""
+   ],
+   "want": [
+    "README",
+    "GPU",
+    "Composer.tsx",
+    "k8s",
+    "useAuth",
+    "x-y",
+    "eBPF"
+   ]
+  },
+  {
+   "input": [
+    "Composer.tsx\nagentscreen\nit's\nComposer.tsx\n日本語\nC++",
+    "<|endoftext|>\nname@host\nab\nab\nit's\nab\n-v\nhomelab\nS24",
+    "useAuth file. S24 The file. name@host OpenCL x-y name@host voice.ts .env useAuth"
+   ],
+   "want": [
+    "useAuth",
+    "voice.ts",
+    "name@host",
+    "x-y",
+    "OpenCL",
+    "S24",
+    "Composer.tsx"
+   ]
+  },
+  {
+   "input": [
+    "homelab, https://example.com/a.js, eBPF, voice.ts, it's, C++, x-y, GPU, Composer.tsx, 3.14, k8s, eBPF",
+    "<|endoftext|> S24 café Composer.tsx C++ C++ homelab useAuth agentscreen homelab https://example.com/a.js",
+    "S24"
+   ],
+   "want": [
+    "S24",
+    "useAuth",
+    "Composer.tsx",
+    "eBPF",
+    "k8s",
+    "3.14",
+    "GPU",
+    "x-y",
+    "voice.ts"
+   ]
+  },
+  {
+   "input": [
+    "S24, compose, <|endoftext|>, eBPF, k8s, useAuth,   padded  , C++, k8s, homelab, agentscreen, https://example.com/a.js,   padded  "
+   ],
+   "want": [
+    "k8s",
+    "useAuth",
+    "eBPF",
+    "S24"
+   ]
+  },
+  {
+   "input": [
+    "OpenCL x-y file. 3.14 3.14   padded   agentscreen homelab",
+    "name@host compose",
+    "eBPF\n.env\nname@host\nS24\nComposer.tsx"
+   ],
+   "want": [
+    "Composer.tsx",
+    "S24",
+    "name@host",
+    "eBPF",
+    "3.14",
+    "x-y",
+    "OpenCL"
+   ]
+  },
+  {
+   "input": [
+    "ab, k8s, voice.ts, S24, file., 3.14, agentscreen, ab, .env, ab, k8s, OpenCL, The"
+   ],
+   "want": [
+    "OpenCL",
+    "k8s",
+    "3.14",
+    "S24",
+    "voice.ts"
+   ]
+  },
+  {
+   "input": [
+    "homelab\nvoice.ts\nGPU\n日本語\n-v",
+    "Composer.tsx -v ab S24 日本語   padded   Composer.tsx",
+    "it's, S24, 3.14, agentscreen, OpenCL, The, .env, C++, -v, C++"
+   ],
+   "want": [
+    "OpenCL",
+    "3.14",
+    "S24",
+    "Composer.tsx",
+    "GPU",
+    "voice.ts"
+   ]
+  },
+  {
+   "input": [
+    "",
+    "OpenCL it's useAuth homelab k8s .env x-y S24   padded   OpenCL"
+   ],
+   "want": [
+    "OpenCL",
+    "S24",
+    "x-y",
+    "k8s",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "café, eBPF, compose,   padded  ",
+    "name@host .env GPU The https://example.com/a.js café   padded  "
+   ],
+   "want": [
+    "GPU",
+    "name@host",
+    "eBPF"
+   ]
+  },
+  {
+   "input": [
+    "k8s, k8s, -v, ab, -v, Composer.tsx, https://example.com/a.js, agentscreen, OpenCL, The, Composer.tsx",
+    "OpenCL S24 k8s k8s The",
+    "x-y\nname@host\nS24\nname@host\ncompose\n.env\nagentscreen\n.env\nhomelab"
+   ],
+   "want": [
+    "name@host",
+    "S24",
+    "x-y",
+    "k8s",
+    "OpenCL",
+    "Composer.tsx"
+   ]
+  },
+  {
+   "input": [
+    "-v, compose, homelab, OpenCL, k8s, -v, <|endoftext|>, name@host, OpenCL, C++, x-y",
+    "-v\n-v\n3.14\nuseAuth\n日本語\nC++\ncafé\n.env\nOpenCL",
+    "it's, it's, useAuth"
+   ],
+   "want": [
+    "useAuth",
+    "OpenCL",
+    "3.14",
+    "x-y",
+    "name@host",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "it's, file."
+   ],
+   "want": []
+  },
+  {
+   "input": [
+    "x-y café 日本語 don't café OpenCL café"
+   ],
+   "want": [
+    "OpenCL",
+    "x-y"
+   ]
+  },
+  {
+   "input": [
+    "café, file., file., https://example.com/a.js, .env,   padded  , useAuth, file., C++, C++, README"
+   ],
+   "want": [
+    "README",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "README, Composer.tsx, Composer.tsx, it's, k8s, -v",
+    "",
+    "OpenCL README   padded   homelab it's .env GPU homelab x-y"
+   ],
+   "want": [
+    "x-y",
+    "GPU",
+    "README",
+    "OpenCL",
+    "k8s",
+    "Composer.tsx"
+   ]
+  },
+  {
+   "input": [
+    "ab, 3.14, café, ab, file., <|endoftext|>, name@host, .env, compose, agentscreen",
+    "The\nS24\nk8s\nx-y\nx-y\ncafé\n<|endoftext|>",
+    "README <|endoftext|> café k8s x-y"
+   ],
+   "want": [
+    "x-y",
+    "k8s",
+    "README",
+    "S24",
+    "name@host",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "name@host, 日本語, k8s,   padded  , GPU, The, ab, name@host, eBPF, .env, voice.ts, useAuth, <|endoftext|>",
+    "app/src/ui/Composer.tsx\n.env\nvoice.ts",
+    "-v\nit's\nC++\nThe\nname@host\n-v\nC++\nC++\nagentscreen\n<|endoftext|>\n.env\nx-y\nS24\nOpenCL"
+   ],
+   "want": [
+    "OpenCL",
+    "S24",
+    "x-y",
+    "name@host",
+    "voice.ts",
+    "Composer.tsx",
+    "useAuth",
+    "eBPF",
+    "GPU",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "it's, homelab",
+    "voice.ts café 3.14 日本語   padded     padded   ab 3.14   padded   S24 🙂 file. C++ file.",
+    "  padded  , README, OpenCL, S24,   padded  , voice.ts, eBPF, C++, -v, file., https://example.com/a.js, -v"
+   ],
+   "want": [
+    "eBPF",
+    "voice.ts",
+    "S24",
+    "OpenCL",
+    "README",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "C++, -v",
+    "compose S24 ab ab agentscreen k8s GPU C++ compose agentscreen <|endoftext|> 日本語 ab"
+   ],
+   "want": [
+    "GPU",
+    "k8s",
+    "S24"
+   ]
+  },
+  {
+   "input": [
+    "agentscreen, useAuth, it's",
+    "compose C++ https://example.com/a.js C++ https://example.com/a.js   padded   file. Composer.tsx useAuth homelab it's 3.14 ab S24",
+    "日本語, C++, .env"
+   ],
+   "want": [
+    "S24",
+    "3.14",
+    "useAuth",
+    "Composer.tsx"
+   ]
+  },
+  {
+   "input": [
+    "useAuth voice.ts"
+   ],
+   "want": [
+    "voice.ts",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "The\n<|endoftext|>"
+   ],
+   "want": []
+  },
+  {
+   "input": [
+    "agentscreen, <|endoftext|>, k8s, it's, The, x-y, 日本語, café, The, The, homelab,   padded  , voice.ts, C++"
+   ],
+   "want": [
+    "voice.ts",
+    "x-y",
+    "k8s"
+   ]
+  },
+  {
+   "input": [
+    "3.14, it's, file., 3.14",
+    "ab\nREADME\nThe\n  padded  \nvoice.ts\nGPU",
+    "file.\n3.14\n~/code/roar/\n.env\nThe\nComposer.tsx\ncompose\nhttps://example.com/a.js\nuseAuth\nS24\n.env\neBPF"
+   ],
+   "want": [
+    "eBPF",
+    "S24",
+    "useAuth",
+    "Composer.tsx",
+    "roar",
+    "3.14",
+    "GPU",
+    "voice.ts",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "ab café compose",
+    "file.\nThe\nREADME\nab\n-v",
+    ""
+   ],
+   "want": [
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "-v\nname@host\nit's\nThe\nk8s\nit's\nhttps://example.com/a.js\n.env\nfile.\n  padded  ",
+    "name@host it's GPU OpenCL -v S24 k8s ab"
+   ],
+   "want": [
+    "k8s",
+    "S24",
+    "OpenCL",
+    "GPU",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "日本語 it's café 3.14 name@host eBPF",
+    "S24",
+    "3.14 eBPF café <|endoftext|> .env compose README café The x-y   padded   ab"
+   ],
+   "want": [
+    "x-y",
+    "README",
+    "eBPF",
+    "3.14",
+    "S24",
+    "name@host"
+   ]
+  },
+  {
+   "input": [
+    "it's\ncafé\nThe\nk8s\n3.14\nC++\n<|endoftext|>\ncafé\nThe\nk8s\n-v"
+   ],
+   "want": [
+    "k8s",
+    "3.14"
+   ]
+  },
+  {
+   "input": [
+    "ab, C++, homelab, OpenCL, it's, useAuth, The, x-y, OpenCL, OpenCL",
+    "OpenCL\nS24\neBPF\nhttps://example.com/a.js\n-v\nvoice.ts"
+   ],
+   "want": [
+    "voice.ts",
+    "eBPF",
+    "S24",
+    "OpenCL",
+    "x-y",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    ".env, GPU, GPU, OpenCL, ab, Composer.tsx, café",
+    "name@host https://example.com/a.js OpenCL GPU x-y https://example.com/a.js café -v S24 name@host -v",
+    "Composer.tsx, Composer.tsx, The, eBPF, OpenCL, name@host, -v,   padded  , The,   padded  , 3.14, name@host, k8s"
+   ],
+   "want": [
+    "k8s",
+    "name@host",
+    "3.14",
+    "OpenCL",
+    "eBPF",
+    "Composer.tsx",
+    "S24",
+    "x-y",
+    "GPU"
+   ]
+  },
+  {
+   "input": [
+    "",
+    "The\neBPF",
+    "GPU\nComposer.tsx\n3.14\nk8s\nuseAuth\nThe\nk8s\nGPU\nagentscreen"
+   ],
+   "want": [
+    "GPU",
+    "k8s",
+    "useAuth",
+    "3.14",
+    "Composer.tsx",
+    "eBPF"
+   ]
+  },
+  {
+   "input": [
+    "it's\nuseAuth\nREADME\nuseAuth\neBPF\neBPF\n.env\nS24\nfile.\n3.14\nit's\nhomelab",
+    "OpenCL\n<|endoftext|>\ncafé\n  padded  \nname@host",
+    "https://example.com/a.js name@host The The"
+   ],
+   "want": [
+    "name@host",
+    "OpenCL",
+    "3.14",
+    "S24",
+    "eBPF",
+    "useAuth",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "useAuth\nhomelab\n  padded  \nvoice.ts\nREADME\nREADME\nOpenCL",
+    "homelab, homelab, S24, agentscreen, café, agentscreen, C++, ab, S24, k8s, -v, S24,   padded  "
+   ],
+   "want": [
+    "S24",
+    "k8s",
+    "OpenCL",
+    "README",
+    "voice.ts",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "README, voice.ts",
+    "agentscreen\nComposer.tsx\n-v\n-v\nit's\nThe\ncompose\n<|endoftext|>\nOpenCL\nit's\nfile.\nhomelab\n-v",
+    "日本語 日本語 S24 homelab name@host S24 k8s 3.14 file. agentscreen 3.14 OpenCL"
+   ],
+   "want": [
+    "OpenCL",
+    "3.14",
+    "k8s",
+    "S24",
+    "name@host",
+    "Composer.tsx",
+    "voice.ts",
+    "README"
+   ]
+  },
+  {
+   "input": [
+    "file., useAuth, voice.ts, file., eBPF,   padded  , eBPF, k8s, Composer.tsx"
+   ],
+   "want": [
+    "Composer.tsx",
+    "k8s",
+    "eBPF",
+    "voice.ts",
+    "useAuth"
+   ]
+  },
+  {
+   "input": [
+    "voice.ts, The, GPU, file., OpenCL"
+   ],
+   "want": [
+    "OpenCL",
+    "GPU",
+    "voice.ts"
+   ]
+  }
+ ]
+}
