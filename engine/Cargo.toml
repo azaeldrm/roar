@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/roar-core",
+    "crates/roar-cpu",
+    "crates/roar-hexagon",
+    "crates/roar-vulkan",
+    "crates/roar-abi",
+]
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+missing_safety_doc = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

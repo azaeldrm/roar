@@ -1,0 +1,158 @@
+#version 450
+#include "rk_common.glsl"
+
+// Mali Valhall specialized planar-SoA Q8_0 GEMM:
+//   - Zero shared memory (LDS-free; Valhall register-tiled).
+//   - 4-lane / 64 B coalesced uvec4 loads across k inside a 16-wide Valhall warp.
+//   - 2 output rows x 4 output tokens per thread in registers.
+//   - Pure Vulkan 1.1 core + integer-decoded FP16 scales.
+// Uses GL_KHR_shader_subgroup_arithmetic (subgroupAdd across 4 lanes via shuffleXor).
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer QsBuf  { uint qs_data[];  };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];  };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;
+    uint row_sc_words;
+    uint x_off;
+    uint out_off;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint b_off;
+    uint flags;
+    float alpha;
+} pc;
+
+void main() {
+    // 64 threads = 4 warps of 16. Each 4-lane sub-group computes a 2 (N) x 4 (M) output tile.
+    // 16 groups of 4 lanes per WG => 4 groups along N (8 rows) x 4 groups along M (16 cols).
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 2;        // 0..15
+    uint lane = tid & 3u;       // 0..3 (each lane reads 16 B uvec4 => 64 B coalesced per 4 lanes!)
+    uint g_n = grp & 3u;        // 0..3
+    uint g_m = grp >> 2;        // 0..3
+
+    uint n_base = gl_WorkGroupID.x * 8u + g_n * 2u;
+    uint m_base = gl_WorkGroupID.y * 16u + g_m * 4u;
+
+    if (n_base >= pc.N || m_base >= pc.M) return;
+
+    float acc[2][4];
+    for (uint r = 0u; r < 2u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint n_blocks = pc.K >> 5;
+    uint qs_base0 = pc.qs_word_off + n_base * pc.row_qs_words;
+    uint qs_base1 = pc.qs_word_off + min(n_base + 1u, pc.N - 1u) * pc.row_qs_words;
+    uint sc_base0 = pc.sc_word_off + n_base * pc.row_sc_words;
+    uint sc_base1 = pc.sc_word_off + min(n_base + 1u, pc.N - 1u) * pc.row_sc_words;
+
+    // 4 lanes cover 2 consecutive Q8_0 blocks (64 elems = 64 bytes = 4 x uvec4).
+    // Even if n_blocks is odd, guard lane >= 2 for the final block.
+    for (uint b0 = 0u; b0 < n_blocks; b0 += 2u) {
+        uint blk = b0 + (lane >> 1);
+        uint half_w = (lane & 1u) * 4u;
+        bool valid_b = (blk < n_blocks);
+
+        float d0 = 0.0;
+        float d1 = 0.0;
+        uint q0_0 = 0u, q0_1 = 0u, q0_2 = 0u, q0_3 = 0u;
+        uint q1_0 = 0u, q1_1 = 0u, q1_2 = 0u, q1_3 = 0u;
+
+        if (valid_b) {
+            uint sc0 = sc_data[sc_base0 + (blk >> 1)];
+            uint sc1 = sc_data[sc_base1 + (blk >> 1)];
+            d0 = ((blk & 1u) == 0u) ? f16_lo(sc0) : f16_hi(sc0);
+            d1 = ((blk & 1u) == 0u) ? f16_lo(sc1) : f16_hi(sc1);
+
+            uint off0 = qs_base0 + blk * 8u + half_w;
+            uint off1 = qs_base1 + blk * 8u + half_w;
+            q0_0 = qs_data[off0 + 0u];
+            q0_1 = qs_data[off0 + 1u];
+            q0_2 = qs_data[off0 + 2u];
+            q0_3 = qs_data[off0 + 3u];
+            q1_0 = qs_data[off1 + 0u];
+            q1_1 = qs_data[off1 + 1u];
+            q1_2 = qs_data[off1 + 2u];
+            q1_3 = qs_data[off1 + 3u];
+        }
+
+        uint k_base = b0 * 32u + lane * 16u;
+        float bs0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float bs1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+        if (valid_b) {
+            for (uint c = 0u; c < 4u; ++c) {
+                uint mc = m_base + c;
+                if (mc < pc.M) {
+                    uint xb = pc.x_off + mc * pc.K + k_base;
+                    float x0, x1, x2, x3;
+                    uint qw0[4] = uint[4](q0_0, q0_1, q0_2, q0_3);
+                    uint qw1[4] = uint[4](q1_0, q1_1, q1_2, q1_3);
+                    for (uint w = 0u; w < 4u; ++w) {
+                        x0 = x_data[xb + w * 4u + 0u];
+                        x1 = x_data[xb + w * 4u + 1u];
+                        x2 = x_data[xb + w * 4u + 2u];
+                        x3 = x_data[xb + w * 4u + 3u];
+                        bs0[c] = fma(q8_lane(qw0[w], 0), x0, bs0[c]);
+                        bs0[c] = fma(q8_lane(qw0[w], 1), x1, bs0[c]);
+                        bs0[c] = fma(q8_lane(qw0[w], 2), x2, bs0[c]);
+                        bs0[c] = fma(q8_lane(qw0[w], 3), x3, bs0[c]);
+                        bs1[c] = fma(q8_lane(qw1[w], 0), x0, bs1[c]);
+                        bs1[c] = fma(q8_lane(qw1[w], 1), x1, bs1[c]);
+                        bs1[c] = fma(q8_lane(qw1[w], 2), x2, bs1[c]);
+                        bs1[c] = fma(q8_lane(qw1[w], 3), x3, bs1[c]);
+                    }
+                }
+            }
+            for (uint c = 0u; c < 4u; ++c) {
+                acc[0][c] = fma(bs0[c], d0, acc[0][c]);
+                acc[1][c] = fma(bs1[c], d1, acc[1][c]);
+            }
+        }
+    }
+
+    // Width-4 butterfly across the 4 cooperating lanes (always within subgroup for wave >= 4).
+    for (uint r = 0u; r < 2u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            float v = acc[r][c];
+            v += subgroupShuffleXor(v, 1u);
+            v += subgroupShuffleXor(v, 2u);
+            acc[r][c] = v;
+        }
+    }
+
+    if (lane == 0u) {
+        bool has_bias = (pc.flags & 1u) != 0u;
+        bool add_res  = (pc.flags & 2u) != 0u;
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = n_base + r;
+            if (row >= pc.N) continue;
+            float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+            for (uint c = 0u; c < 4u; ++c) {
+                uint tok = m_base + c;
+                if (tok >= pc.M) continue;
+                float val = acc[r][c] + bv;
+                uint idx = pc.out_off + tok * pc.N + row;
+                if (add_res) {
+                    out_data[idx] += val * pc.alpha;
+                } else {
+                    out_data[idx] = val;
+                }
+            }
+        }
+    }
+}

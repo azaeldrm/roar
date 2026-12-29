@@ -1,0 +1,174 @@
+#version 450
+
+// Fast tiled bidirectional FlashAttention specialized for head_dim == 64
+// (Whisper Small, Whisper Large-v3-Turbo, Parakeet 110M).
+//   - BR = 16 query rows per workgroup, BC = 16 key/value rows per tile.
+//   - local_size_x = 128 (8 lanes per query row; each lane holds 2 vec4s of Q and O in regs).
+//   - 16x less K/V DRAM reads, 16x fewer workgroups, 100% parallel max/exp/sum (no tid==0 loop).
+//   - Pure Vulkan 1.1, zero subgroup ops, zero float16_t (wave16/32/64 & Adreno/Mali safe).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer QBuf   { float q_data[];   };
+layout(std430, binding = 1) readonly buffer KBuf   { float k_data[];   };
+layout(std430, binding = 2) readonly buffer VBuf   { float v_data[];   };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint t_q;
+    uint t_kv;
+    uint n_heads;
+    uint head_dim; // guaranteed == 64
+    float scale;
+} pc;
+
+// Shared memory budget: ~14.7 KiB (safe for 32 KiB Adreno/Mali LDS).
+shared vec4  s_kv[16][17];    // reused for K then V (4,352 B)
+shared float s_part[16][16][8]; // partial dot products (8,192 B)
+shared float s_p[16][16];     // softmax weights (1,024 B)
+shared float s_rm[16][8];     // parallel row max scratch (512 B)
+shared float s_rl[16][8];     // parallel row sum scratch (512 B)
+shared float s_m[16];
+shared float s_l[16];
+shared float s_corr[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint r = tid >> 3;                 // 0..15 (query slot in WG)
+    uint lane = tid & 7u;              // 0..7  (handles 2 vec4s: lane and lane + 8)
+
+    uint n_q_tiles = (pc.t_q + 15u) >> 4;
+    uint wg_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint total_wgs = n_q_tiles * pc.n_heads;
+    if (wg_idx >= total_wgs) return;
+
+    uint h = wg_idx / n_q_tiles;
+    uint q_tile = wg_idx - h * n_q_tiles;
+    uint q_base_idx = q_tile * 16u;
+    uint qi = q_base_idx + r;
+    bool valid_q = (qi < pc.t_q);
+
+    uint row_stride = pc.n_heads * 64u;
+    uint h_off = h * 64u;
+
+    uint d0 = lane * 4u;
+    uint d1 = (lane + 8u) * 4u;
+
+    vec4 q0 = vec4(0.0);
+    vec4 q1 = vec4(0.0);
+    if (valid_q) {
+        uint qb = qi * row_stride + h_off;
+        q0 = vec4(q_data[qb + d0 + 0u], q_data[qb + d0 + 1u], q_data[qb + d0 + 2u], q_data[qb + d0 + 3u]);
+        q1 = vec4(q_data[qb + d1 + 0u], q_data[qb + d1 + 1u], q_data[qb + d1 + 2u], q_data[qb + d1 + 3u]);
+    }
+
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+
+    if (lane == 0u) {
+        s_m[r] = -3.402823466e+38;
+        s_l[r] = 0.0;
+        s_corr[r] = 0.0;
+    }
+
+    uint load_j = tid >> 3;      // 0..15 (key/value row in tile)
+    uint load_c4 = tid & 7u;     // 0..7
+    uint ld0 = load_c4 * 4u;
+    uint ld1 = (load_c4 + 8u) * 4u;
+
+    for (uint k0 = 0u; k0 < pc.t_kv; k0 += 16u) {
+        uint count = min(16u, pc.t_kv - k0);
+
+        // 1. Cooperatively load K tile [16, 64] as vec4.
+        uint ki = k0 + load_j;
+        if (ki < pc.t_kv) {
+            uint kb = ki * row_stride + h_off;
+            s_kv[load_j][load_c4]      = vec4(k_data[kb + ld0 + 0u], k_data[kb + ld0 + 1u], k_data[kb + ld0 + 2u], k_data[kb + ld0 + 3u]);
+            s_kv[load_j][load_c4 + 8u] = vec4(k_data[kb + ld1 + 0u], k_data[kb + ld1 + 1u], k_data[kb + ld1 + 2u], k_data[kb + ld1 + 3u]);
+        } else {
+            s_kv[load_j][load_c4]      = vec4(0.0);
+            s_kv[load_j][load_c4 + 8u] = vec4(0.0);
+        }
+        barrier();
+
+        // 2. Partial Q.K^T for all 16 keys in tile.
+        for (uint j = 0u; j < 16u; ++j) {
+            float pd = dot(q0, s_kv[j][lane]) + dot(q1, s_kv[j][lane + 8u]);
+            s_part[r][j][lane] = pd;
+        }
+        barrier();
+
+        // 3. Reduce 8 lanes for 2 keys per thread (j = lane, lane + 8).
+        float sc0 = -3.402823466e+38;
+        float sc1 = -3.402823466e+38;
+        if (lane < count) {
+            sc0 = (s_part[r][lane][0] + s_part[r][lane][1] + s_part[r][lane][2] + s_part[r][lane][3]
+                 + s_part[r][lane][4] + s_part[r][lane][5] + s_part[r][lane][6] + s_part[r][lane][7]) * pc.scale;
+        }
+        uint j1 = lane + 8u;
+        if (j1 < count) {
+            sc1 = (s_part[r][j1][0] + s_part[r][j1][1] + s_part[r][j1][2] + s_part[r][j1][3]
+                 + s_part[r][j1][4] + s_part[r][j1][5] + s_part[r][j1][6] + s_part[r][j1][7]) * pc.scale;
+        }
+        s_rm[r][lane] = max(sc0, sc1);
+        barrier();
+
+        // 4. Parallel row max + exp + row sum (all 8 lanes compute 2 exps!).
+        float tm = max(max(max(s_rm[r][0], s_rm[r][1]), max(s_rm[r][2], s_rm[r][3])),
+                       max(max(s_rm[r][4], s_rm[r][5]), max(s_rm[r][6], s_rm[r][7])));
+        float old_m = s_m[r];
+        float old_l = s_l[r];
+        float new_m = max(old_m, tm);
+        float corr = (old_l == 0.0) ? 0.0 : exp(old_m - new_m);
+        float p0 = (lane < count) ? exp(sc0 - new_m) : 0.0;
+        float p1 = (j1 < count)   ? exp(sc1 - new_m) : 0.0;
+        s_p[r][lane] = p0;
+        s_p[r][j1]   = p1;
+        s_rl[r][lane] = p0 + p1;
+        barrier();
+
+        if (lane == 0u) {
+            float tl = (s_rl[r][0] + s_rl[r][1] + s_rl[r][2] + s_rl[r][3])
+                     + (s_rl[r][4] + s_rl[r][5] + s_rl[r][6] + s_rl[r][7]);
+            s_corr[r] = corr;
+            s_l[r] = old_l * corr + tl;
+            s_m[r] = new_m;
+        }
+
+        // 5. Overwrite s_kv with V tile [16, 64] as vec4.
+        if (ki < pc.t_kv) {
+            uint vb = ki * row_stride + h_off;
+            s_kv[load_j][load_c4]      = vec4(v_data[vb + ld0 + 0u], v_data[vb + ld0 + 1u], v_data[vb + ld0 + 2u], v_data[vb + ld0 + 3u]);
+            s_kv[load_j][load_c4 + 8u] = vec4(v_data[vb + ld1 + 0u], v_data[vb + ld1 + 1u], v_data[vb + ld1 + 2u], v_data[vb + ld1 + 3u]);
+        } else {
+            s_kv[load_j][load_c4]      = vec4(0.0);
+            s_kv[load_j][load_c4 + 8u] = vec4(0.0);
+        }
+        barrier();
+
+        // 6. Accumulate O = O * corr + P * V in registers.
+        float c_row = s_corr[r];
+        o0 *= c_row;
+        o1 *= c_row;
+        for (uint j = 0u; j < count; ++j) {
+            float pv = s_p[r][j];
+            o0 = fma(vec4(pv), s_kv[j][lane],      o0);
+            o1 = fma(vec4(pv), s_kv[j][lane + 8u], o1);
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        float inv_l = (s_l[r] > 0.0) ? (1.0 / s_l[r]) : 0.0;
+        o0 *= inv_l;
+        o1 *= inv_l;
+        uint ob = qi * row_stride + h_off;
+        out_data[ob + d0 + 0u] = o0.x;
+        out_data[ob + d0 + 1u] = o0.y;
+        out_data[ob + d0 + 2u] = o0.z;
+        out_data[ob + d0 + 3u] = o0.w;
+        out_data[ob + d1 + 0u] = o1.x;
+        out_data[ob + d1 + 1u] = o1.y;
+        out_data[ob + d1 + 2u] = o1.z;
+        out_data[ob + d1 + 3u] = o1.w;
+    }
+}

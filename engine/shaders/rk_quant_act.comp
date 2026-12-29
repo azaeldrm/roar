@@ -1,0 +1,68 @@
+#version 450
+
+// Quantize F32 activation matrix [M, K] into planar Q8_0 (u32-packed i8 + f32 scale per 32 elems).
+// Used by the optional Vulkan 1.3 DP4A tier. Pure LDS (subgroup-size agnostic).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];    };
+layout(std430, binding = 1) writeonly buffer QsBuf { uint xq_qs[];      };
+layout(std430, binding = 2) writeonly buffer ScBuf { float xq_scales[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint K;
+    uint x_off;
+} pc;
+
+// 2 blocks of 32 elems per WG (32 lanes per block).
+shared float s_abs[2][32];
+shared float s_val[2][32];
+shared uint s_q[2][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b_local = tid >> 5;  // 0 or 1
+    uint lane = tid & 31u;    // 0..31
+
+    uint n_blocks_per_row = pc.K >> 5;
+    uint total_blocks = pc.M * n_blocks_per_row;
+    uint g_blk = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 2u + b_local;
+
+    float v = 0.0;
+    if (g_blk < total_blocks) {
+        v = x_data[pc.x_off + g_blk * 32u + lane];
+    }
+    s_val[b_local][lane] = v;
+    s_abs[b_local][lane] = abs(v);
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            s_abs[b_local][lane] = max(s_abs[b_local][lane], s_abs[b_local][lane + s]);
+        }
+        barrier();
+    }
+
+    float amax = s_abs[b_local][0];
+    float d = amax / 127.0;
+    float id = (d > 0.0) ? (1.0 / d) : 0.0;
+
+    int q = int(clamp(round(v * id), -127.0, 127.0));
+    s_q[b_local][lane] = uint(q) & 0xFFu;
+    barrier();
+
+    if (g_blk < total_blocks) {
+        if (lane < 8u) {
+            uint base = lane * 4u;
+            uint packed =
+                  (s_q[b_local][base + 0u])
+                | (s_q[b_local][base + 1u] << 8u)
+                | (s_q[b_local][base + 2u] << 16u)
+                | (s_q[b_local][base + 3u] << 24u);
+            xq_qs[g_blk * 8u + lane] = packed;
+        }
+        if (lane == 0u) {
+            xq_scales[g_blk] = d;
+        }
+    }
+}

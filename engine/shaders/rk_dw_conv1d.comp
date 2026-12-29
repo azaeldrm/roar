@@ -1,0 +1,53 @@
+#version 450
+#include "rk_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer InBuf    { float in_data[];    };
+layout(std430, binding = 1) readonly buffer WBuf     { float w_data[];     };
+layout(std430, binding = 2) readonly buffer BBuf     { float b_data[];     };
+layout(std430, binding = 3) readonly buffer AlphaBuf { float alpha_data[]; };
+layout(std430, binding = 4) readonly buffer BetaBuf  { float beta_data[];  };
+layout(std430, binding = 5) writeonly buffer OutBuf  { float out_data[];   };
+
+layout(push_constant) uniform Push {
+    uint t_len;
+    uint t_valid;
+    uint channels;
+    uint kernel_size;
+    uint pad;
+    uint apply_silu;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.t_len * pc.channels;
+    if (idx >= total) return;
+
+    uint t = idx / pc.channels;
+    uint c = idx - t * pc.channels;
+
+    if (t >= pc.t_valid) {
+        out_data[idx] = 0.0;
+        return;
+    }
+
+    float acc = b_data[c];
+    uint w_base = c * pc.kernel_size;
+    uint k_start = (pc.pad > t) ? (pc.pad - t) : 0u;
+    uint k_end = min(pc.kernel_size, pc.t_valid + pc.pad - t);
+
+    for (uint kk = k_start; kk < k_end; ++kk) {
+        uint ti = t + kk - pc.pad;
+        acc += w_data[w_base + kk] * in_data[ti * pc.channels + c];
+    }
+
+    float y = acc;
+    if ((pc.apply_silu & 2u) == 0u) {
+        y = y * alpha_data[c] + beta_data[c];
+    }
+    if ((pc.apply_silu & 1u) != 0u) {
+        y = rk_silu(y);
+    }
+    out_data[idx] = y;
+}

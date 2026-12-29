@@ -1,0 +1,8 @@
+{
+    global:
+        roar_*;
+        Java_dev_azaeldrm_roar_*;
+        JNI_OnLoad;
+    local:
+        *;
+};

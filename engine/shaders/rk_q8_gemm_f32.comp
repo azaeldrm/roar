@@ -1,0 +1,139 @@
+#version 450
+#include "rk_common.glsl"
+
+// Baseline Vulkan 1.1 planar-SoA Q8_0 tiled GEMM:
+//   Y[M, N] = X[M, K] * W[N, K]^T (+ bias), optionally Y = Y + alpha * (...).
+// Zero scalar_block_layout, zero float16_t/unpackHalf2x16, zero subgroup ops.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer QsBuf  { uint qs_data[];  };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];  };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;  // 128 B-aligned stride per row in u32 words
+    uint row_sc_words;  // 128 B-aligned stride per row in u32 words
+    uint x_off;         // element offset in x_data
+    uint out_off;       // element offset in out_data
+    uint qs_word_off;   // u32 word offset in qs_data
+    uint sc_word_off;   // u32 word offset in sc_data
+    uint b_off;         // element offset in b_data
+    uint flags;         // bit0 = has_bias, bit1 = add_residual (out += alpha * y)
+    float alpha;
+} pc;
+
+// 32x32 output tile, K-step = 32 (one exact Q8_0 block).
+// Padded stride avoids LDS bank conflicts.
+shared float s_w[32][33];
+shared float s_x[32][33];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 7u;  // 0..7 -> M tile (4 tokens per thread)
+    uint ty = tid >> 3;  // 0..7 -> N tile (4 rows per thread)
+
+    uint n_base = gl_WorkGroupID.x * 32u;
+    uint m_base = gl_WorkGroupID.y * 32u;
+
+    float acc[4][4];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint n_blocks = pc.K >> 5;
+    uint load_row = tid >> 1;      // 0..31
+    uint half_k = (tid & 1u) * 16u; // 0 or 16
+    uint w_word_base = (tid & 1u) * 4u;
+
+    uint g_n = n_base + load_row;
+    uint g_m = m_base + load_row;
+    bool valid_n = (g_n < pc.N);
+    bool valid_m = (g_m < pc.M);
+
+    uint qs_row_off = pc.qs_word_off + g_n * pc.row_qs_words;
+    uint sc_row_off = pc.sc_word_off + g_n * pc.row_sc_words;
+    uint x_row_off  = pc.x_off + g_m * pc.K;
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        // Load & dequantize 16 weights from Q8_0 block b (integer-decoded FP16 scale).
+        if (valid_n) {
+            uint sc_word = sc_data[sc_row_off + (b >> 1)];
+            float d = ((b & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+            uint qbase = qs_row_off + b * 8u + w_word_base;
+            for (uint w = 0u; w < 4u; ++w) {
+                uint packed = qs_data[qbase + w];
+                uint k_idx = half_k + w * 4u;
+                s_w[load_row][k_idx + 0u] = q8_lane(packed, 0) * d;
+                s_w[load_row][k_idx + 1u] = q8_lane(packed, 1) * d;
+                s_w[load_row][k_idx + 2u] = q8_lane(packed, 2) * d;
+                s_w[load_row][k_idx + 3u] = q8_lane(packed, 3) * d;
+            }
+        } else {
+            for (uint k = 0u; k < 16u; ++k) {
+                s_w[load_row][half_k + k] = 0.0;
+            }
+        }
+
+        // Load 16 input floats for token g_m.
+        if (valid_m) {
+            uint xbase = x_row_off + b * 32u + half_k;
+            for (uint k = 0u; k < 16u; ++k) {
+                s_x[load_row][half_k + k] = x_data[xbase + k];
+            }
+        } else {
+            for (uint k = 0u; k < 16u; ++k) {
+                s_x[load_row][half_k + k] = 0.0;
+            }
+        }
+
+        barrier();
+
+        // Even compile-time trip count (32): avoids Adreno odd-loop multi-accumulator bug.
+        for (uint k = 0u; k < 32u; ++k) {
+            float wv[4];
+            float xv[4];
+            wv[0] = s_w[ty * 4u + 0u][k];
+            wv[1] = s_w[ty * 4u + 1u][k];
+            wv[2] = s_w[ty * 4u + 2u][k];
+            wv[3] = s_w[ty * 4u + 3u][k];
+            xv[0] = s_x[tx * 4u + 0u][k];
+            xv[1] = s_x[tx * 4u + 1u][k];
+            xv[2] = s_x[tx * 4u + 2u][k];
+            xv[3] = s_x[tx * 4u + 3u][k];
+            for (uint r = 0u; r < 4u; ++r) {
+                for (uint c = 0u; c < 4u; ++c) {
+                    acc[r][c] = fma(wv[r], xv[c], acc[r][c]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool add_res  = (pc.flags & 2u) != 0u;
+
+    for (uint r = 0u; r < 4u; ++r) {
+        uint row = n_base + ty * 4u + r;
+        if (row >= pc.N) continue;
+        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint tok = m_base + tx * 4u + c;
+            if (tok >= pc.M) continue;
+            float val = acc[r][c] + bv;
+            uint idx = pc.out_off + tok * pc.N + row;
+            if (add_res) {
+                out_data[idx] += val * pc.alpha;
+            } else {
+                out_data[idx] = val;
+            }
+        }
+    }
+}

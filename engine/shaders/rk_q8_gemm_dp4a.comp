@@ -1,0 +1,170 @@
+#version 450
+#include "rk_common.glsl"
+
+// Optional Vulkan 1.3 DP4A planar-SoA Q8_0 x Q8_act tiled GEMM.
+// Compiled with glslc -O0 --target-env=vulkan1.3, then build.rs patches
+// rk_sdot4_acc() into OpSDotAccSat (PackedVectorFormat4x8Bit), optimizes with
+// spirv-opt -O, and validates with spirv-val --target-env vulkan1.3.
+// Weight scales are still integer-decoded from raw u16 FP16 bits (Adreno FTZ safe).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XQsBuf { uint xq_qs[];      };
+layout(std430, binding = 1) readonly buffer XScBuf { float xq_scales[]; };
+layout(std430, binding = 2) readonly buffer WQsBuf { uint qs_data[];    };
+layout(std430, binding = 3) readonly buffer WScBuf { uint sc_data[];    };
+layout(std430, binding = 4) readonly buffer BBuf   { float b_data[];    };
+layout(std430, binding = 5) buffer OutBuf          { float out_data[];  };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;
+    uint row_sc_words;
+    uint x_off;         // unused (x quantized from 0)
+    uint out_off;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint b_off;
+    uint flags;
+    float alpha;
+} pc;
+
+// Replaced at build time by build.rs with SPIR-V OpSDotAccSat PackedVectorFormat4x8Bit.
+int rk_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+// 32x32 output tile, 1 Q8_0 block (32 elems = 8 u32 words) per iteration.
+shared uint  s_w[32][9];
+shared uint  s_x[32][9];
+shared float s_ws[32];
+shared float s_xs[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 7u;  // 0..7 -> M tile (4 tokens)
+    uint ty = tid >> 3;  // 0..7 -> N tile (4 rows)
+
+    uint n_base = gl_WorkGroupID.x * 32u;
+    uint m_base = gl_WorkGroupID.y * 32u;
+
+    float acc[4][4];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint n_blocks = pc.K >> 5;
+    uint load_row = tid >> 1;      // 0..31
+    uint half_w = (tid & 1u) * 4u; // 0 or 4
+
+    uint g_n = n_base + load_row;
+    uint g_m = m_base + load_row;
+    bool valid_n = (g_n < pc.N);
+    bool valid_m = (g_m < pc.M);
+
+    uint qs_row_off = pc.qs_word_off + g_n * pc.row_qs_words;
+    uint sc_row_off = pc.sc_word_off + g_n * pc.row_sc_words;
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        if (valid_n) {
+            uint qbase = qs_row_off + b * 8u + half_w;
+            for (uint w = 0u; w < 4u; ++w) {
+                s_w[load_row][half_w + w] = qs_data[qbase + w];
+            }
+            if ((tid & 1u) == 0u) {
+                uint sc_word = sc_data[sc_row_off + (b >> 1)];
+                s_ws[load_row] = ((b & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+            }
+        } else {
+            for (uint w = 0u; w < 4u; ++w) {
+                s_w[load_row][half_w + w] = 0u;
+            }
+            if ((tid & 1u) == 0u) {
+                s_ws[load_row] = 0.0;
+            }
+        }
+
+        if (valid_m) {
+            uint xblk = g_m * n_blocks + b;
+            uint xbase = xblk * 8u + half_w;
+            for (uint w = 0u; w < 4u; ++w) {
+                s_x[load_row][half_w + w] = xq_qs[xbase + w];
+            }
+            if ((tid & 1u) == 0u) {
+                s_xs[load_row] = xq_scales[xblk];
+            }
+        } else {
+            for (uint w = 0u; w < 4u; ++w) {
+                s_x[load_row][half_w + w] = 0u;
+            }
+            if ((tid & 1u) == 0u) {
+                s_xs[load_row] = 0.0;
+            }
+        }
+
+        barrier();
+
+        float ws[4];
+        float xs[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            ws[i] = s_ws[ty * 4u + i];
+            xs[i] = s_xs[tx * 4u + i];
+        }
+
+        int iacc[4][4];
+        for (uint r = 0u; r < 4u; ++r) {
+            for (uint c = 0u; c < 4u; ++c) {
+                iacc[r][c] = 0;
+            }
+        }
+
+        for (uint w = 0u; w < 8u; ++w) {
+            uint wv[4];
+            uint xv[4];
+            wv[0] = s_w[ty * 4u + 0u][w];
+            wv[1] = s_w[ty * 4u + 1u][w];
+            wv[2] = s_w[ty * 4u + 2u][w];
+            wv[3] = s_w[ty * 4u + 3u][w];
+            xv[0] = s_x[tx * 4u + 0u][w];
+            xv[1] = s_x[tx * 4u + 1u][w];
+            xv[2] = s_x[tx * 4u + 2u][w];
+            xv[3] = s_x[tx * 4u + 3u][w];
+            for (uint r = 0u; r < 4u; ++r) {
+                for (uint c = 0u; c < 4u; ++c) {
+                    iacc[r][c] = rk_sdot4_acc(wv[r], xv[c], iacc[r][c]);
+                }
+            }
+        }
+
+        for (uint r = 0u; r < 4u; ++r) {
+            for (uint c = 0u; c < 4u; ++c) {
+                acc[r][c] = fma(float(iacc[r][c]), ws[r] * xs[c], acc[r][c]);
+            }
+        }
+
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool add_res  = (pc.flags & 2u) != 0u;
+
+    for (uint r = 0u; r < 4u; ++r) {
+        uint row = n_base + ty * 4u + r;
+        if (row >= pc.N) continue;
+        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint tok = m_base + tx * 4u + c;
+            if (tok >= pc.M) continue;
+            float val = acc[r][c] + bv;
+            uint idx = pc.out_off + tok * pc.N + row;
+            if (add_res) {
+                out_data[idx] += val * pc.alpha;
+            } else {
+                out_data[idx] = val;
+            }
+        }
+    }
+}

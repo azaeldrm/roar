@@ -1,0 +1,131 @@
+#version 450
+#include "rk_common.glsl"
+
+// Dense F16-weight (integer-decoded, single uint load per pair) / F32-acc tiled GEMM.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer WBuf   { uint w_u16p[];   }; // packed pairs of u16 f16
+layout(std430, binding = 2) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 3) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint x_off;
+    uint w_word_off;
+    uint b_off;
+    uint out_off;
+    uint flags;
+    float alpha;
+} pc;
+
+shared float s_w[32][17];
+shared float s_x[32][17];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 7u;
+    uint ty = tid >> 3;
+
+    uint n_base = gl_WorkGroupID.x * 32u;
+    uint m_base = gl_WorkGroupID.y * 32u;
+
+    float acc[4][4];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint load_row = tid >> 1;
+    uint half_k = (tid & 1u) * 8u;
+    uint g_n = n_base + load_row;
+    uint g_m = m_base + load_row;
+    bool valid_n = (g_n < pc.N);
+    bool valid_m = (g_m < pc.M);
+    bool even_w = ((pc.K & 1u) == 0u) && ((g_n * pc.K) & 1u) == 0u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        if (valid_n && even_w && k0 + half_k + 8u <= pc.K) {
+            uint base_elem = g_n * pc.K + k0 + half_k;
+            uint wbase = pc.w_word_off + (base_elem >> 1);
+            for (uint p = 0u; p < 4u; ++p) {
+                uint packed = w_u16p[wbase + p];
+                s_w[load_row][half_k + p * 2u + 0u] = f16_lo(packed);
+                s_w[load_row][half_k + p * 2u + 1u] = f16_hi(packed);
+            }
+        } else {
+            for (uint i = 0u; i < 8u; ++i) {
+                uint k = half_k + i;
+                uint gk = k0 + k;
+                float wv = 0.0;
+                if (valid_n && gk < pc.K) {
+                    uint elem = g_n * pc.K + gk;
+                    uint packed = w_u16p[pc.w_word_off + (elem >> 1)];
+                    wv = ((elem & 1u) == 0u) ? f16_lo(packed) : f16_hi(packed);
+                }
+                s_w[load_row][k] = wv;
+            }
+        }
+
+        if (valid_m && k0 + half_k + 8u <= pc.K) {
+            uint xb = pc.x_off + g_m * pc.K + k0 + half_k;
+            vec4 xv0 = vec4(x_data[xb + 0u], x_data[xb + 1u], x_data[xb + 2u], x_data[xb + 3u]);
+            vec4 xv1 = vec4(x_data[xb + 4u], x_data[xb + 5u], x_data[xb + 6u], x_data[xb + 7u]);
+            s_x[load_row][half_k + 0u] = xv0.x;
+            s_x[load_row][half_k + 1u] = xv0.y;
+            s_x[load_row][half_k + 2u] = xv0.z;
+            s_x[load_row][half_k + 3u] = xv0.w;
+            s_x[load_row][half_k + 4u] = xv1.x;
+            s_x[load_row][half_k + 5u] = xv1.y;
+            s_x[load_row][half_k + 6u] = xv1.z;
+            s_x[load_row][half_k + 7u] = xv1.w;
+        } else {
+            for (uint i = 0u; i < 8u; ++i) {
+                uint k = half_k + i;
+                uint gk = k0 + k;
+                s_x[load_row][k] = (valid_m && gk < pc.K) ? x_data[pc.x_off + g_m * pc.K + gk] : 0.0;
+            }
+        }
+        barrier();
+        for (uint k = 0u; k < 16u; ++k) {
+            float wv[4];
+            float xv[4];
+            wv[0] = s_w[ty * 4u + 0u][k];
+            wv[1] = s_w[ty * 4u + 1u][k];
+            wv[2] = s_w[ty * 4u + 2u][k];
+            wv[3] = s_w[ty * 4u + 3u][k];
+            xv[0] = s_x[tx * 4u + 0u][k];
+            xv[1] = s_x[tx * 4u + 1u][k];
+            xv[2] = s_x[tx * 4u + 2u][k];
+            xv[3] = s_x[tx * 4u + 3u][k];
+            for (uint r = 0u; r < 4u; ++r) {
+                for (uint c = 0u; c < 4u; ++c) {
+                    acc[r][c] = fma(wv[r], xv[c], acc[r][c]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool add_res  = (pc.flags & 2u) != 0u;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint row = n_base + ty * 4u + r;
+        if (row >= pc.N) continue;
+        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint tok = m_base + tx * 4u + c;
+            if (tok >= pc.M) continue;
+            float val = acc[r][c] + bv;
+            uint idx = pc.out_off + tok * pc.N + row;
+            if (add_res) {
+                out_data[idx] += val * pc.alpha;
+            } else {
+                out_data[idx] = val;
+            }
+        }
+    }
+}

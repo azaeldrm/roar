@@ -1,0 +1,94 @@
+#version 450
+
+// Dense F32-weight tiled GEMM: Y[M, N] = X[M, K] * W[N, K]^T (+ bias).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer WBuf   { float w_data[];  };
+layout(std430, binding = 2) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 3) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint x_off;
+    uint w_off;
+    uint b_off;
+    uint out_off;
+    uint flags;     // bit0 = has_bias, bit1 = add_residual
+    float alpha;
+} pc;
+
+shared float s_w[32][17];
+shared float s_x[32][17];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 7u;
+    uint ty = tid >> 3;
+
+    uint n_base = gl_WorkGroupID.x * 32u;
+    uint m_base = gl_WorkGroupID.y * 32u;
+
+    float acc[4][4];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint load_row = tid >> 1;      // 0..31
+    uint half_k = (tid & 1u) * 8u; // 0 or 8
+    uint g_n = n_base + load_row;
+    uint g_m = m_base + load_row;
+    bool valid_n = (g_n < pc.N);
+    bool valid_m = (g_m < pc.M);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        for (uint i = 0u; i < 8u; ++i) {
+            uint k = half_k + i;
+            uint gk = k0 + k;
+            s_w[load_row][k] = (valid_n && gk < pc.K) ? w_data[pc.w_off + g_n * pc.K + gk] : 0.0;
+            s_x[load_row][k] = (valid_m && gk < pc.K) ? x_data[pc.x_off + g_m * pc.K + gk] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < 16u; ++k) {
+            float wv[4];
+            float xv[4];
+            wv[0] = s_w[ty * 4u + 0u][k];
+            wv[1] = s_w[ty * 4u + 1u][k];
+            wv[2] = s_w[ty * 4u + 2u][k];
+            wv[3] = s_w[ty * 4u + 3u][k];
+            xv[0] = s_x[tx * 4u + 0u][k];
+            xv[1] = s_x[tx * 4u + 1u][k];
+            xv[2] = s_x[tx * 4u + 2u][k];
+            xv[3] = s_x[tx * 4u + 3u][k];
+            for (uint r = 0u; r < 4u; ++r) {
+                for (uint c = 0u; c < 4u; ++c) {
+                    acc[r][c] = fma(wv[r], xv[c], acc[r][c]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool add_res  = (pc.flags & 2u) != 0u;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint row = n_base + ty * 4u + r;
+        if (row >= pc.N) continue;
+        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint tok = m_base + tx * 4u + c;
+            if (tok >= pc.M) continue;
+            float val = acc[r][c] + bv;
+            uint idx = pc.out_off + tok * pc.N + row;
+            if (add_res) {
+                out_data[idx] += val * pc.alpha;
+            } else {
+                out_data[idx] = val;
+            }
+        }
+    }
+}

@@ -1,0 +1,39 @@
+# Checked-in firmware import allowlist for libroar_dsp_skel_v{73,75,79}.so.
+# Format: <symbol>  # [<tier>] <reason>
+# Tiers:
+#   step1    - Proven exported & functional on Galaxy S24 Ultra (SM8650 v75 unsigned PD) in roar-hmx-gate Step 1
+#   oxe      - Listed in oxstack/oxe npu/oxn/dsp/open_abi/imports.txt (MIT, proven on v73 CDSP)
+#   unproven - Weak optional fallback (not required when absent)
+
+# --- Minimal libc / libgcc ---
+memcpy                                                 # [oxe] Variable-length memory copies
+memset                                                 # [oxe] Variable-length memory fills
+memmove                                                # [oxe] Overlapping memory moves (if emitted)
+__hexagon_memcpy_likely_aligned_min32bytes_mult8bytes  # [oxe] Compiler-emitted aligned memcpy fast path (libgcc.so)
+
+# --- FastRPC / HAP perf & power ---
+HAP_perf_qtimer_count_to_us                            # [oxe] Convert 19.2 MHz hardware qtimer delta to microseconds
+HAP_power_set                                          # [step1] Clean-room power votes ONLY (types 3, 2, 12, 13)
+
+# --- Compute resource manager (Step 1: unsigned PD exports compute_resource_*) ---
+compute_resource_acquire                               # [step1] Acquire VTCM + HMX resource context
+compute_resource_attr_get_vtcm_ptr_v2                  # [step1] Query allocated VTCM base pointer & size
+compute_resource_attr_init                             # [step1] Initialize compute_res_attr_t (v1 fallback)
+compute_resource_attr_init_v2                          # [unproven,weak] Optional v2 attr init (falls back to v1)
+compute_resource_attr_set_hmx_param                    # [step1] Request HMX unit alongside VTCM
+compute_resource_attr_set_vtcm_param_v2                # [step1] Request single-page VTCM allocation
+compute_resource_hmx_lock                              # [step1] Lock HMX hardware context
+compute_resource_hmx_unlock                            # [step1] Unlock HMX hardware context
+compute_resource_query_VTCM                            # [oxe] Query total/available VTCM capacity
+compute_resource_release                               # [step1] Release VTCM + HMX resource context
+
+# --- QuRT OS primitives ---
+qurt_hvx_get_units                                     # [oxe] Query number of 128B HVX units
+qurt_hvx_lock                                          # [oxe] Acquire 128B HVX unit ownership
+qurt_hvx_unlock                                        # [oxe] Release 128B HVX unit ownership
+qurt_sysenv_get_max_hw_threads                         # [oxe] Query hardware thread count
+qurt_thread_create                                     # [oxe] Spawn persistent HVX worker threads
+qurt_thread_exit                                       # [oxe] Cleanly terminate HVX worker threads
+qurt_thread_get_id                                     # [oxe] Query current thread ID
+qurt_thread_get_priority                               # [oxe] Match worker priority to FastRPC caller
+qurt_thread_join                                       # [oxe] Join worker threads on shutdown

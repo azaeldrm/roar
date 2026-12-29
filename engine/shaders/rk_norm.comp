@@ -1,0 +1,160 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer InBuf  { float in_data[];  };
+layout(std430, binding = 1) readonly buffer WBuf   { float w_data[];   };
+layout(std430, binding = 2) readonly buffer BBuf   { float b_data[];   };
+layout(std430, binding = 3) buffer OutBuf          { float out_data[]; };
+layout(std430, binding = 4) buffer ResBuf          { float res_data[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;     // 0 = rmsnorm rows, 1 = rmsnorm heads, 2 = layernorm rows, 3 = res_add + rmsnorm
+    uint rows;     // for mode 1: tokens * n_heads
+    uint dim;      // for mode 1: head_dim
+    uint off_in;
+    uint off_out;
+    uint off_res;
+    float eps;
+} pc;
+
+// Pure LDS tree reduction: subgroup-size agnostic & Adreno/Mali safe.
+// Also strictly FP32 to protect against Cohere 2B layer 45 (~29,000 outlier).
+shared float s_red[64];
+
+float reduce64(uint tid, float val) {
+    s_red[tid] = val;
+    barrier();
+    if (tid < 32u) s_red[tid] += s_red[tid + 32u];
+    barrier();
+    if (tid < 16u) s_red[tid] += s_red[tid + 16u];
+    barrier();
+    if (tid < 8u)  s_red[tid] += s_red[tid + 8u];
+    barrier();
+    if (tid < 4u)  s_red[tid] += s_red[tid + 4u];
+    barrier();
+    return (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+
+    uint dim = pc.dim;
+    uint in_base = pc.off_in + row * dim;
+    uint out_base = pc.off_out + row * dim;
+    bool vec_ok = ((dim & 3u) == 0u);
+
+    if (pc.mode == 3u) {
+        uint res_base = pc.off_res + row * dim;
+        float ss = 0.0;
+        for (uint i = tid; i < dim; i += 64u) {
+            float v = res_data[res_base + i] + in_data[in_base + i];
+            res_data[res_base + i] = v;
+            ss += v * v;
+        }
+        float total_ss = reduce64(tid, ss);
+        float inv_rms = inversesqrt(total_ss / float(dim) + pc.eps);
+        for (uint i = tid; i < dim; i += 64u) {
+            out_data[out_base + i] = res_data[res_base + i] * inv_rms * w_data[i];
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // LayerNorm (mean + variance + weight + bias)
+        float sum = 0.0;
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint idx = in_base + i4 * 4u;
+                vec4 v = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                sum += in_data[in_base + i];
+            }
+        }
+        float mean = reduce64(tid, sum) / float(dim);
+        barrier();
+        float var = 0.0;
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint idx = in_base + i4 * 4u;
+                vec4 d = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]) - vec4(mean);
+                var += dot(d, d);
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                float d = in_data[in_base + i] - mean;
+                var += d * d;
+            }
+        }
+        float total_var = reduce64(tid, var);
+        float inv_std = inversesqrt(total_var / float(dim) + pc.eps);
+        // Safe for in-place aliasing (in_buf == out_buf): all reads finish before writes?
+        // Actually every thread reads & writes strictly its own disjoint indices i!
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint o = i4 * 4u;
+                uint ii = in_base + o;
+                uint oi = out_base + o;
+                vec4 v = vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v - vec4(mean)) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x;
+                out_data[oi + 1u] = r.y;
+                out_data[oi + 2u] = r.z;
+                out_data[oi + 3u] = r.w;
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                out_data[out_base + i] = (in_data[in_base + i] - mean) * inv_std * w_data[i] + b_data[i];
+            }
+        }
+        return;
+    }
+
+    // mode 0 (RMSNorm rows) and mode 1 (RMSNorm heads)
+    float ss = 0.0;
+    if (vec_ok) {
+        uint dim4 = dim >> 2;
+        for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+            uint idx = in_base + i4 * 4u;
+            vec4 v = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+            ss += dot(v, v);
+        }
+    } else {
+        for (uint i = tid; i < dim; i += 64u) {
+            float v = in_data[in_base + i];
+            ss += v * v;
+        }
+    }
+    float total_ss = reduce64(tid, ss);
+    float inv_rms = inversesqrt(total_ss / float(dim) + pc.eps);
+    // Read after barrier: safe for in-place aliasing (in_buf == out_buf).
+    if (vec_ok) {
+        uint dim4 = dim >> 2;
+        for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+            uint o = i4 * 4u;
+            uint ii = in_base + o;
+            uint oi = out_base + o;
+            vec4 v = vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+            vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+            vec4 r = v * inv_rms * wv;
+            out_data[oi + 0u] = r.x;
+            out_data[oi + 1u] = r.y;
+            out_data[oi + 2u] = r.z;
+            out_data[oi + 3u] = r.w;
+        }
+    } else {
+        for (uint i = tid; i < dim; i += 64u) {
+            out_data[out_base + i] = in_data[in_base + i] * inv_rms * w_data[i];
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "roar-hexagon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+roar-core = { path = "../roar-core" }
+roar-cpu = { path = "../roar-cpu" }
+
+[lints]
+workspace = true

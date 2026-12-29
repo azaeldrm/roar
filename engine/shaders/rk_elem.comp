@@ -1,0 +1,117 @@
+#version 450
+#include "rk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer ABuf   { float a_data[];  };
+layout(std430, binding = 1) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 2) buffer OutBuf          { float out_data[]; };
+layout(std430, binding = 3) readonly buffer U32Buf { uint u_data[];   };
+layout(std430, binding = 4) readonly buffer ScBuf  { uint sc_data[];  };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint n;
+    uint dim;
+    uint p0;
+    uint p1;
+    uint off_a;
+    uint off_b;
+    uint off_out;
+    uint off_u;
+    uint off_sc;
+    float scale;
+} pc;
+
+// Modes:
+//  0: swiglu_split  out[i] = silu(a[i]) * b[i]
+//  1: glu_rows      out[r*dim+i] = a[r*2*dim+i] * sigmoid(a[r*2*dim+dim+i])
+//  2: add_scaled    out[i] += a[i] * scale
+//  3: mel_transpose a[n_mels=dim, n_frames=p0] -> out[n_frames, n_mels]
+//  4: sub_flatten   a[sc=dim, t_full=p0, f_cur=p1] -> out[t_valid, sc*f_cur] (n = t_valid * sc * f_cur)
+//  5: add_bias_rows out[r*dim+c] += b[c]
+//  6: embed_q8         out[i] = q8_row(tok=p0, qs=u_data[off_u], sc=sc_data[off_sc], row_qs_words=p1)
+//  7: embed_f32        out[i] = a[p0*dim + i]
+//  8: copy_f32         out[i] = a[i]
+//  9: silu_inplace     out[i] = silu(out[i])
+// 10: gelu_erf_inplace out[i] = gelu_erf(out[i])
+// 11: scale_inplace    out[i] *= scale
+// 12: add_pos_emb      out[i] += a[off_a + i]
+// 13: im2col_1d        a[c_in=dim, t_in=p0] (or [t_in, c_in] if off_sc!=0) -> out[t_out, c_in*k]
+//                      (stride=p1, k=off_b, pad=off_u, n=t_out*c_in*k)
+// 14: embed_f16        out[i] = f16(u_data[off_u + ...], tok=p0, dim=dim)
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gid; i < pc.n; i += stride) {
+        if (pc.mode == 0u) {
+            out_data[pc.off_out + i] = rk_silu(a_data[pc.off_a + i]) * b_data[pc.off_b + i];
+        } else if (pc.mode == 1u) {
+            uint r = i / pc.dim;
+            uint c = i - r * pc.dim;
+            uint base = pc.off_a + r * 2u * pc.dim;
+            out_data[pc.off_out + i] = a_data[base + c] * rk_sigmoid(a_data[base + pc.dim + c]);
+        } else if (pc.mode == 2u) {
+            out_data[pc.off_out + i] += a_data[pc.off_a + i] * pc.scale;
+        } else if (pc.mode == 3u) {
+            // mel [n_mels=dim, n_frames=p0] -> [n_frames, n_mels]
+            uint t = i / pc.dim;
+            uint m = i - t * pc.dim;
+            out_data[pc.off_out + i] = a_data[pc.off_a + m * pc.p0 + t];
+        } else if (pc.mode == 4u) {
+            // [sc=dim, t_full=p0, f_cur=p1] -> [t_valid, sc*f_cur]
+            uint flat_dim = pc.dim * pc.p1;
+            uint t = i / flat_dim;
+            uint rem = i - t * flat_dim;
+            uint c = rem / pc.p1;
+            uint f = rem - c * pc.p1;
+            out_data[pc.off_out + i] = a_data[pc.off_a + (c * pc.p0 + t) * pc.p1 + f];
+        } else if (pc.mode == 5u) {
+            uint c = i % pc.dim;
+            out_data[pc.off_out + i] += b_data[pc.off_b + c];
+        } else if (pc.mode == 6u) {
+            // Q8_0 SoA embed lookup: token_id = p0, row_qs_words = p1, row_sc_words = off_b
+            uint blk = i >> 5;
+            uint lane = i & 31u;
+            uint word_idx = lane >> 2;
+            int byte_idx = int(lane & 3u);
+            uint qs_word = u_data[pc.off_u + pc.p0 * pc.p1 + blk * 8u + word_idx];
+            uint sc_word = sc_data[pc.off_sc + pc.p0 * pc.off_b + (blk >> 1)];
+            float d = ((blk & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+            out_data[pc.off_out + i] = q8_lane(qs_word, byte_idx) * d;
+        } else if (pc.mode == 7u) {
+            out_data[pc.off_out + i] = a_data[pc.off_a + pc.p0 * pc.dim + i];
+        } else if (pc.mode == 8u) {
+            out_data[pc.off_out + i] = a_data[pc.off_a + i];
+        } else if (pc.mode == 9u) {
+            out_data[pc.off_out + i] = rk_silu(out_data[pc.off_out + i]);
+        } else if (pc.mode == 10u) {
+            out_data[pc.off_out + i] = rk_gelu_erf(out_data[pc.off_out + i]);
+        } else if (pc.mode == 11u) {
+            out_data[pc.off_out + i] *= pc.scale;
+        } else if (pc.mode == 12u) {
+            out_data[pc.off_out + i] += a_data[pc.off_a + i];
+        } else if (pc.mode == 13u) {
+            uint k_w = pc.off_b;
+            uint k_in = pc.dim * k_w;
+            uint to = i / k_in;
+            uint rem = i - to * k_in;
+            uint ic = rem / k_w;
+            uint ki = rem - ic * k_w;
+            int ti = int(to * pc.p1) + int(ki) - int(pc.off_u);
+            float v = 0.0;
+            if (ti >= 0 && ti < int(pc.p0)) {
+                if (pc.off_sc == 0u) {
+                    v = a_data[pc.off_a + ic * pc.p0 + uint(ti)];
+                } else {
+                    v = a_data[pc.off_a + uint(ti) * pc.dim + ic];
+                }
+            }
+            out_data[pc.off_out + i] = v;
+        } else if (pc.mode == 14u) {
+            uint elem = pc.p0 * pc.dim + i;
+            uint packed = u_data[pc.off_u + (elem >> 1)];
+            out_data[pc.off_out + i] = ((elem & 1u) == 0u) ? f16_lo(packed) : f16_hi(packed);
+        }
+    }
+}

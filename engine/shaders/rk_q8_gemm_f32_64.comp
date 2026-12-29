@@ -1,0 +1,134 @@
+#version 450
+#include "rk_common.glsl"
+
+// Baseline Vulkan 1.1 planar-SoA Q8_0 64x64 tiled GEMM (for M >= 48 && N >= 48):
+//   Y[M, N] = X[M, K] * W[N, K]^T (+ bias), optionally Y = Y + alpha * (...).
+//   - 64x64 output tile, BK = 32 (one exact Q8_0 block).
+//   - 256 threads (16x16): 4 rows (N) x 4 tokens (M) = 16 outputs/thread (low register pressure,
+//     high occupancy across Adreno 750 64-wide, NV 32-wide, and Mali 16-wide GPUs).
+//   - Coalesced uvec2 Q8 loads + vec4 X loads + vec4 LDS layout (8 FMAs per LDS read).
+//   - 2x less W and X global DRAM traffic vs 32x32 tile.
+//   - Pure Vulkan 1.1, zero scalar_block_layout, zero float16_t, zero subgroup ops.
+//   - LDS: s_w[8][65] + s_x[8][65] = 16,640 B (fits Adreno/Mali 32 KiB LDS).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer QsBuf  { uvec2 qs_v2[];   };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];  };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;  // 128 B-aligned stride per row in u32 words (multiple of 32 = 16 uvec2)
+    uint row_sc_words;  // 128 B-aligned stride per row in u32 words
+    uint x_off;         // element offset in x_data
+    uint out_off;       // element offset in out_data
+    uint qs_word_off;   // u32 word offset in qs_data (128 B-aligned => multiple of 2)
+    uint sc_word_off;   // u32 word offset in sc_data
+    uint b_off;         // element offset in b_data
+    uint flags;         // bit0 = has_bias, bit1 = add_residual (out += alpha * y)
+    float alpha;
+} pc;
+
+shared vec4 s_w[8][65];
+shared vec4 s_x[8][65];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint tx = tid & 15u;               // 0..15 -> 4 M tokens per thread
+    uint ty = tid >> 4;                // 0..15 -> 4 N rows per thread
+
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    uint n_local = ty * 4u;
+    uint m_local = tx * 4u;
+
+    float acc[4][4];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    uint n_blocks = pc.K >> 5;
+    uint load_row = tid >> 2;      // 0..63
+    uint col_k4 = (tid & 3u) * 2u; // 0, 2, 4, 6 (each thread loads 2 vec4s = 8 floats)
+    uint col_v2 = tid & 3u;        // 0..3
+
+    uint g_n = n_base + load_row;
+    uint g_m = m_base + load_row;
+    bool valid_n = (g_n < pc.N);
+    bool valid_m = (g_m < pc.M);
+
+    // row_qs_words and qs_word_off are guaranteed multiples of 32 (128 B-aligned).
+    uint qs_v2_row = (pc.qs_word_off + g_n * pc.row_qs_words) >> 1;
+    uint sc_row_off = pc.sc_word_off + g_n * pc.row_sc_words;
+    uint x_row_off = pc.x_off + g_m * pc.K;
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        // Load 8 Q8_0 weights (1 coalesced uvec2 load!) and dequantize to 2 vec4s.
+        if (valid_n) {
+            uint sc_word = sc_data[sc_row_off + (b >> 1)];
+            float d = ((b & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+            uvec2 qw = qs_v2[qs_v2_row + b * 4u + col_v2];
+            s_w[col_k4 + 0u][load_row] = vec4(q8_lane(qw.x, 0), q8_lane(qw.x, 1), q8_lane(qw.x, 2), q8_lane(qw.x, 3)) * d;
+            s_w[col_k4 + 1u][load_row] = vec4(q8_lane(qw.y, 0), q8_lane(qw.y, 1), q8_lane(qw.y, 2), q8_lane(qw.y, 3)) * d;
+        } else {
+            s_w[col_k4 + 0u][load_row] = vec4(0.0);
+            s_w[col_k4 + 1u][load_row] = vec4(0.0);
+        }
+
+        // Load 8 input floats (2 vec4s).
+        if (valid_m) {
+            uint xb = x_row_off + b * 32u + col_k4 * 4u;
+            s_x[col_k4 + 0u][load_row] = vec4(x_data[xb + 0u], x_data[xb + 1u], x_data[xb + 2u], x_data[xb + 3u]);
+            s_x[col_k4 + 1u][load_row] = vec4(x_data[xb + 4u], x_data[xb + 5u], x_data[xb + 6u], x_data[xb + 7u]);
+        } else {
+            s_x[col_k4 + 0u][load_row] = vec4(0.0);
+            s_x[col_k4 + 1u][load_row] = vec4(0.0);
+        }
+
+        barrier();
+
+        // Even compile-time trip count (8): Adreno odd-loop multi-accumulator safe.
+        for (uint k4 = 0u; k4 < 8u; ++k4) {
+            vec4 w0 = s_w[k4][n_local + 0u];
+            vec4 w1 = s_w[k4][n_local + 1u];
+            vec4 w2 = s_w[k4][n_local + 2u];
+            vec4 w3 = s_w[k4][n_local + 3u];
+            vec4 x0 = s_x[k4][m_local + 0u];
+            vec4 x1 = s_x[k4][m_local + 1u];
+            vec4 x2 = s_x[k4][m_local + 2u];
+            vec4 x3 = s_x[k4][m_local + 3u];
+            acc[0][0] += dot(w0, x0); acc[0][1] += dot(w0, x1); acc[0][2] += dot(w0, x2); acc[0][3] += dot(w0, x3);
+            acc[1][0] += dot(w1, x0); acc[1][1] += dot(w1, x1); acc[1][2] += dot(w1, x2); acc[1][3] += dot(w1, x3);
+            acc[2][0] += dot(w2, x0); acc[2][1] += dot(w2, x1); acc[2][2] += dot(w2, x2); acc[2][3] += dot(w2, x3);
+            acc[3][0] += dot(w3, x0); acc[3][1] += dot(w3, x1); acc[3][2] += dot(w3, x2); acc[3][3] += dot(w3, x3);
+        }
+
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool add_res  = (pc.flags & 2u) != 0u;
+
+    for (uint r = 0u; r < 4u; ++r) {
+        uint row = n_base + n_local + r;
+        if (row >= pc.N) continue;
+        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint tok = m_base + m_local + c;
+            if (tok >= pc.M) continue;
+            float val = acc[r][c] + bv;
+            uint idx = pc.out_off + tok * pc.N + row;
+            if (add_res) {
+                out_data[idx] += val * pc.alpha;
+            } else {
+                out_data[idx] = val;
+            }
+        }
+    }
+}

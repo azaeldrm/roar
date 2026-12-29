@@ -1,0 +1,6 @@
+# Search noise only (rg and similar tools read this file); git still tracks all of it.
+src/ordinary-words.ts
+package-lock.json
+bindings/flutter/roar_flutter/example/pubspec.lock
+hints-golden.json
+site/fonts/

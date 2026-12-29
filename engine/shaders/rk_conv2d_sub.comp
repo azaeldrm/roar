@@ -1,0 +1,99 @@
+#version 450
+#include "rk_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer InBuf  { float in_data[];  };
+layout(std430, binding = 1) readonly buffer WBuf   { float w_data[];   };
+layout(std430, binding = 2) readonly buffer BBuf   { float b_data[];   };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;       // 0 = standard, 1 = depthwise, 2 = pointwise 1x1
+    uint c_in;
+    uint h_in;
+    uint w_in;
+    uint c_out;
+    uint h_out;
+    uint w_out;
+    uint h_valid;
+    uint kh;
+    uint kw;
+    uint stride;
+    uint pad;
+    uint has_bias;
+    uint act_mode;   // 0 = none, 1 = silu, 2 = relu
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.c_out * pc.h_out * pc.w_out;
+    if (idx >= total) return;
+
+    uint hw_out = pc.h_out * pc.w_out;
+    uint oc = idx / hw_out;
+    uint rem = idx - oc * hw_out;
+    uint oh = rem / pc.w_out;
+    uint ow = rem - oh * pc.w_out;
+
+    if (oh >= pc.h_valid) {
+        out_data[idx] = 0.0;
+        return;
+    }
+
+    float acc = (pc.has_bias != 0u) ? b_data[oc] : 0.0;
+    uint hw_in = pc.h_in * pc.w_in;
+
+    if (pc.mode == 0u) {
+        int ih0 = int(oh * pc.stride) - int(pc.pad);
+        int iw0 = int(ow * pc.stride) - int(pc.pad);
+        uint k_hw = pc.kh * pc.kw;
+        uint w_oc = oc * pc.c_in * k_hw;
+        for (uint ic = 0u; ic < pc.c_in; ++ic) {
+            uint i_ic = ic * hw_in;
+            uint w_ic = w_oc + ic * k_hw;
+            for (uint ky = 0u; ky < pc.kh; ++ky) {
+                int ih = ih0 + int(ky);
+                if (ih < 0 || ih >= int(pc.h_in)) continue;
+                uint i_row = i_ic + uint(ih) * pc.w_in;
+                uint w_row = w_ic + ky * pc.kw;
+                for (uint kx = 0u; kx < pc.kw; ++kx) {
+                    int iw = iw0 + int(kx);
+                    if (iw < 0 || iw >= int(pc.w_in)) continue;
+                    acc += in_data[i_row + uint(iw)] * w_data[w_row + kx];
+                }
+            }
+        }
+    } else if (pc.mode == 1u) {
+        int ih0 = int(oh * pc.stride) - int(pc.pad);
+        int iw0 = int(ow * pc.stride) - int(pc.pad);
+        uint k_hw = pc.kh * pc.kw;
+        uint i_base = oc * hw_in;
+        uint w_base = oc * k_hw;
+        for (uint ky = 0u; ky < pc.kh; ++ky) {
+            int ih = ih0 + int(ky);
+            if (ih < 0 || ih >= int(pc.h_in)) continue;
+            uint i_row = i_base + uint(ih) * pc.w_in;
+            uint w_row = w_base + ky * pc.kw;
+            for (uint kx = 0u; kx < pc.kw; ++kx) {
+                int iw = iw0 + int(kx);
+                if (iw < 0 || iw >= int(pc.w_in)) continue;
+                acc += in_data[i_row + uint(iw)] * w_data[w_row + kx];
+            }
+        }
+    } else {
+        // Pointwise 1x1 conv2d: w_data[oc, ic]
+        uint spatial = oh * pc.w_out + ow;
+        uint w_base = oc * pc.c_in;
+        for (uint ic = 0u; ic < pc.c_in; ++ic) {
+            acc += in_data[ic * hw_in + spatial] * w_data[w_base + ic];
+        }
+    }
+
+    if (pc.act_mode == 1u) {
+        acc = rk_silu(acc);
+    } else if (pc.act_mode == 2u) {
+        acc = max(acc, 0.0);
+    }
+    out_data[idx] = acc;
+}

@@ -1,0 +1,431 @@
+//! `ParakeetDspModel`: Hexagon DSP FastConformer encoder + pure-Rust CPU LSTM/TDT decoder.
+
+use std::time::Instant;
+
+use roar_core::audio::{drop_padding_frame, read_mel_config, Mel, MelFrontend, MelPad};
+use roar_core::gguf::GgufFile;
+use roar_core::text::{build_for_vocabulary, PhraseBoost, Tokenizer};
+use roar_core::{
+    BackendKind, DetailCode, ModelCapabilities, RoarError, RoarResult, RunOptions, SpeechModel,
+    Timings, TranscribeOutput,
+};
+use roar_cpu::parakeet::decoder::decode_tdt_greedy;
+use roar_cpu::parakeet::encoder::{run_vad_block, EncoderState};
+use roar_cpu::parakeet::longform::{fits_one_segment, pause_segments, speech_regions, LongformParams};
+use roar_cpu::parakeet::normalize_transcript_whitespace;
+use roar_cpu::parakeet::weights::{read_hparams, HParams, ParakeetWeights};
+use roar_cpu::pool::CpuPool;
+
+use crate::fastrpc::{read_hmx_flags_env, read_udma_mode_env, DspSlab, DspTransport};
+use crate::wire::{RoarDspInitIn, RoarParakeetModelDesc};
+
+use super::pack::{
+    compute_parakeet_session_slab_bytes, max_parakeet_enc_frames, pack_parakeet_weights,
+};
+use super::session::run_parakeet_dsp_encode;
+
+const PHRASE_BOOST_SCORE: f32 = 3.0;
+const REQ_VTCM_BYTES: u32 = 8 * 1024 * 1024;
+const REQ_DSP_THREADS: u32 = 4;
+
+fn is_lang_tag_piece(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() < 7 || b[0] != b'<' || b[b.len() - 1] != b'>' {
+        return false;
+    }
+    let end = b.len() - 1;
+    let mut i = 1usize;
+    let lang0 = i;
+    while i < end && b[i].is_ascii_lowercase() {
+        i += 1;
+    }
+    let lang_len = i - lang0;
+    if !(2..=3).contains(&lang_len) || i >= end || b[i] != b'-' {
+        return false;
+    }
+    i += 1;
+    let reg0 = i;
+    while i < end && b[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let reg_len = i - reg0;
+    (2..=4).contains(&reg_len) && i == end
+}
+
+fn is_strippable_special(tok: &Tokenizer, id: i32) -> bool {
+    tok.is_special(id) || is_lang_tag_piece(tok.piece(id))
+}
+
+/// Parakeet TDT model with Hexagon DSP FastConformer encoder and pure-Rust CPU LSTM/TDT decoder.
+///
+/// **CRITICAL DROP ORDER:** All slab fields (`_weight_slabs`, `session_slab`, `mel_slab`,
+/// `enc_out_slab`, `dump_slab`) are declared **before** `transport` so Rust drops and unmaps
+/// every slab while the FastRPC handle is still open.
+pub struct ParakeetDspModel {
+    gguf: Option<GgufFile>,
+    hp: HParams,
+    mel: MelFrontend,
+    tokenizer: Tokenizer,
+    pool: CpuPool,
+    cpu_weights: ParakeetWeights,
+    desc: RoarParakeetModelDesc,
+    mel_buf: Mel,
+    enc_buf: Vec<f32>,
+    enc_state: EncoderState,
+
+    // Slabs MUST be declared before `transport` for strict unmap-before-close drop order!
+    _weight_slabs: Vec<Box<dyn DspSlab>>,
+    session_slab: Box<dyn DspSlab>,
+    mel_slab: Option<Box<dyn DspSlab>>,
+    enc_out_slab: Option<Box<dyn DspSlab>>,
+    dump_slab: Option<Box<dyn DspSlab>>,
+
+    transport: Box<dyn DspTransport>,
+}
+
+impl Drop for ParakeetDspModel {
+    fn drop(&mut self) {
+        self.transport.shutdown_dsp();
+    }
+}
+
+impl ParakeetDspModel {
+    pub fn load(
+        gguf: GgufFile,
+        transport: Box<dyn DspTransport>,
+        threads: usize,
+    ) -> RoarResult<Self> {
+        let hp = read_hparams(&gguf)?;
+        let mut mel_cfg = read_mel_config(&gguf)?;
+        mel_cfg.pad = MelPad::Zero;
+        let mel = MelFrontend::new(mel_cfg)?;
+        let tokenizer = Tokenizer::from_meta(&gguf)?;
+        let cpu_weights = ParakeetWeights::load(&gguf, &hp)?;
+        let pool = CpuPool::new(threads);
+
+        let _probe = transport.probe()?;
+        let init_req = RoarDspInitIn {
+            req_threads: REQ_DSP_THREADS,
+            req_vtcm_bytes: REQ_VTCM_BYTES,
+            udma_mode: read_udma_mode_env(),
+            hmx_flags: read_hmx_flags_env(),
+            reserved: [0; 4],
+        };
+        let init_out = transport.init_dsp(&init_req)?;
+        if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "roar-hexagon parakeet init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={}",
+                transport.dsp_arch(),
+                init_out.vtcm_bytes,
+                init_out.n_threads,
+                init_out.udma_ok,
+                init_out.hmx_ok,
+            );
+        }
+
+        let packed = match pack_parakeet_weights(&gguf, &hp, transport.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                transport.shutdown_dsp();
+                return Err(e);
+            }
+        };
+
+        let max_enc_frames = max_parakeet_enc_frames(&hp);
+        let max_mel_frames = max_enc_frames * 8 + 16;
+        let session_bytes = compute_parakeet_session_slab_bytes(&hp, max_enc_frames, max_mel_frames);
+        let session_slab = match transport.alloc_slab(session_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(packed);
+                transport.shutdown_dsp();
+                return Err(e);
+            }
+        };
+        let session_va = session_slab.dsp_va();
+        if session_va == 0 {
+            drop(session_slab);
+            drop(packed);
+            transport.shutdown_dsp();
+            return Err(RoarError::backend(
+                "parakeet hexagon: session slab has null DSP VA",
+            ));
+        }
+
+        let mut desc = packed.desc;
+        desc.session_slab_va = session_va;
+        desc.session_slab_bytes = session_slab.len() as u32;
+
+        // Keep GGUF mmap only when the model has a VAD head (needed by long-form `run_vad_block`).
+        let gguf = if hp.has_vad_head { Some(gguf) } else { None };
+
+        Ok(Self {
+            gguf,
+            hp,
+            mel,
+            tokenizer,
+            pool,
+            cpu_weights,
+            desc,
+            mel_buf: Mel::default(),
+            enc_buf: Vec::new(),
+            enc_state: EncoderState::default(),
+            _weight_slabs: packed.slabs,
+            session_slab,
+            mel_slab: None,
+            enc_out_slab: None,
+            dump_slab: None,
+            transport,
+        })
+    }
+
+    fn validate_language(&self, language: Option<&str>) -> RoarResult<()> {
+        let Some(lang) = language.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if !self.hp.languages.is_empty() && !self.hp.languages.iter().any(|l| l == lang) {
+            return Err(RoarError::unsupported_language(format!(
+                "unsupported language '{lang}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_session_capacity(&mut self, n_mel_frames: usize) -> RoarResult<()> {
+        let t_full = HParams::subsampling_stage_out(HParams::subsampling_stage_out(
+            HParams::subsampling_stage_out(n_mel_frames),
+        ));
+        if t_full <= self.desc.max_enc_frames as usize {
+            return Ok(());
+        }
+        let new_max_enc = (t_full + 31) & !31;
+        let new_bytes =
+            compute_parakeet_session_slab_bytes(&self.hp, new_max_enc, n_mel_frames + 16);
+        let new_slab = self.transport.alloc_slab(new_bytes)?;
+        let new_va = new_slab.dsp_va();
+        if new_va == 0 {
+            return Err(RoarError::backend(
+                "parakeet hexagon: resized session slab has null DSP VA",
+            ));
+        }
+        self.desc.max_enc_frames = new_max_enc as u32;
+        self.desc.session_slab_va = new_va;
+        self.desc.session_slab_bytes = new_slab.len() as u32;
+        self.session_slab = new_slab;
+        Ok(())
+    }
+
+    fn run_one_shot(
+        &mut self,
+        samples: &[f32],
+        boost: Option<&PhraseBoost>,
+        opts: &mut RunOptions<'_>,
+        timings: &mut Timings,
+    ) -> RoarResult<(String, Vec<i32>)> {
+        let t_mel0 = Instant::now();
+        self.mel
+            .compute_into(samples, self.pool.num_threads(), &mut self.mel_buf)?;
+        timings.mel_ms += t_mel0.elapsed().as_secs_f64() * 1000.0;
+
+        if !self.hp.kestrel_length_masking {
+            drop_padding_frame(&mut self.mel_buf, samples.len(), self.hp.fe_hop_length);
+        }
+        let n_mels = self.mel_buf.n_mels;
+        let n_frames = self.mel_buf.n_frames;
+
+        if let Some(obs) = opts.observer.as_deref_mut() {
+            obs.observe("mel", &[n_mels, n_frames], &self.mel_buf.data);
+        }
+
+        self.ensure_session_capacity(n_frames)?;
+
+        let (enc_res, enc_ms) = run_parakeet_dsp_encode(
+            self.transport.as_ref(),
+            &self.desc,
+            &self.hp,
+            &self.mel_buf.data,
+            n_frames,
+            samples.len(),
+            &mut self.mel_slab,
+            &mut self.enc_out_slab,
+            &mut self.dump_slab,
+            &mut self.enc_buf,
+            opts.observer.as_deref_mut(),
+        )?;
+        timings.encode_ms += enc_ms;
+
+        if opts.cancel.is_cancelled() {
+            return Err(RoarError::cancelled());
+        }
+
+        let t_valid = enc_res.t_valid as usize;
+        let t_dec0 = Instant::now();
+        let raw_tokens = decode_tdt_greedy(
+            &self.pool,
+            &self.hp,
+            &self.cpu_weights.predictor,
+            &self.cpu_weights.joint,
+            &self.enc_buf[..t_valid * self.hp.enc_d_model],
+            t_valid,
+            boost,
+            opts.cancel,
+            opts.observer.as_deref_mut(),
+        )?;
+        timings.decode_ms += t_dec0.elapsed().as_secs_f64() * 1000.0;
+
+        let filtered: Vec<i32> = raw_tokens
+            .iter()
+            .map(|t| t.id)
+            .filter(|&id| !is_strippable_special(&self.tokenizer, id))
+            .collect();
+        let text = if filtered.is_empty() {
+            String::new()
+        } else {
+            normalize_transcript_whitespace(&self.tokenizer.decode(&filtered))
+        };
+        Ok((text, filtered))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts_for_test(
+        hp: HParams,
+        mel: MelFrontend,
+        tokenizer: Tokenizer,
+        cpu_weights: ParakeetWeights,
+        desc: RoarParakeetModelDesc,
+        weight_slabs: Vec<Box<dyn DspSlab>>,
+        session_slab: Box<dyn DspSlab>,
+        transport: Box<dyn DspTransport>,
+    ) -> Self {
+        Self {
+            gguf: None,
+            hp,
+            mel,
+            tokenizer,
+            pool: CpuPool::new(1),
+            cpu_weights,
+            desc,
+            mel_buf: Mel::default(),
+            enc_buf: Vec::new(),
+            enc_state: EncoderState::default(),
+            _weight_slabs: weight_slabs,
+            session_slab,
+            mel_slab: None,
+            enc_out_slab: None,
+            dump_slab: None,
+            transport,
+        }
+    }
+}
+
+impl SpeechModel for ParakeetDspModel {
+    fn arch_name(&self) -> &str {
+        "parakeet"
+    }
+
+    fn backend(&self) -> BackendKind {
+        BackendKind::Hexagon
+    }
+
+    fn decoder_backend(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            supports_vocabulary: true,
+            supports_prompt: false,
+            supports_lang_detect: self.hp.supports_lang_detect,
+            is_whisper: false,
+        }
+    }
+
+    fn transcribe(
+        &mut self,
+        samples: &[f32],
+        opts: &mut RunOptions<'_>,
+    ) -> RoarResult<TranscribeOutput> {
+        let t_total0 = Instant::now();
+        if samples.is_empty() {
+            return Err(RoarError::invalid_arg("empty audio"));
+        }
+        if opts.cancel.is_cancelled() {
+            return Err(RoarError::cancelled());
+        }
+        self.validate_language(opts.language)?;
+
+        let boost = if opts.vocabulary.is_empty() {
+            None
+        } else {
+            let b = build_for_vocabulary(&self.tokenizer, opts.vocabulary, PHRASE_BOOST_SCORE);
+            if b.is_empty() { None } else { Some(b) }
+        };
+
+        let mut timings = Timings::default();
+        let lp = LongformParams::from_hparams(&self.hp);
+        let needs_longform = self.hp.has_vad_head && !fits_one_segment(samples.len(), &lp);
+
+        let (text, all_tokens) = if needs_longform {
+            let t_vad0 = Instant::now();
+            let rate = lp.sample_rate as f64;
+            let gguf = self
+                .gguf
+                .as_ref()
+                .ok_or_else(|| RoarError::backend("parakeet hexagon: missing GGUF for VAD"))?;
+            let segments = pause_segments(samples.len(), &lp, |start, len| {
+                let dur = len as f64 / rate;
+                if len < lp.min_feature_samples {
+                    return Ok(vec![(0.0, dur)]);
+                }
+                if opts.cancel.is_cancelled() {
+                    return Err(RoarError::cancelled());
+                }
+                let block = &samples[start..start + len];
+                self.mel
+                    .compute_into(block, self.pool.num_threads(), &mut self.mel_buf)?;
+                let probs = run_vad_block(
+                    gguf,
+                    &self.pool,
+                    &self.hp,
+                    &self.cpu_weights,
+                    &self.mel_buf.data,
+                    self.mel_buf.n_frames,
+                    len,
+                    &mut self.enc_state,
+                )?;
+                Ok(speech_regions(&probs, &lp)
+                    .into_iter()
+                    .map(|(s, e)| (s, e.min(dur)))
+                    .collect())
+            })?;
+            timings.encode_ms += t_vad0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut texts = Vec::new();
+            let mut toks = Vec::new();
+            for seg in segments {
+                if opts.cancel.is_cancelled() {
+                    return Err(RoarError::cancelled());
+                }
+                let chunk = &samples[seg.start..seg.start + seg.n_samples];
+                let (t, ids) = self.run_one_shot(chunk, boost.as_ref(), opts, &mut timings)?;
+                if !t.is_empty() {
+                    texts.push(t);
+                }
+                toks.extend_from_slice(&ids);
+            }
+            (texts.join(" "), toks)
+        } else {
+            self.run_one_shot(samples, boost.as_ref(), opts, &mut timings)?
+        };
+
+        timings.total_ms = t_total0.elapsed().as_secs_f64() * 1000.0;
+        Ok(TranscribeOutput {
+            text,
+            language: opts.language.filter(|s| !s.is_empty()).map(str::to_string),
+            detail: DetailCode::Ok,
+            timings,
+            token_ids: all_tokens,
+        })
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "roar-abi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "roar"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "roar-cli"
+path = "src/bin/roar_cli.rs"
+
+[features]
+default = []
+jni = []
+hexagon = ["dep:roar-hexagon"]
+vulkan = ["dep:roar-vulkan"]
+
+[dependencies]
+roar-core = { path = "../roar-core" }
+roar-cpu = { path = "../roar-cpu" }
+roar-hexagon = { path = "../roar-hexagon", optional = true }
+roar-vulkan = { path = "../roar-vulkan", optional = true }
+
+[lints]
+workspace = true

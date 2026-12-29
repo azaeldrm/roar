@@ -1,0 +1,143 @@
+#version 450
+
+// Bidirectional encoder FlashAttention (online softmax, FP32, arbitrary head_dim <= 256).
+// 1 WG per (q_pos, head) => <= 1 head/WG (Adreno safe).
+// Running acc lives in LDS across barriers (Adreno vec4-across-barrier safe).
+// Vectorized vec4 loads (when head_dim % 4 == 0) + parallel max/exp/sum (no tid==0 loop).
+// Zero subgroup ops (wave16/32/64 & Adreno/Mali safe).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer QBuf   { float q_data[];   };
+layout(std430, binding = 1) readonly buffer KBuf   { float k_data[];   };
+layout(std430, binding = 2) readonly buffer VBuf   { float v_data[];   };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint t_q;
+    uint t_kv;
+    uint n_heads;
+    uint head_dim;
+    float scale;
+} pc;
+
+shared float s_q[256];
+shared float s_acc[256];
+shared float s_part[16][4];
+shared float s_score[16];
+shared float s_rm[16];
+shared float s_rl[16];
+shared float s_p[16];
+shared float s_m;
+shared float s_l;
+shared float s_corr;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint total = pc.t_q * pc.n_heads;
+    if (idx >= total) return;
+
+    uint h = idx / pc.t_q;
+    uint qi = idx - h * pc.t_q;
+    uint hd = pc.head_dim;
+    uint row_stride = pc.n_heads * hd;
+    uint h_off = h * hd;
+    uint q_base = qi * row_stride + h_off;
+    bool vec_ok = ((hd & 3u) == 0u);
+    uint hd4 = hd >> 2;
+
+    for (uint d = tid; d < hd; d += 64u) {
+        s_q[d] = q_data[q_base + d];
+        s_acc[d] = 0.0;
+    }
+    if (tid == 0u) {
+        s_m = -3.402823466e+38;
+        s_l = 0.0;
+        s_corr = 0.0;
+    }
+    barrier();
+
+    uint g = tid >> 2;    // 0..15 (key slot inside tile)
+    uint lane = tid & 3u; // 0..3
+
+    for (uint k0 = 0u; k0 < pc.t_kv; k0 += 16u) {
+        uint count = min(16u, pc.t_kv - k0);
+        uint ki = k0 + g;
+        float partial = 0.0;
+        if (ki < pc.t_kv) {
+            uint k_base = ki * row_stride + h_off;
+            if (vec_ok) {
+                for (uint d4 = lane; d4 < hd4; d4 += 4u) {
+                    uint d = d4 * 4u;
+                    vec4 qv = vec4(s_q[d], s_q[d + 1u], s_q[d + 2u], s_q[d + 3u]);
+                    vec4 kv = vec4(k_data[k_base + d], k_data[k_base + d + 1u], k_data[k_base + d + 2u], k_data[k_base + d + 3u]);
+                    partial += dot(qv, kv);
+                }
+            } else {
+                for (uint d = lane; d < hd; d += 4u) {
+                    partial = fma(s_q[d], k_data[k_base + d], partial);
+                }
+            }
+        }
+        s_part[g][lane] = partial;
+        barrier();
+
+        if (tid < 16u) {
+            float sc = -3.402823466e+38;
+            if (tid < count) {
+                sc = (s_part[tid][0] + s_part[tid][1] + s_part[tid][2] + s_part[tid][3]) * pc.scale;
+            }
+            s_score[tid] = sc;
+            s_rm[tid] = sc;
+        }
+        barrier();
+
+        // Parallel max over 16 lanes.
+        if (tid < 8u) s_rm[tid] = max(s_rm[tid], s_rm[tid + 8u]);
+        barrier();
+        if (tid < 4u) s_rm[tid] = max(s_rm[tid], s_rm[tid + 4u]);
+        barrier();
+
+        float tile_m = max(max(s_rm[0], s_rm[1]), max(s_rm[2], s_rm[3]));
+        float old_m = s_m;
+        float old_l = s_l;
+        float new_m = max(old_m, tile_m);
+        float corr = (old_l == 0.0) ? 0.0 : exp(old_m - new_m);
+
+        // Parallel exp over 16 lanes! (Separate s_rl avoids WAR hazard with s_rm.)
+        if (tid < 16u) {
+            float pv = (tid < count) ? exp(s_score[tid] - new_m) : 0.0;
+            s_p[tid] = pv;
+            s_rl[tid] = pv;
+        }
+        barrier();
+
+        if (tid < 8u) s_rl[tid] += s_rl[tid + 8u];
+        barrier();
+        if (tid < 4u) s_rl[tid] += s_rl[tid + 4u];
+        barrier();
+
+        if (tid == 0u) {
+            float tile_l = (s_rl[0] + s_rl[1]) + (s_rl[2] + s_rl[3]);
+            s_corr = corr;
+            s_l = old_l * corr + tile_l;
+            s_m = new_m;
+        }
+        barrier();
+
+        float c_val = s_corr;
+        for (uint d = tid; d < hd; d += 64u) {
+            float a = s_acc[d] * c_val;
+            for (uint j = 0u; j < count; ++j) {
+                a = fma(s_p[j], v_data[(k0 + j) * row_stride + h_off + d], a);
+            }
+            s_acc[d] = a;
+        }
+        barrier();
+    }
+
+    float inv_l = (s_l > 0.0) ? (1.0 / s_l) : 0.0;
+    for (uint d = tid; d < hd; d += 64u) {
+        out_data[q_base + d] = s_acc[d] * inv_l;
+    }
+}

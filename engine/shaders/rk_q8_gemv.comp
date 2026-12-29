@@ -1,0 +1,117 @@
+#version 450
+#include "rk_common.glsl"
+
+// Single-token planar-SoA Q8_0 GEMV (decoder step).
+// 2 rows per WG, 32 lanes per row (0% divergence on K=768/1024/3072/4096/5120!),
+// vectorized uvec4 qs loads (2 uvec4 = 1 exact Q8_0 block).
+// Zero subgroup ops; separate s_part and s_red to avoid Adreno R/W races.
+// Integer-decoded FP16 scales (Adreno subnormal FTZ safe).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
+layout(std430, binding = 1) readonly buffer QsBuf  { uvec4 qs_v4[];   };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];  };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];  };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;  // multiple of 32 (8 uvec4)
+    uint row_sc_words;
+    uint x_off;
+    uint out_off;
+    uint qs_word_off;   // multiple of 32 (8 uvec4)
+    uint sc_word_off;
+    uint b_off;
+    uint flags;         // bit0 = has_bias, bit1 = add_residual (out += alpha * y)
+    float alpha;
+} pc;
+
+shared float s_part[2][32];
+shared float s_red[2][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r_local = tid >> 5;   // 0 or 1
+    uint lane = tid & 31u;     // 0..31
+
+    uint row = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 2u + r_local;
+    float sum = 0.0;
+
+    if (row < pc.N) {
+        uint n_blocks = pc.K >> 5;
+        uint qs_v4_row = (pc.qs_word_off + row * pc.row_qs_words) >> 2;
+        uint sc_row_off = pc.sc_word_off + row * pc.row_sc_words;
+
+        for (uint b = lane; b < n_blocks; b += 32u) {
+            uint sc_word = sc_data[sc_row_off + (b >> 1)];
+            float d = ((b & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+            uvec4 q0 = qs_v4[qs_v4_row + b * 2u + 0u];
+            uvec4 q1 = qs_v4[qs_v4_row + b * 2u + 1u];
+            uint xb = pc.x_off + b * 32u;
+
+            float bsum = 0.0;
+            bsum = fma(q8_lane(q0.x, 0), x_data[xb +  0u], bsum);
+            bsum = fma(q8_lane(q0.x, 1), x_data[xb +  1u], bsum);
+            bsum = fma(q8_lane(q0.x, 2), x_data[xb +  2u], bsum);
+            bsum = fma(q8_lane(q0.x, 3), x_data[xb +  3u], bsum);
+            bsum = fma(q8_lane(q0.y, 0), x_data[xb +  4u], bsum);
+            bsum = fma(q8_lane(q0.y, 1), x_data[xb +  5u], bsum);
+            bsum = fma(q8_lane(q0.y, 2), x_data[xb +  6u], bsum);
+            bsum = fma(q8_lane(q0.y, 3), x_data[xb +  7u], bsum);
+            bsum = fma(q8_lane(q0.z, 0), x_data[xb +  8u], bsum);
+            bsum = fma(q8_lane(q0.z, 1), x_data[xb +  9u], bsum);
+            bsum = fma(q8_lane(q0.z, 2), x_data[xb + 10u], bsum);
+            bsum = fma(q8_lane(q0.z, 3), x_data[xb + 11u], bsum);
+            bsum = fma(q8_lane(q0.w, 0), x_data[xb + 12u], bsum);
+            bsum = fma(q8_lane(q0.w, 1), x_data[xb + 13u], bsum);
+            bsum = fma(q8_lane(q0.w, 2), x_data[xb + 14u], bsum);
+            bsum = fma(q8_lane(q0.w, 3), x_data[xb + 15u], bsum);
+
+            bsum = fma(q8_lane(q1.x, 0), x_data[xb + 16u], bsum);
+            bsum = fma(q8_lane(q1.x, 1), x_data[xb + 17u], bsum);
+            bsum = fma(q8_lane(q1.x, 2), x_data[xb + 18u], bsum);
+            bsum = fma(q8_lane(q1.x, 3), x_data[xb + 19u], bsum);
+            bsum = fma(q8_lane(q1.y, 0), x_data[xb + 20u], bsum);
+            bsum = fma(q8_lane(q1.y, 1), x_data[xb + 21u], bsum);
+            bsum = fma(q8_lane(q1.y, 2), x_data[xb + 22u], bsum);
+            bsum = fma(q8_lane(q1.y, 3), x_data[xb + 23u], bsum);
+            bsum = fma(q8_lane(q1.z, 0), x_data[xb + 24u], bsum);
+            bsum = fma(q8_lane(q1.z, 1), x_data[xb + 25u], bsum);
+            bsum = fma(q8_lane(q1.z, 2), x_data[xb + 26u], bsum);
+            bsum = fma(q8_lane(q1.z, 3), x_data[xb + 27u], bsum);
+            bsum = fma(q8_lane(q1.w, 0), x_data[xb + 28u], bsum);
+            bsum = fma(q8_lane(q1.w, 1), x_data[xb + 29u], bsum);
+            bsum = fma(q8_lane(q1.w, 2), x_data[xb + 30u], bsum);
+            bsum = fma(q8_lane(q1.w, 3), x_data[xb + 31u], bsum);
+
+            sum = fma(bsum, d, sum);
+        }
+    }
+
+    s_part[r_local][lane] = sum;
+    barrier();
+    s_red[r_local][lane] = s_part[r_local][lane];
+    barrier();
+    if (lane < 16u) s_red[r_local][lane] += s_red[r_local][lane + 16u];
+    barrier();
+    if (lane < 8u) s_red[r_local][lane] += s_red[r_local][lane + 8u];
+    barrier();
+    if (lane < 4u) s_red[r_local][lane] += s_red[r_local][lane + 4u];
+    barrier();
+
+    if (lane == 0u && row < pc.N) {
+        float val = (s_red[r_local][0] + s_red[r_local][1]) + (s_red[r_local][2] + s_red[r_local][3]);
+        if ((pc.flags & 1u) != 0u) {
+            val += b_data[pc.b_off + row];
+        }
+        uint idx = pc.out_off + row;
+        if ((pc.flags & 2u) != 0u) {
+            out_data[idx] += val * pc.alpha;
+        } else {
+            out_data[idx] = val;
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+    global:
+        roar_dsp_skel_handle_invoke;
+    local:
+        *;
+};

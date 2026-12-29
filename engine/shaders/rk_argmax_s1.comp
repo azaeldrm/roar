@@ -1,0 +1,57 @@
+#version 450
+
+// Stage 1 parallel vocab argmax with first-index-wins tie-breaking.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[];     };
+layout(std430, binding = 1) writeonly buffer PartVal  { float part_val[];   };
+layout(std430, binding = 2) writeonly buffer PartIdx  { uint part_idx[];    };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint off_logits;
+} pc;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint n_wg = gl_NumWorkGroups.x;
+    uint stride = n_wg * 256u;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = wg * 256u + tid; i < pc.n; i += stride) {
+        float v = logits[pc.off_logits + i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            float cv = s_val[tid];
+            uint ci = s_idx[tid];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        part_val[wg] = s_val[0];
+        part_idx[wg] = s_idx[0];
+    }
+}
