@@ -1,0 +1,682 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
+
+// Shared Android native build, prebuilt staging, version, and attribution configuration applied by both
+// android-core/build.gradle and android/build.gradle.
+// Resolve every path from this script's own location, never the consumer's rootProject.
+def roarAndroidCoreDir = buildscript.sourceFile.parentFile.parentFile
+def roarRepoRoot = roarAndroidCoreDir.parentFile
+def roarEngineDir = new File(roarRepoRoot, "engine")
+def roarCargoManifestFile = new File(roarEngineDir, "Cargo.toml")
+def roarDspBuildScript = new File(roarEngineDir, "dsp/roar_dsp/build_dsp.sh")
+def roarProguardFile = new File(roarAndroidCoreDir, "consumer-rules.pro")
+def roarToolchainScriptFile = new File(roarRepoRoot, "scripts/build-hexagon-toolchain.sh")
+def roarBundledPrebuiltDir = new File(roarAndroidCoreDir, "prebuilt")
+
+def roarGitCommonRoot = roarRepoRoot
+try {
+  def proc = ["git", "-C", roarRepoRoot.absolutePath, "rev-parse", "--git-common-dir"].execute()
+  def out = proc.inputStream.getText("UTF-8").trim()
+  if (proc.waitFor() == 0 && out) {
+    def commonDir = new File(out)
+    if (!commonDir.isAbsolute()) {
+      commonDir = new File(roarRepoRoot, out)
+    }
+    def parent = commonDir.canonicalFile.parentFile
+    if (parent != null && parent.isDirectory()) {
+      roarGitCommonRoot = parent
+    }
+  }
+} catch (Throwable ignored) {
+  // Not a git checkout (e.g. packaged source tarball); stick with roarRepoRoot.
+}
+
+def roarDspArches = ["v73", "v75", "v79"]
+def roarDspNames = roarDspArches.collect { "libroar_dsp_skel_${it}.so" }
+
+// Single version source: read ../package.json next to the applying module, overridable via -ProarVersion.
+// Strip at most one leading 'v' (e.g. git tag v0.2.0 -> 0.2.0) and validate semver.
+def roarVersionProp = (providers.gradleProperty("roarVersion").orNull ?: "").trim()
+def roarRawVersion = roarVersionProp
+if (!roarRawVersion) {
+  def pkgFile = new File(project.projectDir.parentFile, "package.json")
+  if (!pkgFile.isFile()) {
+    pkgFile = new File(roarRepoRoot, "package.json")
+  }
+  if (!pkgFile.isFile()) {
+    throw new GradleException("roar: cannot determine version; missing ${pkgFile.absolutePath} and -ProarVersion was not set.")
+  }
+  def parsedPkg = new JsonSlurper().parse(pkgFile)
+  roarRawVersion = (parsedPkg?.version ?: "").toString().trim()
+}
+def roarVersion = roarRawVersion.startsWith("v") ? roarRawVersion.substring(1) : roarRawVersion
+if (!(roarVersion ==~ /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/)) {
+  throw new GradleException("roar: invalid version '${roarRawVersion}' (expected valid semver, optional single leading 'v').")
+}
+
+group = "dev.azaeldrm.roar"
+version = roarVersion
+ext.roarVersion = roarVersion
+
+// Stages LICENSE, NOTICE, and LICENSES.md under META-INF/roar/ inside Java resources so Android packaging
+// preserves attribution inside both AAR classes.jar and consumer APKs (Android strips top-level META-INF/LICENSE).
+abstract class StageRoarAttributionTask extends DefaultTask {
+  @InputFile abstract RegularFileProperty getLicenseFile()
+  @InputFile abstract RegularFileProperty getNoticeFile()
+  @InputFile abstract RegularFileProperty getLicensesMdFile()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def metaDir = new File(outRoot, "META-INF/roar")
+    metaDir.mkdirs()
+    [licenseFile, noticeFile, licensesMdFile].each { prop ->
+      def src = prop.get().asFile
+      if (!src.isFile()) {
+        throw new GradleException("roar: missing attribution file ${src.absolutePath}")
+      }
+      Files.copy(src.toPath(), new File(metaDir, src.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+}
+
+// Fails fast before Hexagon DSP builds when Hexagon is enabled for arm64-v8a and the upstream LLVM toolchain is missing.
+// Kept as an execution-time task so Gradle sync, x86_64-only builds, and JVM-only tasks never fail.
+abstract class CheckHexagonToolchainTask extends DefaultTask {
+  @Input abstract Property<String> getToolchainRoot()
+  @Input abstract Property<String> getSetupScript()
+
+  @TaskAction
+  void check() {
+    def rootDir = new File(toolchainRoot.get())
+    def binDir = new File(rootDir, "bin")
+    def missing = ["clang", "ld.lld", "llvm-mc"].findAll { !new File(binDir, it).canExecute() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: Hexagon LLVM toolchain not found at ${rootDir.absolutePath} " +
+        "(missing ${missing.collect { 'bin/' + it }.join(', ')}).\n" +
+        "Build it once with:\n  ${setupScript.get()}\n" +
+        "Or opt out of Hexagon (CPU + Vulkan only) with -ProarHexagon=false."
+      )
+    }
+  }
+}
+
+// Builds unified pure-Rust libroar.so for each active ABI using Cargo + Android NDK clang/llvm-strip/glslc.
+abstract class BuildRustAndroidLibsTask extends DefaultTask {
+  @InputFile abstract RegularFileProperty getCargoManifest()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @Input abstract Property<String> getRepoRoot()
+  @Input abstract Property<String> getGitCommonRoot()
+  @Input abstract Property<String> getProjectRootDir()
+  @Input abstract ListProperty<String> getActiveAbis()
+  @Input abstract Property<Boolean> getIncludeHexagon()
+  @Input abstract Property<Boolean> getReleaseBuild()
+  @Input abstract Property<String> getNdkVersion()
+  @Input @Optional abstract Property<String> getConfiguredNdkDir()
+  @Internal abstract DirectoryProperty getCargoTargetDir()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  private static File resolveCargo() {
+    def pathEnv = System.getenv("PATH") ?: ""
+    def exe = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? "cargo.exe" : "cargo"
+    for (dir in pathEnv.split(File.pathSeparator)) {
+      if (!dir) continue
+      def cand = new File(dir, exe)
+      if (cand.canExecute()) return cand
+    }
+    def homeCargo = new File(System.getProperty("user.home"), ".cargo/bin/${exe}")
+    if (homeCargo.canExecute()) return homeCargo
+    throw new GradleException("roar: cargo not found on PATH or at ${homeCargo.absolutePath}. Install Rust via https://rustup.rs/.")
+  }
+
+  private static File readLocalPropertiesSdkDir(File rootDir) {
+    def f = new File(rootDir, "local.properties")
+    if (!f.isFile()) return null
+    def props = new Properties()
+    f.withInputStream { props.load(it) }
+    def raw = (props.getProperty("sdk.dir") ?: "").trim()
+    if (!raw) return null
+    def sdk = new File(raw)
+    return sdk.isDirectory() ? sdk : null
+  }
+
+  private File resolveNdkDir() {
+    def configured = configuredNdkDir.orNull?.trim()
+    if (configured) {
+      def f = new File(configured)
+      if (f.isDirectory()) return f
+    }
+    def envNdk = (System.getenv("ANDROID_NDK_HOME") ?: System.getenv("ANDROID_NDK_ROOT") ?: "").trim()
+    if (envNdk) {
+      def f = new File(envNdk)
+      if (f.isDirectory()) return f
+    }
+    def wantVer = ndkVersion.get().trim()
+    List<File> sdkCandidates = []
+    [System.getenv("ANDROID_HOME"), System.getenv("ANDROID_SDK_ROOT")].each { spec ->
+      if (spec?.trim()) sdkCandidates.add(new File(spec.trim()))
+    }
+    def localSdk = readLocalPropertiesSdkDir(new File(projectRootDir.get()))
+    if (localSdk != null) sdkCandidates.add(localSdk)
+    def repoLocalSdk = readLocalPropertiesSdkDir(new File(repoRoot.get()))
+    if (repoLocalSdk != null) sdkCandidates.add(repoLocalSdk)
+    sdkCandidates.add(new File(System.getProperty("user.home"), "Android/Sdk"))
+
+    for (sdk in sdkCandidates) {
+      def cand = new File(sdk, "ndk/${wantVer}")
+      if (cand.isDirectory()) return cand
+    }
+    for (sdk in sdkCandidates) {
+      def ndkRoot = new File(sdk, "ndk")
+      if (!ndkRoot.isDirectory()) continue
+      def versions = ndkRoot.listFiles()?.findAll { it.isDirectory() }?.sort { a, b -> b.name <=> a.name } ?: []
+      if (!versions.isEmpty()) return versions[0]
+    }
+    throw new GradleException(
+      "roar: Android NDK ${wantVer} not found. Set ANDROID_NDK_HOME or install NDK ${wantVer} under ANDROID_HOME/ndk/."
+    )
+  }
+
+  static String detectHostTag(File prebuiltRoot) {
+    def os = System.getProperty("os.name").toLowerCase(Locale.ROOT)
+    def arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT)
+    List<String> candidates
+    if (os.contains("mac") || os.contains("darwin")) {
+      candidates = (arch == "aarch64" || arch == "arm64")
+        ? ["darwin-arm64", "darwin-x86_64"]
+        : ["darwin-x86_64", "darwin-arm64"]
+    } else if (os.contains("win")) {
+      candidates = ["windows-x86_64"]
+    } else {
+      candidates = ["linux-x86_64"]
+    }
+    def match = candidates.find { new File(prebuiltRoot, it).isDirectory() }
+    if (match != null) return match
+    def fallback = prebuiltRoot.listFiles()?.find { it.isDirectory() }?.name
+    if (fallback != null) return fallback
+    throw new GradleException("roar: could not detect NDK host prebuilt directory under ${prebuiltRoot.absolutePath}")
+  }
+
+  static void runChecked(List<?> cmd, File workDir, Map<?, ?> envOverrides) {
+    List<String> strCmd = cmd.collect { it.toString() }
+    def pb = new ProcessBuilder(strCmd).directory(workDir).inheritIO()
+    def env = pb.environment()
+    envOverrides.each { k, v ->
+      if (k != null && v != null) {
+        env.put(k.toString(), v.toString())
+      }
+    }
+    def rc = pb.start().waitFor()
+    if (rc != 0) {
+      throw new GradleException("roar: command failed (exit ${rc}): ${strCmd.join(' ')}")
+    }
+  }
+
+  static String buildRustFlags(String repo, String commonRoot, String cargoHome, String rustupHome, String homeDir) {
+    List<String> flags = []
+    def existing = (System.getenv("RUSTFLAGS") ?: "").trim()
+    if (existing) flags.add(existing)
+    def seen = new LinkedHashSet<String>()
+    def addMap = { String from, String to ->
+      if (!from) return
+      def normalized = from.endsWith("/") && from.length() > 1 ? from.substring(0, from.length() - 1) : from
+      if (seen.add("${normalized}=${to}")) {
+        flags.add("--remap-path-prefix=${normalized}=${to}")
+      }
+    }
+    addMap(repo, "/roar")
+    if (commonRoot && commonRoot != repo) {
+      addMap(commonRoot, "/roar")
+    }
+    addMap(cargoHome, "/cargo")
+    addMap(rustupHome, "/rustup")
+    addMap(homeDir, "/u")
+    def tmpDir = (System.getenv("TMPDIR") ?: "").trim()
+    if (tmpDir) addMap(tmpDir, "/t")
+    addMap("/tmp", "/t")
+    return flags.join(" ")
+  }
+
+  @TaskAction
+  void build() {
+    def cargo = resolveCargo()
+    def manifest = cargoManifest.get().asFile
+    def engineDir = manifest.parentFile
+    def ndkDir = resolveNdkDir()
+    def llvmPrebuiltRoot = new File(ndkDir, "toolchains/llvm/prebuilt")
+    def hostTag = detectHostTag(llvmPrebuiltRoot)
+    def toolchainBin = new File(llvmPrebuiltRoot, "${hostTag}/bin")
+    def shaderToolsDir = new File(ndkDir, "shader-tools/${hostTag}")
+    def isWin = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win")
+    def clangExt = isWin ? ".cmd" : ""
+    def stripBin = new File(toolchainBin, isWin ? "llvm-strip.exe" : "llvm-strip")
+    if (!stripBin.canExecute()) {
+      throw new GradleException("roar: missing NDK llvm-strip at ${stripBin.absolutePath}")
+    }
+
+    def homeDir = System.getProperty("user.home")
+    def cargoHome = (System.getenv("CARGO_HOME") ?: new File(homeDir, ".cargo").absolutePath).trim()
+    def rustupHome = (System.getenv("RUSTUP_HOME") ?: new File(homeDir, ".rustup").absolutePath).trim()
+    def rustFlags = buildRustFlags(repoRoot.get(), gitCommonRoot.get(), cargoHome, rustupHome, homeDir)
+
+    def curPath = System.getenv("PATH") ?: ""
+    def pathPrefix = shaderToolsDir.isDirectory() ? "${shaderToolsDir.absolutePath}${File.pathSeparator}" : ""
+    def effectivePath = "${pathPrefix}${cargo.parentFile.absolutePath}${File.pathSeparator}${toolchainBin.absolutePath}${File.pathSeparator}${curPath}"
+
+    def targetDir = cargoTargetDir.get().asFile
+    targetDir.mkdirs()
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def isRelease = releaseBuild.get()
+    def profileDirName = isRelease ? "release" : "debug"
+    def withHex = includeHexagon.get()
+
+    for (String abi : activeAbis.get()) {
+      String triple
+      String features
+      String linkerEnvKey
+      String linkerName
+      if (abi == "arm64-v8a") {
+        triple = "aarch64-linux-android"
+        features = withHex ? "jni,vulkan,hexagon" : "jni,vulkan"
+        linkerEnvKey = "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+        linkerName = "aarch64-linux-android31-clang${clangExt}"
+      } else if (abi == "x86_64") {
+        triple = "x86_64-linux-android"
+        features = "jni"
+        linkerEnvKey = "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+        linkerName = "x86_64-linux-android31-clang${clangExt}"
+      } else {
+        throw new GradleException("roar: unsupported ABI '${abi}'")
+      }
+
+      def linkerBin = new File(toolchainBin, linkerName)
+      if (!linkerBin.canExecute()) {
+        throw new GradleException("roar: missing NDK linker at ${linkerBin.absolutePath}")
+      }
+
+      List<String> cmd = [
+        cargo.absolutePath, "build",
+        "--manifest-path", manifest.absolutePath,
+        "-p", "roar-abi",
+        "--target", triple,
+        "--features", features,
+      ]
+      if (isRelease) cmd.add("--release")
+
+      def env = [
+        "PATH": effectivePath,
+        "CARGO_TARGET_DIR": targetDir.absolutePath,
+        "CARGO_HOME": cargoHome,
+        "RUSTUP_HOME": rustupHome,
+        "RUSTFLAGS": rustFlags,
+        (linkerEnvKey): linkerBin.absolutePath,
+      ]
+      BuildRustAndroidLibsTask.runChecked(cmd, engineDir, env)
+
+      def builtSo = new File(targetDir, "${triple}/${profileDirName}/libroar.so")
+      if (!builtSo.isFile()) {
+        throw new GradleException("roar: expected built Rust library at ${builtSo.absolutePath}")
+      }
+      def abiOut = new File(outRoot, abi)
+      abiOut.mkdirs()
+      def destSo = new File(abiOut, "libroar.so")
+      Files.copy(builtSo.toPath(), destSo.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      BuildRustAndroidLibsTask.runChecked([stripBin.absolutePath, "--strip-unneeded", destSo.absolutePath], engineDir, env)
+    }
+  }
+}
+
+// Builds multi-gen Hexagon DSP skeletons (libroar_dsp_skel_v{73,75,79}.so + .sha256) into assets/dsp/
+// using engine/dsp/roar_dsp/build_dsp.sh and the pinned upstream LLVM Hexagon toolchain.
+abstract class BuildHexagonDspAssetsTask extends DefaultTask {
+  @InputFile abstract RegularFileProperty getBuildScript()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @Input abstract Property<String> getToolchainRoot()
+  @Input abstract ListProperty<String> getArches()
+  @Internal abstract DirectoryProperty getWorkDir()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  @TaskAction
+  void build() {
+    def script = buildScript.get().asFile
+    if (!script.isFile()) {
+      throw new GradleException("roar: missing Hexagon DSP build script at ${script.absolutePath}")
+    }
+    def toolchain = toolchainRoot.get()
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def dspOut = new File(outRoot, "dsp")
+    dspOut.mkdirs()
+    def baseWork = workDir.get().asFile
+    for (String arch : arches.get()) {
+      def archWork = new File(baseWork, arch)
+      archWork.mkdirs()
+      List<String> cmd = ["bash", script.absolutePath, "--arch", arch, "--out", archWork.absolutePath, "--toolchain", toolchain].collect { it.toString() }
+      def rc = new ProcessBuilder(cmd).directory(script.parentFile).inheritIO().start().waitFor()
+      if (rc != 0) {
+        throw new GradleException("roar: DSP build failed for ${arch} (exit ${rc}): ${cmd.join(' ')}")
+      }
+      def skelName = "libroar_dsp_skel_${arch}.so"
+      def skelSrc = new File(archWork, skelName)
+      def shaSrc = new File(archWork, "${skelName}.sha256")
+      if (!skelSrc.isFile() || !shaSrc.isFile()) {
+        throw new GradleException("roar: DSP build for ${arch} did not produce ${skelSrc.absolutePath} and ${shaSrc.name}")
+      }
+      Files.copy(skelSrc.toPath(), new File(dspOut, skelName).toPath(), StandardCopyOption.REPLACE_EXISTING)
+      Files.copy(shaSrc.toPath(), new File(dspOut, "${skelName}.sha256").toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+}
+
+// Stages prebuilt unified libroar.so for the requested supported ABIs with zero NDK/Cargo/LLVM required.
+// Fails at task execution (never silently falling back to Cargo) when a requested ABI or library is missing.
+abstract class StagePrebuiltJniLibsTask extends DefaultTask {
+  @Input abstract Property<String> getPrebuiltRoot()
+  @Input abstract ListProperty<String> getActiveAbis()
+  @Input abstract Property<Boolean> getIncludeHexagon()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static List<String> libsForAbi(String abi, boolean includeHexagon) {
+    if (abi == "arm64-v8a" || abi == "x86_64") {
+      return ["libroar.so"]
+    }
+    throw new GradleException("roar: unsupported ABI '${abi}'")
+  }
+
+  static List<File> expectedFiles(File rootDir, List<String> abis, boolean includeHexagon) {
+    List<File> files = []
+    abis.each { abi ->
+      libsForAbi(abi, includeHexagon).each { libName ->
+        files.add(new File(rootDir, "lib/${abi}/${libName}"))
+      }
+    }
+    return files
+  }
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(prebuiltRoot.get())
+    def abis = activeAbis.get()
+    def withHex = includeHexagon.get()
+    if (!rootDir.isDirectory()) {
+      throw new GradleException(
+        "roar: prebuilt directory not found at ${rootDir.absolutePath}.\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR, " +
+        "or build from source with -ProarBuildFromSource=true."
+      )
+    }
+    def missing = expectedFiles(rootDir, abis, withHex).findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: prebuilt native library missing from ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR " +
+        "(matching requested ABIs: ${abis.join(', ')}), or build from source with -ProarBuildFromSource=true."
+      )
+    }
+    abis.each { abi ->
+      def abiOut = new File(outRoot, abi)
+      abiOut.mkdirs()
+      libsForAbi(abi, withHex).each { libName ->
+        def src = new File(rootDir, "lib/${abi}/${libName}")
+        Files.copy(src.toPath(), new File(abiOut, libName).toPath(), StandardCopyOption.REPLACE_EXISTING)
+      }
+    }
+  }
+}
+
+// Stages and SHA-256-verifies prebuilt Hexagon DSP assets (dsp/libroar_dsp_skel_v{73,75,79}.so + .sha256) at task execution.
+abstract class StagePrebuiltDspAssetTask extends DefaultTask {
+  @Input abstract Property<String> getPrebuiltRoot()
+  @Input abstract ListProperty<String> getSkelNames()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static String sha256(File file) {
+    def md = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { input ->
+      byte[] buf = new byte[65536]
+      int n
+      while ((n = input.read(buf)) > 0) {
+        md.update(buf, 0, n)
+      }
+    }
+    md.digest().collect { String.format("%02x", it) }.join()
+  }
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(prebuiltRoot.get())
+    def names = skelNames.get()
+    List<File> missing = []
+    names.each { skelName ->
+      def dspSrc = new File(rootDir, "dsp/${skelName}")
+      def shaSrc = new File(rootDir, "dsp/${skelName}.sha256")
+      if (!dspSrc.isFile()) missing.add(dspSrc)
+      if (!shaSrc.isFile()) missing.add(shaSrc)
+    }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "roar: prebuilt Hexagon DSP asset missing from ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Provide a complete prebuilt directory via -ProarPrebuiltDir=<path> / ROAR_PREBUILT_DIR, " +
+        "build from source with -ProarBuildFromSource=true, or disable Hexagon with -ProarHexagon=false."
+      )
+    }
+    def dspOutDir = new File(outRoot, "dsp")
+    dspOutDir.mkdirs()
+    names.each { skelName ->
+      def dspSrc = new File(rootDir, "dsp/${skelName}")
+      def shaSrc = new File(rootDir, "dsp/${skelName}.sha256")
+      def rawHash = shaSrc.getText("UTF-8").trim()
+      def expectedHash = rawHash ? rawHash.split(/\s+/)[0].toLowerCase(Locale.ROOT) : ""
+      if (!(expectedHash ==~ /^[0-9a-f]{64}$/)) {
+        throw new GradleException(
+          "roar: malformed SHA-256 in ${shaSrc.absolutePath} (got '${rawHash}')."
+        )
+      }
+      def actualHash = sha256(dspSrc)
+      if (actualHash != expectedHash) {
+        throw new GradleException(
+          "roar: Hexagon DSP SHA-256 mismatch for ${dspSrc.absolutePath}: " +
+          "expected ${expectedHash} from ${shaSrc.name}, got ${actualHash}."
+        )
+      }
+      Files.copy(dspSrc.toPath(), new File(dspOutDir, skelName).toPath(), StandardCopyOption.REPLACE_EXISTING)
+      new File(dspOutDir, "${skelName}.sha256").text = actualHash + "\n"
+    }
+  }
+}
+
+def supportedAbis = ["arm64-v8a", "x86_64"]
+def requestedAbis = (providers.gradleProperty("reactNativeArchitectures").orNull ?: "arm64-v8a,x86_64")
+  .split(",")
+  .collect { it.trim() }
+  .findAll { it }
+def activeAbis = requestedAbis.findAll { it in supportedAbis }
+if (activeAbis.isEmpty()) {
+  throw new GradleException(
+    "roar: reactNativeArchitectures (${requestedAbis.join(', ')}) includes no supported ABI. Supported ABIs: ${supportedAbis.join(', ')}."
+  )
+}
+
+def roarHexagonEnabled = !((providers.gradleProperty("roarHexagon").orNull ?: "true").trim().equalsIgnoreCase("false"))
+def roarBuildHexagon = roarHexagonEnabled && ("arm64-v8a" in activeAbis)
+
+def roarBuildFromSource = (providers.gradleProperty("roarBuildFromSource").orNull ?: "").trim().equalsIgnoreCase("true")
+// Retained for consumer compatibility (forces source build when specified).
+def roarArmArch = (providers.gradleProperty("roarArmArch").orNull ?: "").trim()
+def roarForceSource = roarBuildFromSource || !roarArmArch.isEmpty()
+
+def roarPrebuiltProp = (providers.gradleProperty("roarPrebuiltDir").orNull ?: "").trim()
+def roarPrebuiltEnv = (providers.environmentVariable("ROAR_PREBUILT_DIR").orNull ?: "").trim()
+def roarExplicitPrebuiltSpec = roarPrebuiltProp ? roarPrebuiltProp : roarPrebuiltEnv
+
+File roarPrebuiltDir = null
+if (!roarForceSource) {
+  if (roarExplicitPrebuiltSpec) {
+    def f = new File(roarExplicitPrebuiltSpec)
+    roarPrebuiltDir = f.isAbsolute() ? f : new File(rootProject.projectDir, roarExplicitPrebuiltSpec)
+  } else if (roarBundledPrebuiltDir.isDirectory()) {
+    roarPrebuiltDir = roarBundledPrebuiltDir
+  }
+}
+boolean roarUsePrebuilt = (roarPrebuiltDir != null)
+
+File roarHexagonToolchainRoot = null
+if (!roarUsePrebuilt) {
+  def roarToolchainProp = (providers.gradleProperty("roarHexagonToolchain").orNull ?: "").trim()
+  def roarToolchainEnv = (providers.environmentVariable("ROAR_HEXAGON_TOOLCHAIN").orNull ?: "").trim()
+  if (roarToolchainProp) {
+    def f = new File(roarToolchainProp)
+    roarHexagonToolchainRoot = f.isAbsolute() ? f : new File(rootProject.projectDir, roarToolchainProp)
+  } else if (roarToolchainEnv) {
+    def f = new File(roarToolchainEnv)
+    roarHexagonToolchainRoot = f.isAbsolute() ? f : new File(rootProject.projectDir, roarToolchainEnv)
+  } else {
+    def repoCand = new File(roarRepoRoot, ".local/toolchain/llvm-hmx/build")
+    def commonCand = new File(roarGitCommonRoot, ".local/toolchain/llvm-hmx/build")
+    if (new File(repoCand, "bin/clang").canExecute()) {
+      roarHexagonToolchainRoot = repoCand
+    } else if (new File(commonCand, "bin/clang").canExecute()) {
+      roarHexagonToolchainRoot = commonCand
+    } else {
+      roarHexagonToolchainRoot = repoCand
+    }
+  }
+}
+
+def roarNdkVersion = "27.1.12297006"
+android {
+  if (!roarUsePrebuilt) {
+    // Honour the host app's NDK pin when set; standalone source builds pin NDK 27.
+    // Prebuilt mode deliberately sets no ndkVersion and references no NDK, Cargo, or LLVM toolchain.
+    def configuredNdk = rootProject.findProperty("ndkVersion")?.toString()?.trim()
+    if (configuredNdk) {
+      roarNdkVersion = configuredNdk
+      ndkVersion configuredNdk
+    } else if (project == rootProject) {
+      ndkVersion "27.1.12297006"
+    }
+  }
+  defaultConfig {
+    // Roar uses Build.SOC_MODEL / Build.SOC_MANUFACTURER (API 31) and java.nio.file.Files.move (API 26).
+    minSdk 31
+    // Keep JNI class/method names in any app that shrinks with R8.
+    consumerProguardFiles roarProguardFile
+    if (!roarUsePrebuilt) {
+      // Build only for arm64-v8a (phones) and x86_64 (emulator).
+      ndk {
+        abiFilters(*activeAbis)
+      }
+    }
+  }
+}
+
+TaskProvider<CheckHexagonToolchainTask> checkToolchainTask = null
+if (!roarUsePrebuilt && roarBuildHexagon) {
+  checkToolchainTask = tasks.register("checkHexagonToolchain", CheckHexagonToolchainTask) { task ->
+    task.toolchainRoot.set(roarHexagonToolchainRoot.absolutePath)
+    task.setupScript.set(roarToolchainScriptFile.absolutePath)
+    task.outputs.upToDateWhen { false }
+  }
+}
+
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    def suffix = variant.name.substring(0, 1).toUpperCase(Locale.ROOT) + variant.name.substring(1)
+    def buildTypeName = variant.buildType ?: "release"
+
+    def attrTask = tasks.register("stageRoarAttribution${suffix}", StageRoarAttributionTask) { task ->
+      task.licenseFile.set(new File(roarRepoRoot, "LICENSE"))
+      task.noticeFile.set(new File(roarRepoRoot, "NOTICE"))
+      task.licensesMdFile.set(new File(roarRepoRoot, "LICENSES.md"))
+    }
+    variant.sources.resources.addGeneratedSourceDirectory(attrTask) { it.outputDir }
+    tasks.matching { it.name == "source${suffix}Jar" }.configureEach {
+      from(attrTask.flatMap { it.outputDir })
+    }
+
+    if (roarUsePrebuilt) {
+      def jniTask = tasks.register("stagePrebuiltJniLibs${suffix}", StagePrebuiltJniLibsTask) { task ->
+        task.prebuiltRoot.set(roarPrebuiltDir.absolutePath)
+        task.activeAbis.set(activeAbis)
+        task.includeHexagon.set(roarBuildHexagon)
+        def expected = StagePrebuiltJniLibsTask.expectedFiles(roarPrebuiltDir, activeAbis, roarBuildHexagon)
+        task.sourceFiles.from(expected.findAll { it.isFile() })
+        task.outputs.upToDateWhen { expected.every { it.isFile() } }
+      }
+      variant.sources.jniLibs.addGeneratedSourceDirectory(jniTask) { it.outputDir }
+
+      if (roarBuildHexagon) {
+        def dspTask = tasks.register("stagePrebuiltDspAsset${suffix}", StagePrebuiltDspAssetTask) { task ->
+          task.prebuiltRoot.set(roarPrebuiltDir.absolutePath)
+          task.skelNames.set(roarDspNames)
+          List<File> expected = []
+          roarDspNames.each { skelName ->
+            expected.add(new File(roarPrebuiltDir, "dsp/${skelName}"))
+            expected.add(new File(roarPrebuiltDir, "dsp/${skelName}.sha256"))
+          }
+          task.sourceFiles.from(expected.findAll { it.isFile() })
+          task.outputs.upToDateWhen { expected.every { it.isFile() } }
+        }
+        variant.sources.assets.addGeneratedSourceDirectory(dspTask) { it.outputDir }
+      }
+    } else {
+      def rustTask = tasks.register("buildRustAndroidLibs${suffix}", BuildRustAndroidLibsTask) { task ->
+        task.cargoManifest.set(roarCargoManifestFile)
+        task.sourceFiles.from(fileTree(roarEngineDir) {
+          include "Cargo.toml", "Cargo.lock", "crates/**"
+          exclude "**/target/**"
+        })
+        task.repoRoot.set(roarRepoRoot.absolutePath)
+        task.gitCommonRoot.set(roarGitCommonRoot.absolutePath)
+        task.projectRootDir.set(rootProject.projectDir.absolutePath)
+        task.activeAbis.set(activeAbis)
+        task.includeHexagon.set(roarBuildHexagon)
+        task.releaseBuild.set(buildTypeName != "debug")
+        task.ndkVersion.set(roarNdkVersion)
+        task.cargoTargetDir.set(layout.buildDirectory.dir("rust-target"))
+      }
+      variant.sources.jniLibs.addGeneratedSourceDirectory(rustTask) { it.outputDir }
+
+      if (roarBuildHexagon) {
+        def dspTask = tasks.register("buildHexagonDspAssets${suffix}", BuildHexagonDspAssetsTask) { task ->
+          task.buildScript.set(roarDspBuildScript)
+          task.sourceFiles.from(fileTree(new File(roarEngineDir, "dsp/roar_dsp")) {
+            exclude "build/**"
+          })
+          task.toolchainRoot.set(roarHexagonToolchainRoot.absolutePath)
+          task.arches.set(roarDspArches)
+          task.workDir.set(layout.buildDirectory.dir("hexagon-dsp/${buildTypeName}"))
+          if (checkToolchainTask != null) {
+            task.dependsOn(checkToolchainTask)
+          }
+        }
+        variant.sources.assets.addGeneratedSourceDirectory(dspTask) { it.outputDir }
+      }
+    }
+  }
+}
