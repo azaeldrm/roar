@@ -102,7 +102,7 @@ impl WhisperVulkanModel {
         let dec_state = if use_cpu_decoder {
             None
         } else {
-            Some(GpuWhisperDecoderState::new(&ctx, &hp)?)
+            Some(GpuWhisperDecoderState::new(&mut ctx, &hp)?)
         };
         let hybrid_cpu_dec = if use_cpu_decoder {
             let weights = CpuWhisperWeights::load(&gguf, &hp)?;
@@ -491,76 +491,107 @@ impl WhisperVulkanModel {
                 let capture_ns = (!no_speech_captured && ti == 0)
                     || (tier.drop_prev && !no_speech_from_drop_prev);
 
-                let (logits_ref, sot_logits_ref, sample_scratch_ref): (
-                    &mut Vec<f32>,
-                    &[f32],
-                    &mut Vec<f64>,
-                ) = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
-                    let gguf = self.gguf.as_ref().expect("gguf alive for hybrid dec");
-                    hc.state.forward(
-                        gguf,
-                        &hc.pool,
-                        &self.hp,
-                        &hc.weights,
-                        active_prompt,
-                        0,
-                        t_enc,
-                        if capture_ns {
-                            Some(active_sot_index)
-                        } else {
-                            None
-                        },
-                    )?;
-                    (
-                        &mut hc.state.logits,
-                        &hc.state.sot_logits,
-                        &mut hc.state.sample_scratch,
-                    )
-                } else {
+                let use_gpu_pick = self.hybrid_cpu_dec.is_none()
+                    && tier.temperature <= 0.0
+                    && !record_logits;
+
+                let mut tier_logits_dump: Vec<Vec<f32>> = Vec::new();
+                let (mut next_id, first_lp) = if use_gpu_pick {
                     let ds = self.dec_state.as_mut().expect("gpu dec state alive");
-                    ds.forward(
+                    let (id, lp, ns_opt) = ds.forward_greedy_pick(
                         ctx,
                         &self.hp,
                         gw,
                         active_prompt,
                         0,
                         t_enc,
+                        true,
                         if capture_ns {
                             Some(active_sot_index)
                         } else {
                             None
                         },
+                        no_speech_token_id,
                     )?;
-                    (&mut ds.logits, &ds.sot_logits, &mut ds.sample_scratch)
-                };
-
-                if capture_ns {
-                    captured_no_speech_prob = no_speech_prob(sot_logits_ref, no_speech_token_id);
-                    no_speech_captured = true;
-                    if tier.drop_prev {
-                        no_speech_from_drop_prev = true;
+                    if capture_ns {
+                        captured_no_speech_prob = ns_opt.unwrap_or(0.0);
+                        no_speech_captured = true;
+                        if tier.drop_prev {
+                            no_speech_from_drop_prev = true;
+                        }
                     }
-                }
-
-                let mut tier_logits_dump: Vec<Vec<f32>> = Vec::new();
-                if record_logits {
-                    tier_logits_dump.push(logits_ref.clone());
-                }
-
-                suppress_tokens_inplace(logits_ref, &self.hp.suppress_tokens);
-                suppress_tokens_inplace(logits_ref, &self.hp.begin_suppress_tokens);
-
-                let (mut next_id, first_lp) = if tier.temperature <= 0.0 {
-                    argmax_and_logprob(logits_ref)
-                } else {
-                    let id = sample_from_logits(
-                        logits_ref,
-                        tier.temperature,
-                        &mut rng,
-                        sample_scratch_ref,
-                    );
-                    let lp = logprob_of_token(logits_ref, id as usize);
                     (id, lp)
+                } else {
+                    let (logits_ref, sot_logits_ref, sample_scratch_ref): (
+                        &mut Vec<f32>,
+                        &[f32],
+                        &mut Vec<f64>,
+                    ) = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
+                        let gguf = self.gguf.as_ref().expect("gguf alive for hybrid dec");
+                        hc.state.forward(
+                            gguf,
+                            &hc.pool,
+                            &self.hp,
+                            &hc.weights,
+                            active_prompt,
+                            0,
+                            t_enc,
+                            if capture_ns {
+                                Some(active_sot_index)
+                            } else {
+                                None
+                            },
+                        )?;
+                        (
+                            &mut hc.state.logits,
+                            &hc.state.sot_logits,
+                            &mut hc.state.sample_scratch,
+                        )
+                    } else {
+                        let ds = self.dec_state.as_mut().expect("gpu dec state alive");
+                        ds.forward(
+                            ctx,
+                            &self.hp,
+                            gw,
+                            active_prompt,
+                            0,
+                            t_enc,
+                            if capture_ns {
+                                Some(active_sot_index)
+                            } else {
+                                None
+                            },
+                        )?;
+                        (&mut ds.logits, &ds.sot_logits, &mut ds.sample_scratch)
+                    };
+
+                    if capture_ns {
+                        captured_no_speech_prob = no_speech_prob(sot_logits_ref, no_speech_token_id);
+                        no_speech_captured = true;
+                        if tier.drop_prev {
+                            no_speech_from_drop_prev = true;
+                        }
+                    }
+
+                    if record_logits {
+                        tier_logits_dump.push(logits_ref.clone());
+                    }
+
+                    suppress_tokens_inplace(logits_ref, &self.hp.suppress_tokens);
+                    suppress_tokens_inplace(logits_ref, &self.hp.begin_suppress_tokens);
+
+                    if tier.temperature <= 0.0 {
+                        argmax_and_logprob(logits_ref)
+                    } else {
+                        let id = sample_from_logits(
+                            logits_ref,
+                            tier.temperature,
+                            &mut rng,
+                            sample_scratch_ref,
+                        );
+                        let lp = logprob_of_token(logits_ref, id as usize);
+                        (id, lp)
+                    }
                 };
                 let mut sum_logprob = f64::from(first_lp);
                 let mut n_logprob_samples = 1usize;
@@ -585,42 +616,58 @@ impl WhisperVulkanModel {
                         break;
                     }
 
-                    let (step_logits, step_scratch): (&mut Vec<f32>, &mut Vec<f64>) =
-                        if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
-                            let gguf = self.gguf.as_ref().expect("gguf alive for hybrid dec");
-                            hc.state.forward(
-                                gguf,
-                                &hc.pool,
-                                &self.hp,
-                                &hc.weights,
-                                &[next_id],
-                                n_past,
-                                t_enc,
-                                None,
-                            )?;
-                            (&mut hc.state.logits, &mut hc.state.sample_scratch)
-                        } else {
-                            let ds = self.dec_state.as_mut().expect("gpu dec state alive");
-                            ds.forward(ctx, &self.hp, gw, &[next_id], n_past, t_enc, None)?;
-                            (&mut ds.logits, &mut ds.sample_scratch)
-                        };
-
-                    if record_logits && (step + 1) < MAX_OBSERVED_DECODE_STEPS {
-                        tier_logits_dump.push(step_logits.clone());
-                    }
-
-                    suppress_tokens_inplace(step_logits, &self.hp.suppress_tokens);
-                    let (id, lp) = if tier.temperature <= 0.0 {
-                        argmax_and_logprob(step_logits)
-                    } else {
-                        let id = sample_from_logits(
-                            step_logits,
-                            tier.temperature,
-                            &mut rng,
-                            step_scratch,
-                        );
-                        let lp = logprob_of_token(step_logits, id as usize);
+                    let (id, lp) = if use_gpu_pick {
+                        let ds = self.dec_state.as_mut().expect("gpu dec state alive");
+                        let (id, lp, _) = ds.forward_greedy_pick(
+                            ctx,
+                            &self.hp,
+                            gw,
+                            &[next_id],
+                            n_past,
+                            t_enc,
+                            false,
+                            None,
+                            no_speech_token_id,
+                        )?;
                         (id, lp)
+                    } else {
+                        let (step_logits, step_scratch): (&mut Vec<f32>, &mut Vec<f64>) =
+                            if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
+                                let gguf = self.gguf.as_ref().expect("gguf alive for hybrid dec");
+                                hc.state.forward(
+                                    gguf,
+                                    &hc.pool,
+                                    &self.hp,
+                                    &hc.weights,
+                                    &[next_id],
+                                    n_past,
+                                    t_enc,
+                                    None,
+                                )?;
+                                (&mut hc.state.logits, &mut hc.state.sample_scratch)
+                            } else {
+                                let ds = self.dec_state.as_mut().expect("gpu dec state alive");
+                                ds.forward(ctx, &self.hp, gw, &[next_id], n_past, t_enc, None)?;
+                                (&mut ds.logits, &mut ds.sample_scratch)
+                            };
+
+                        if record_logits && (step + 1) < MAX_OBSERVED_DECODE_STEPS {
+                            tier_logits_dump.push(step_logits.clone());
+                        }
+
+                        suppress_tokens_inplace(step_logits, &self.hp.suppress_tokens);
+                        if tier.temperature <= 0.0 {
+                            argmax_and_logprob(step_logits)
+                        } else {
+                            let id = sample_from_logits(
+                                step_logits,
+                                tier.temperature,
+                                &mut rng,
+                                step_scratch,
+                            );
+                            let lp = logprob_of_token(step_logits, id as usize);
+                            (id, lp)
+                        }
                     };
                     next_id = id;
                     sum_logprob += f64::from(lp);

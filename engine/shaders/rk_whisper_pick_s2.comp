@@ -1,0 +1,100 @@
+#version 450
+
+// Stage 2 Whisper greedy pick: combine partial max/idx/sum into 16 B result:
+//   out_u32[0] = best_token_id
+//   out_u32[1] = floatBitsToUint(logprob_of_best)
+//   out_u32[2] = floatBitsToUint(target_prob)   (e.g. no_speech_prob if target_id < n_vocab)
+//   out_u32[3] = floatBitsToUint(max_logit)
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer PartMax   { float part_max[]; };
+layout(std430, binding = 1) readonly buffer PartIdx   { uint part_idx[];  };
+layout(std430, binding = 2) readonly buffer PartSum   { float part_sum[]; };
+layout(std430, binding = 3) readonly buffer LogitsBuf { float logits[];   };
+layout(std430, binding = 4) writeonly buffer OutBuf   { uint out_u32[];   };
+
+layout(push_constant) uniform Push {
+    uint n_parts;
+    uint n_vocab;
+    uint off_logits;
+    uint target_id;
+} pc;
+
+shared float s_val[64];
+shared uint  s_idx[64];
+shared float s_sum[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = tid; i < pc.n_parts; i += 64u) {
+        uint idx = part_idx[i];
+        float v = part_max[i];
+        if (idx != 0xFFFFFFFFu && (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && idx < best_i))) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            float cv = s_val[tid];
+            uint ci = s_idx[tid];
+            if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    float max_v = s_val[0];
+    uint win_i = s_idx[0];
+
+    float local_sum = 0.0;
+    if (win_i != 0xFFFFFFFFu) {
+        for (uint i = tid; i < pc.n_parts; i += 64u) {
+            float ps = part_sum[i];
+            if (ps > 0.0) {
+                local_sum += ps * exp(part_max[i] - max_v);
+            }
+        }
+    }
+
+    s_sum[tid] = local_sum;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float global_sum = s_sum[0];
+        uint best_out = (win_i == 0xFFFFFFFFu) ? 0u : win_i;
+        float lp = (win_i != 0xFFFFFFFFu && global_sum > 0.0)
+            ? -log(global_sum)
+            : uintBitsToFloat(0xFF800000u);
+        float ns_prob = 0.0;
+        if (pc.target_id < pc.n_vocab && win_i != 0xFFFFFFFFu && global_sum > 0.0) {
+            float tv = logits[pc.off_logits + pc.target_id];
+            if (!isnan(tv) && !isinf(tv)) {
+                ns_prob = exp(tv - max_v) / global_sum;
+            }
+        }
+        out_u32[0] = best_out;
+        out_u32[1] = floatBitsToUint(lp);
+        out_u32[2] = floatBitsToUint(ns_prob);
+        out_u32[3] = floatBitsToUint(max_v);
+    }
+}

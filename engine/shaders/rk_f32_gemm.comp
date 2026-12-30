@@ -1,7 +1,11 @@
 #version 450
+#include "rk_common.glsl"
 
-// Dense F32-weight tiled GEMM: Y[M, N] = X[M, K] * W[N, K]^T (+ bias).
-layout(local_size_x = 64) in;
+// Dense F32-weight 64x64 vec4 tiled GEMM:
+//   Y[M, N] = X[M, K] * W[N, K]^T (+ bias) (+ gelu_erf/silu), optionally Y += alpha * (...).
+//   - 256 threads (16x16): 4 rows (N) x 4 tokens (M) = 16 outputs/thread, BK = 16 (4 vec4s).
+//   - LDS: s_w[4][65] + s_x[4][65] = 8,320 B.
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer XBuf   { float x_data[];  };
 layout(std430, binding = 1) readonly buffer WBuf   { float w_data[];  };
@@ -16,79 +20,130 @@ layout(push_constant) uniform Push {
     uint w_off;
     uint b_off;
     uint out_off;
-    uint flags;     // bit0 = has_bias, bit1 = add_residual
+    uint flags;     // bit0 = has_bias, bit1 = add_residual, bit2 = gelu_erf, bit3 = silu
     float alpha;
 } pc;
 
-shared float s_w[32][17];
-shared float s_x[32][17];
+shared vec4 s_w[4][65];
+shared vec4 s_x[4][65];
+
+#define RK_F32_STORE_ELEM(row_val, tok_off, val_expr)                           \
+    do {                                                                        \
+        uint tok = m_base + m_local + (tok_off);                                \
+        if (tok < pc.M) {                                                       \
+            float val = (val_expr) + bv;                                        \
+            if (apply_gelu) {                                                   \
+                val = rk_gelu_erf(val);                                         \
+            } else if (apply_silu) {                                            \
+                val = rk_silu(val);                                             \
+            }                                                                   \
+            uint idx = pc.out_off + tok * pc.N + (row_val);                     \
+            if (add_res) {                                                      \
+                out_data[idx] += val * pc.alpha;                                \
+            } else {                                                            \
+                out_data[idx] = val;                                            \
+            }                                                                   \
+        }                                                                       \
+    } while (false)
+
+#define RK_F32_STORE_ROW(r_idx, v0, v1, v2, v3)                                 \
+    do {                                                                        \
+        uint row = n_base + n_local + (r_idx);                                  \
+        if (row < pc.N) {                                                       \
+            float bv = has_bias ? b_data[pc.b_off + row] : 0.0;                 \
+            RK_F32_STORE_ELEM(row, 0u, (v0));                                   \
+            RK_F32_STORE_ELEM(row, 1u, (v1));                                   \
+            RK_F32_STORE_ELEM(row, 2u, (v2));                                   \
+            RK_F32_STORE_ELEM(row, 3u, (v3));                                   \
+        }                                                                       \
+    } while (false)
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint tx = tid & 7u;
-    uint ty = tid >> 3;
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint tx = tid & 15u;               // 0..15 -> 4 M tokens per thread
+    uint ty = tid >> 4;                // 0..15 -> 4 N rows per thread
 
-    uint n_base = gl_WorkGroupID.x * 32u;
-    uint m_base = gl_WorkGroupID.y * 32u;
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    uint n_local = ty * 4u;
+    uint m_local = tx * 4u;
 
-    float acc[4][4];
-    for (uint r = 0u; r < 4u; ++r) {
-        for (uint c = 0u; c < 4u; ++c) {
-            acc[r][c] = 0.0;
-        }
-    }
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
 
-    uint load_row = tid >> 1;      // 0..31
-    uint half_k = (tid & 1u) * 8u; // 0 or 8
+    uint load_row = tid >> 2;  // 0..63
+    uint col_k4 = tid & 3u;    // 0..3 -> 1 vec4 along K
     uint g_n = n_base + load_row;
     uint g_m = m_base + load_row;
     bool valid_n = (g_n < pc.N);
     bool valid_m = (g_m < pc.M);
+    bool vec_k = ((pc.K & 3u) == 0u);
+
+    uint w_row_off = pc.w_off + g_n * pc.K;
+    uint x_row_off = pc.x_off + g_m * pc.K;
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-        for (uint i = 0u; i < 8u; ++i) {
-            uint k = half_k + i;
-            uint gk = k0 + k;
-            s_w[load_row][k] = (valid_n && gk < pc.K) ? w_data[pc.w_off + g_n * pc.K + gk] : 0.0;
-            s_x[load_row][k] = (valid_m && gk < pc.K) ? x_data[pc.x_off + g_m * pc.K + gk] : 0.0;
-        }
-        barrier();
-        for (uint k = 0u; k < 16u; ++k) {
-            float wv[4];
-            float xv[4];
-            wv[0] = s_w[ty * 4u + 0u][k];
-            wv[1] = s_w[ty * 4u + 1u][k];
-            wv[2] = s_w[ty * 4u + 2u][k];
-            wv[3] = s_w[ty * 4u + 3u][k];
-            xv[0] = s_x[tx * 4u + 0u][k];
-            xv[1] = s_x[tx * 4u + 1u][k];
-            xv[2] = s_x[tx * 4u + 2u][k];
-            xv[3] = s_x[tx * 4u + 3u][k];
-            for (uint r = 0u; r < 4u; ++r) {
-                for (uint c = 0u; c < 4u; ++c) {
-                    acc[r][c] = fma(wv[r], xv[c], acc[r][c]);
-                }
+        uint k_base = k0 + col_k4 * 4u;
+        if (vec_k) {
+            if (valid_n && k_base < pc.K) {
+                uint wi = w_row_off + k_base;
+                s_w[col_k4][load_row] = vec4(w_data[wi], w_data[wi + 1u], w_data[wi + 2u], w_data[wi + 3u]);
+            } else {
+                s_w[col_k4][load_row] = vec4(0.0);
             }
+            if (valid_m && k_base < pc.K) {
+                uint xi = x_row_off + k_base;
+                s_x[col_k4][load_row] = vec4(x_data[xi], x_data[xi + 1u], x_data[xi + 2u], x_data[xi + 3u]);
+            } else {
+                s_x[col_k4][load_row] = vec4(0.0);
+            }
+        } else {
+            s_w[col_k4][load_row] = valid_n
+                ? vec4(
+                    (k_base + 0u < pc.K) ? w_data[w_row_off + k_base + 0u] : 0.0,
+                    (k_base + 1u < pc.K) ? w_data[w_row_off + k_base + 1u] : 0.0,
+                    (k_base + 2u < pc.K) ? w_data[w_row_off + k_base + 2u] : 0.0,
+                    (k_base + 3u < pc.K) ? w_data[w_row_off + k_base + 3u] : 0.0
+                )
+                : vec4(0.0);
+            s_x[col_k4][load_row] = valid_m
+                ? vec4(
+                    (k_base + 0u < pc.K) ? x_data[x_row_off + k_base + 0u] : 0.0,
+                    (k_base + 1u < pc.K) ? x_data[x_row_off + k_base + 1u] : 0.0,
+                    (k_base + 2u < pc.K) ? x_data[x_row_off + k_base + 2u] : 0.0,
+                    (k_base + 3u < pc.K) ? x_data[x_row_off + k_base + 3u] : 0.0
+                )
+                : vec4(0.0);
         }
+
+        barrier();
+
+        for (uint k4 = 0u; k4 < 4u; ++k4) {
+            vec4 w0 = s_w[k4][n_local + 0u];
+            vec4 w1 = s_w[k4][n_local + 1u];
+            vec4 w2 = s_w[k4][n_local + 2u];
+            vec4 w3 = s_w[k4][n_local + 3u];
+            vec4 x0 = s_x[k4][m_local + 0u];
+            vec4 x1 = s_x[k4][m_local + 1u];
+            vec4 x2 = s_x[k4][m_local + 2u];
+            vec4 x3 = s_x[k4][m_local + 3u];
+            a00 += dot(w0, x0); a01 += dot(w0, x1); a02 += dot(w0, x2); a03 += dot(w0, x3);
+            a10 += dot(w1, x0); a11 += dot(w1, x1); a12 += dot(w1, x2); a13 += dot(w1, x3);
+            a20 += dot(w2, x0); a21 += dot(w2, x1); a22 += dot(w2, x2); a23 += dot(w2, x3);
+            a30 += dot(w3, x0); a31 += dot(w3, x1); a32 += dot(w3, x2); a33 += dot(w3, x3);
+        }
+
         barrier();
     }
 
-    bool has_bias = (pc.flags & 1u) != 0u;
-    bool add_res  = (pc.flags & 2u) != 0u;
-    for (uint r = 0u; r < 4u; ++r) {
-        uint row = n_base + ty * 4u + r;
-        if (row >= pc.N) continue;
-        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
-        for (uint c = 0u; c < 4u; ++c) {
-            uint tok = m_base + tx * 4u + c;
-            if (tok >= pc.M) continue;
-            float val = acc[r][c] + bv;
-            uint idx = pc.out_off + tok * pc.N + row;
-            if (add_res) {
-                out_data[idx] += val * pc.alpha;
-            } else {
-                out_data[idx] = val;
-            }
-        }
-    }
+    bool has_bias   = (pc.flags & 1u) != 0u;
+    bool add_res    = (pc.flags & 2u) != 0u;
+    bool apply_gelu = (pc.flags & 4u) != 0u;
+    bool apply_silu = (pc.flags & 8u) != 0u;
+    RK_F32_STORE_ROW(0u, a00, a01, a02, a03);
+    RK_F32_STORE_ROW(1u, a10, a11, a12, a13);
+    RK_F32_STORE_ROW(2u, a20, a21, a22, a23);
+    RK_F32_STORE_ROW(3u, a30, a31, a32, a33);
 }

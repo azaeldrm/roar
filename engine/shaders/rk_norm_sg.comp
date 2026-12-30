@@ -1,0 +1,352 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Subgroup-arithmetic RMSNorm & LayerNorm (all 5 modes matching rk_norm.comp).
+//   - On Adreno 750 (subgroupSize == 64): gl_NumSubgroups == 1 -> ZERO barriers!
+//   - On NVIDIA (32) / Mali Valhall (16): gl_NumSubgroups <= 4 -> 1 barrier per reduction!
+//   - Uses static register variables v0..v4 (no dynamic local array spill on Adreno).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer InBuf  { float in_data[];  };
+layout(std430, binding = 1) readonly buffer WBuf   { float w_data[];   };
+layout(std430, binding = 2) readonly buffer BBuf   { float b_data[];   };
+layout(std430, binding = 3) buffer OutBuf          { float out_data[]; };
+layout(std430, binding = 4) buffer ResBuf          { float res_data[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint rows;
+    uint dim;
+    uint off_in;
+    uint off_out;
+    uint off_res;
+    float eps;
+} pc;
+
+shared float s_sg[4];
+
+float reduce64(float val) {
+    float s = subgroupAdd(val);
+    if (gl_NumSubgroups == 1u) {
+        return s;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = s;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        total += s_sg[i];
+    }
+    return total;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+
+    uint dim = pc.dim;
+    uint in_base = pc.off_in + row * dim;
+    uint out_base = pc.off_out + row * dim;
+    bool vec_ok = ((dim & 3u) == 0u);
+
+    if (pc.mode == 3u) {
+        uint res_base = pc.off_res + row * dim;
+        float ss = 0.0;
+        for (uint i = tid; i < dim; i += 64u) {
+            float v = res_data[res_base + i] + in_data[in_base + i];
+            res_data[res_base + i] = v;
+            ss += v * v;
+        }
+        float total_ss = reduce64(ss);
+        float inv_rms = inversesqrt(total_ss / float(dim) + pc.eps);
+        for (uint i = tid; i < dim; i += 64u) {
+            out_data[out_base + i] = res_data[res_base + i] * inv_rms * w_data[i];
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        uint res_base = pc.off_res + row * dim;
+        if (vec_ok && dim <= 1280u) {
+            uint dim4 = dim >> 2;
+            uint i0 = tid;
+            uint i1 = tid + 64u;
+            uint i2 = tid + 128u;
+            uint i3 = tid + 192u;
+            uint i4 = tid + 256u;
+            vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0), v4 = vec4(0.0);
+            float sum = 0.0;
+            if (i0 < dim4) {
+                uint o = i0 * 4u; uint ri = res_base + o; uint ii = in_base + o;
+                v0 = vec4(res_data[ri], res_data[ri + 1u], res_data[ri + 2u], res_data[ri + 3u])
+                   + vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                res_data[ri + 0u] = v0.x; res_data[ri + 1u] = v0.y; res_data[ri + 2u] = v0.z; res_data[ri + 3u] = v0.w;
+                sum += (v0.x + v0.y) + (v0.z + v0.w);
+            }
+            if (i1 < dim4) {
+                uint o = i1 * 4u; uint ri = res_base + o; uint ii = in_base + o;
+                v1 = vec4(res_data[ri], res_data[ri + 1u], res_data[ri + 2u], res_data[ri + 3u])
+                   + vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                res_data[ri + 0u] = v1.x; res_data[ri + 1u] = v1.y; res_data[ri + 2u] = v1.z; res_data[ri + 3u] = v1.w;
+                sum += (v1.x + v1.y) + (v1.z + v1.w);
+            }
+            if (i2 < dim4) {
+                uint o = i2 * 4u; uint ri = res_base + o; uint ii = in_base + o;
+                v2 = vec4(res_data[ri], res_data[ri + 1u], res_data[ri + 2u], res_data[ri + 3u])
+                   + vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                res_data[ri + 0u] = v2.x; res_data[ri + 1u] = v2.y; res_data[ri + 2u] = v2.z; res_data[ri + 3u] = v2.w;
+                sum += (v2.x + v2.y) + (v2.z + v2.w);
+            }
+            if (i3 < dim4) {
+                uint o = i3 * 4u; uint ri = res_base + o; uint ii = in_base + o;
+                v3 = vec4(res_data[ri], res_data[ri + 1u], res_data[ri + 2u], res_data[ri + 3u])
+                   + vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                res_data[ri + 0u] = v3.x; res_data[ri + 1u] = v3.y; res_data[ri + 2u] = v3.z; res_data[ri + 3u] = v3.w;
+                sum += (v3.x + v3.y) + (v3.z + v3.w);
+            }
+            if (i4 < dim4) {
+                uint o = i4 * 4u; uint ri = res_base + o; uint ii = in_base + o;
+                v4 = vec4(res_data[ri], res_data[ri + 1u], res_data[ri + 2u], res_data[ri + 3u])
+                   + vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                res_data[ri + 0u] = v4.x; res_data[ri + 1u] = v4.y; res_data[ri + 2u] = v4.z; res_data[ri + 3u] = v4.w;
+                sum += (v4.x + v4.y) + (v4.z + v4.w);
+            }
+            float mean = reduce64(sum) / float(dim);
+            if (gl_NumSubgroups > 1u) barrier();
+            float var = 0.0;
+            vec4 mv = vec4(mean);
+            if (i0 < dim4) { vec4 d = v0 - mv; var += dot(d, d); }
+            if (i1 < dim4) { vec4 d = v1 - mv; var += dot(d, d); }
+            if (i2 < dim4) { vec4 d = v2 - mv; var += dot(d, d); }
+            if (i3 < dim4) { vec4 d = v3 - mv; var += dot(d, d); }
+            if (i4 < dim4) { vec4 d = v4 - mv; var += dot(d, d); }
+            float total_var = reduce64(var);
+            float inv_std = inversesqrt(total_var / float(dim) + pc.eps);
+            if (i0 < dim4) {
+                uint o = i0 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v0 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i1 < dim4) {
+                uint o = i1 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v1 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i2 < dim4) {
+                uint o = i2 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v2 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i3 < dim4) {
+                uint o = i3 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v3 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i4 < dim4) {
+                uint o = i4 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v4 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+        } else {
+            float sum = 0.0;
+            for (uint i = tid; i < dim; i += 64u) {
+                float v = res_data[res_base + i] + in_data[in_base + i];
+                res_data[res_base + i] = v;
+                sum += v;
+            }
+            float mean = reduce64(sum) / float(dim);
+            if (gl_NumSubgroups > 1u) barrier();
+            float var = 0.0;
+            for (uint i = tid; i < dim; i += 64u) {
+                float d = res_data[res_base + i] - mean;
+                var += d * d;
+            }
+            float total_var = reduce64(var);
+            float inv_std = inversesqrt(total_var / float(dim) + pc.eps);
+            for (uint i = tid; i < dim; i += 64u) {
+                out_data[out_base + i] = (res_data[res_base + i] - mean) * inv_std * w_data[i] + b_data[i];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        if (vec_ok && dim <= 1280u) {
+            uint dim4 = dim >> 2;
+            uint i0 = tid;
+            uint i1 = tid + 64u;
+            uint i2 = tid + 128u;
+            uint i3 = tid + 192u;
+            uint i4 = tid + 256u;
+            vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0), v4 = vec4(0.0);
+            float sum = 0.0;
+            if (i0 < dim4) {
+                uint idx = in_base + i0 * 4u;
+                v0 = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v0.x + v0.y) + (v0.z + v0.w);
+            }
+            if (i1 < dim4) {
+                uint idx = in_base + i1 * 4u;
+                v1 = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v1.x + v1.y) + (v1.z + v1.w);
+            }
+            if (i2 < dim4) {
+                uint idx = in_base + i2 * 4u;
+                v2 = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v2.x + v2.y) + (v2.z + v2.w);
+            }
+            if (i3 < dim4) {
+                uint idx = in_base + i3 * 4u;
+                v3 = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v3.x + v3.y) + (v3.z + v3.w);
+            }
+            if (i4 < dim4) {
+                uint idx = in_base + i4 * 4u;
+                v4 = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v4.x + v4.y) + (v4.z + v4.w);
+            }
+            float mean = reduce64(sum) / float(dim);
+            if (gl_NumSubgroups > 1u) barrier();
+            float var = 0.0;
+            vec4 mv = vec4(mean);
+            if (i0 < dim4) { vec4 d = v0 - mv; var += dot(d, d); }
+            if (i1 < dim4) { vec4 d = v1 - mv; var += dot(d, d); }
+            if (i2 < dim4) { vec4 d = v2 - mv; var += dot(d, d); }
+            if (i3 < dim4) { vec4 d = v3 - mv; var += dot(d, d); }
+            if (i4 < dim4) { vec4 d = v4 - mv; var += dot(d, d); }
+            float total_var = reduce64(var);
+            float inv_std = inversesqrt(total_var / float(dim) + pc.eps);
+            if (i0 < dim4) {
+                uint o = i0 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v0 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i1 < dim4) {
+                uint o = i1 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v1 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i2 < dim4) {
+                uint o = i2 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v2 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i3 < dim4) {
+                uint o = i3 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v3 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            if (i4 < dim4) {
+                uint o = i4 * 4u; uint oi = out_base + o;
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v4 - mv) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+            return;
+        }
+        float sum = 0.0;
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint idx = in_base + i4 * 4u;
+                vec4 v = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+                sum += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                sum += in_data[in_base + i];
+            }
+        }
+        float mean = reduce64(sum) / float(dim);
+        if (gl_NumSubgroups > 1u) barrier();
+        float var = 0.0;
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint idx = in_base + i4 * 4u;
+                vec4 d = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]) - vec4(mean);
+                var += dot(d, d);
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                float d = in_data[in_base + i] - mean;
+                var += d * d;
+            }
+        }
+        float total_var = reduce64(var);
+        float inv_std = inversesqrt(total_var / float(dim) + pc.eps);
+        if (vec_ok) {
+            uint dim4 = dim >> 2;
+            for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+                uint o = i4 * 4u;
+                uint ii = in_base + o;
+                uint oi = out_base + o;
+                vec4 v = vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+                vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+                vec4 bv = vec4(b_data[o], b_data[o + 1u], b_data[o + 2u], b_data[o + 3u]);
+                vec4 r = (v - vec4(mean)) * inv_std * wv + bv;
+                out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+            }
+        } else {
+            for (uint i = tid; i < dim; i += 64u) {
+                out_data[out_base + i] = (in_data[in_base + i] - mean) * inv_std * w_data[i] + b_data[i];
+            }
+        }
+        return;
+    }
+
+    // mode 0 (RMSNorm rows) and mode 1 (RMSNorm heads)
+    float ss = 0.0;
+    if (vec_ok) {
+        uint dim4 = dim >> 2;
+        for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+            uint idx = in_base + i4 * 4u;
+            vec4 v = vec4(in_data[idx], in_data[idx + 1u], in_data[idx + 2u], in_data[idx + 3u]);
+            ss += dot(v, v);
+        }
+    } else {
+        for (uint i = tid; i < dim; i += 64u) {
+            float v = in_data[in_base + i];
+            ss += v * v;
+        }
+    }
+    float total_ss = reduce64(ss);
+    float inv_rms = inversesqrt(total_ss / float(dim) + pc.eps);
+    if (vec_ok) {
+        uint dim4 = dim >> 2;
+        for (uint i4 = tid; i4 < dim4; i4 += 64u) {
+            uint o = i4 * 4u;
+            uint ii = in_base + o;
+            uint oi = out_base + o;
+            vec4 v = vec4(in_data[ii], in_data[ii + 1u], in_data[ii + 2u], in_data[ii + 3u]);
+            vec4 wv = vec4(w_data[o], w_data[o + 1u], w_data[o + 2u], w_data[o + 3u]);
+            vec4 r = v * inv_rms * wv;
+            out_data[oi + 0u] = r.x; out_data[oi + 1u] = r.y; out_data[oi + 2u] = r.z; out_data[oi + 3u] = r.w;
+        }
+    } else {
+        for (uint i = tid; i < dim; i += 64u) {
+            out_data[out_base + i] = in_data[in_base + i] * inv_rms * w_data[i];
+        }
+    }
+}

@@ -29,7 +29,7 @@ layout(push_constant) uniform Push {
     uint qs_word_off;   // multiple of 32 (16 uvec2)
     uint sc_word_off;
     uint b_off;
-    uint flags;
+    uint flags;         // bit0 = has_bias, bit1 = add_residual, bit2 = gelu_erf, bit3 = silu
     float alpha;
 } pc;
 
@@ -43,6 +43,95 @@ shared uint  s_x[8][65];
 shared float s_ws[64];
 shared float s_xs[64];
 
+#define RK_DP4A_64_COMPUTE_BLOCK()                                              \
+    do {                                                                        \
+        int i00 = 0, i01 = 0, i02 = 0, i03 = 0;                                 \
+        int i10 = 0, i11 = 0, i12 = 0, i13 = 0;                                 \
+        int i20 = 0, i21 = 0, i22 = 0, i23 = 0;                                 \
+        int i30 = 0, i31 = 0, i32 = 0, i33 = 0;                                 \
+        for (uint w = 0u; w < 8u; ++w) {                                        \
+            uint w0 = s_w[w][n_local + 0u];                                     \
+            uint w1 = s_w[w][n_local + 1u];                                     \
+            uint w2 = s_w[w][n_local + 2u];                                     \
+            uint w3 = s_w[w][n_local + 3u];                                     \
+            uint x0 = s_x[w][m_local + 0u];                                     \
+            uint x1 = s_x[w][m_local + 1u];                                     \
+            uint x2 = s_x[w][m_local + 2u];                                     \
+            uint x3 = s_x[w][m_local + 3u];                                     \
+            i00 = rk_sdot4_acc(w0, x0, i00);                                    \
+            i01 = rk_sdot4_acc(w0, x1, i01);                                    \
+            i02 = rk_sdot4_acc(w0, x2, i02);                                    \
+            i03 = rk_sdot4_acc(w0, x3, i03);                                    \
+            i10 = rk_sdot4_acc(w1, x0, i10);                                    \
+            i11 = rk_sdot4_acc(w1, x1, i11);                                    \
+            i12 = rk_sdot4_acc(w1, x2, i12);                                    \
+            i13 = rk_sdot4_acc(w1, x3, i13);                                    \
+            i20 = rk_sdot4_acc(w2, x0, i20);                                    \
+            i21 = rk_sdot4_acc(w2, x1, i21);                                    \
+            i22 = rk_sdot4_acc(w2, x2, i22);                                    \
+            i23 = rk_sdot4_acc(w2, x3, i23);                                    \
+            i30 = rk_sdot4_acc(w3, x0, i30);                                    \
+            i31 = rk_sdot4_acc(w3, x1, i31);                                    \
+            i32 = rk_sdot4_acc(w3, x2, i32);                                    \
+            i33 = rk_sdot4_acc(w3, x3, i33);                                    \
+        }                                                                       \
+        float ws0 = s_ws[n_local + 0u];                                         \
+        float ws1 = s_ws[n_local + 1u];                                         \
+        float ws2 = s_ws[n_local + 2u];                                         \
+        float ws3 = s_ws[n_local + 3u];                                         \
+        float xs0 = s_xs[m_local + 0u];                                         \
+        float xs1 = s_xs[m_local + 1u];                                         \
+        float xs2 = s_xs[m_local + 2u];                                         \
+        float xs3 = s_xs[m_local + 3u];                                         \
+        a00 = fma(float(i00), ws0 * xs0, a00);                                  \
+        a01 = fma(float(i01), ws0 * xs1, a01);                                  \
+        a02 = fma(float(i02), ws0 * xs2, a02);                                  \
+        a03 = fma(float(i03), ws0 * xs3, a03);                                  \
+        a10 = fma(float(i10), ws1 * xs0, a10);                                  \
+        a11 = fma(float(i11), ws1 * xs1, a11);                                  \
+        a12 = fma(float(i12), ws1 * xs2, a12);                                  \
+        a13 = fma(float(i13), ws1 * xs3, a13);                                  \
+        a20 = fma(float(i20), ws2 * xs0, a20);                                  \
+        a21 = fma(float(i21), ws2 * xs1, a21);                                  \
+        a22 = fma(float(i22), ws2 * xs2, a22);                                  \
+        a23 = fma(float(i23), ws2 * xs3, a23);                                  \
+        a30 = fma(float(i30), ws3 * xs0, a30);                                  \
+        a31 = fma(float(i31), ws3 * xs1, a31);                                  \
+        a32 = fma(float(i32), ws3 * xs2, a32);                                  \
+        a33 = fma(float(i33), ws3 * xs3, a33);                                  \
+    } while (false)
+
+#define RK_STORE_ELEM(row_val, tok_off, val_expr)                               \
+    do {                                                                        \
+        uint tok = m_base + m_local + (tok_off);                                \
+        if (tok < pc.M) {                                                       \
+            float val = (val_expr) + bv;                                        \
+            if (apply_gelu) {                                                   \
+                val = rk_gelu_erf(val);                                         \
+            } else if (apply_silu) {                                            \
+                val = rk_silu(val);                                             \
+            }                                                                   \
+            uint idx = pc.out_off + tok * pc.N + (row_val);                     \
+            if (add_res) {                                                      \
+                out_data[idx] += val * pc.alpha;                                \
+            } else {                                                            \
+                out_data[idx] = val;                                            \
+            }                                                                   \
+        }                                                                       \
+    } while (false)
+
+#define RK_STORE_ROW(r_idx, v0, v1, v2, v3)                                     \
+    do {                                                                        \
+        uint row = n_base + n_local + (r_idx);                                  \
+        if (row < pc.N) {                                                       \
+            float bv = has_bias ? b_data[pc.b_off + row] : 0.0;                 \
+            RK_STORE_ELEM(row, 0u, (v0));                                       \
+            RK_STORE_ELEM(row, 1u, (v1));                                       \
+            RK_STORE_ELEM(row, 2u, (v2));                                       \
+            RK_STORE_ELEM(row, 3u, (v3));                                       \
+        }                                                                       \
+    } while (false)
+
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..255
     uint tx = tid & 15u;               // 0..15 -> 4 M tokens per thread
@@ -53,12 +142,10 @@ void main() {
     uint n_local = ty * 4u;
     uint m_local = tx * 4u;
 
-    float acc[4][4];
-    for (uint r = 0u; r < 4u; ++r) {
-        for (uint c = 0u; c < 4u; ++c) {
-            acc[r][c] = 0.0;
-        }
-    }
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
 
     uint n_blocks = pc.K >> 5;
     uint load_row = tid >> 2;      // 0..63
@@ -73,120 +160,86 @@ void main() {
     uint qs_v2_row = (pc.qs_word_off + g_n * pc.row_qs_words) >> 1;
     uint sc_row_off = pc.sc_word_off + g_n * pc.row_sc_words;
 
-    for (uint b = 0u; b < n_blocks; ++b) {
+    if (n_blocks > 0u) {
+        // Prologue: load block 0 into LDS.
+        uvec2 cur_qw = uvec2(0u);
+        float cur_ws = 0.0;
         if (valid_n) {
-            uvec2 qw = qs_v2[qs_v2_row + b * 4u + col_v2];
-            s_w[col_k + 0u][load_row] = qw.x;
-            s_w[col_k + 1u][load_row] = qw.y;
+            cur_qw = qs_v2[qs_v2_row + col_v2];
             if (col_v2 == 0u) {
-                uint sc_word = sc_data[sc_row_off + (b >> 1)];
-                s_ws[load_row] = ((b & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
-            }
-        } else {
-            s_w[col_k + 0u][load_row] = 0u;
-            s_w[col_k + 1u][load_row] = 0u;
-            if (col_v2 == 0u) {
-                s_ws[load_row] = 0.0;
+                cur_ws = f16_lo(sc_data[sc_row_off]);
             }
         }
-
+        uvec2 cur_xw = uvec2(0u);
+        float cur_xs = 0.0;
         if (valid_m) {
-            uint xblk = g_m * n_blocks + b;
-            uvec2 xw = xq_v2[xblk * 4u + col_v2];
-            s_x[col_k + 0u][load_row] = xw.x;
-            s_x[col_k + 1u][load_row] = xw.y;
+            uint xblk0 = g_m * n_blocks;
+            cur_xw = xq_v2[xblk0 * 4u + col_v2];
             if (col_v2 == 0u) {
-                s_xs[load_row] = xq_scales[xblk];
-            }
-        } else {
-            s_x[col_k + 0u][load_row] = 0u;
-            s_x[col_k + 1u][load_row] = 0u;
-            if (col_v2 == 0u) {
-                s_xs[load_row] = 0.0;
+                cur_xs = xq_scales[xblk0];
             }
         }
-
+        s_w[col_k + 0u][load_row] = cur_qw.x;
+        s_w[col_k + 1u][load_row] = cur_qw.y;
+        if (col_v2 == 0u) {
+            s_ws[load_row] = cur_ws;
+        }
+        s_x[col_k + 0u][load_row] = cur_xw.x;
+        s_x[col_k + 1u][load_row] = cur_xw.y;
+        if (col_v2 == 0u) {
+            s_xs[load_row] = cur_xs;
+        }
         barrier();
 
-        int iacc[4][4];
-        for (uint r = 0u; r < 4u; ++r) {
-            for (uint c = 0u; c < 4u; ++c) {
-                iacc[r][c] = 0;
+        // Software-pipelined loop: prefetch block b+1 into registers while computing block b.
+        for (uint b = 0u; b + 1u < n_blocks; ++b) {
+            uint nb = b + 1u;
+            uvec2 next_qw = uvec2(0u);
+            float next_ws = 0.0;
+            if (valid_n) {
+                next_qw = qs_v2[qs_v2_row + nb * 4u + col_v2];
+                if (col_v2 == 0u) {
+                    uint sc_word = sc_data[sc_row_off + (nb >> 1)];
+                    next_ws = ((nb & 1u) == 0u) ? f16_lo(sc_word) : f16_hi(sc_word);
+                }
             }
+            uvec2 next_xw = uvec2(0u);
+            float next_xs = 0.0;
+            if (valid_m) {
+                uint xblk = g_m * n_blocks + nb;
+                next_xw = xq_v2[xblk * 4u + col_v2];
+                if (col_v2 == 0u) {
+                    next_xs = xq_scales[xblk];
+                }
+            }
+
+            RK_DP4A_64_COMPUTE_BLOCK();
+
+            barrier();
+            s_w[col_k + 0u][load_row] = next_qw.x;
+            s_w[col_k + 1u][load_row] = next_qw.y;
+            if (col_v2 == 0u) {
+                s_ws[load_row] = next_ws;
+            }
+            s_x[col_k + 0u][load_row] = next_xw.x;
+            s_x[col_k + 1u][load_row] = next_xw.y;
+            if (col_v2 == 0u) {
+                s_xs[load_row] = next_xs;
+            }
+            barrier();
         }
 
-        for (uint w = 0u; w < 8u; ++w) {
-            uint w0 = s_w[w][n_local + 0u];
-            uint w1 = s_w[w][n_local + 1u];
-            uint w2 = s_w[w][n_local + 2u];
-            uint w3 = s_w[w][n_local + 3u];
-            uint x0 = s_x[w][m_local + 0u];
-            uint x1 = s_x[w][m_local + 1u];
-            uint x2 = s_x[w][m_local + 2u];
-            uint x3 = s_x[w][m_local + 3u];
-            iacc[0][0] = rk_sdot4_acc(w0, x0, iacc[0][0]);
-            iacc[0][1] = rk_sdot4_acc(w0, x1, iacc[0][1]);
-            iacc[0][2] = rk_sdot4_acc(w0, x2, iacc[0][2]);
-            iacc[0][3] = rk_sdot4_acc(w0, x3, iacc[0][3]);
-            iacc[1][0] = rk_sdot4_acc(w1, x0, iacc[1][0]);
-            iacc[1][1] = rk_sdot4_acc(w1, x1, iacc[1][1]);
-            iacc[1][2] = rk_sdot4_acc(w1, x2, iacc[1][2]);
-            iacc[1][3] = rk_sdot4_acc(w1, x3, iacc[1][3]);
-            iacc[2][0] = rk_sdot4_acc(w2, x0, iacc[2][0]);
-            iacc[2][1] = rk_sdot4_acc(w2, x1, iacc[2][1]);
-            iacc[2][2] = rk_sdot4_acc(w2, x2, iacc[2][2]);
-            iacc[2][3] = rk_sdot4_acc(w2, x3, iacc[2][3]);
-            iacc[3][0] = rk_sdot4_acc(w3, x0, iacc[3][0]);
-            iacc[3][1] = rk_sdot4_acc(w3, x1, iacc[3][1]);
-            iacc[3][2] = rk_sdot4_acc(w3, x2, iacc[3][2]);
-            iacc[3][3] = rk_sdot4_acc(w3, x3, iacc[3][3]);
-        }
-
-        float ws0 = s_ws[n_local + 0u];
-        float ws1 = s_ws[n_local + 1u];
-        float ws2 = s_ws[n_local + 2u];
-        float ws3 = s_ws[n_local + 3u];
-        float xs0 = s_xs[m_local + 0u];
-        float xs1 = s_xs[m_local + 1u];
-        float xs2 = s_xs[m_local + 2u];
-        float xs3 = s_xs[m_local + 3u];
-        acc[0][0] = fma(float(iacc[0][0]), ws0 * xs0, acc[0][0]);
-        acc[0][1] = fma(float(iacc[0][1]), ws0 * xs1, acc[0][1]);
-        acc[0][2] = fma(float(iacc[0][2]), ws0 * xs2, acc[0][2]);
-        acc[0][3] = fma(float(iacc[0][3]), ws0 * xs3, acc[0][3]);
-        acc[1][0] = fma(float(iacc[1][0]), ws1 * xs0, acc[1][0]);
-        acc[1][1] = fma(float(iacc[1][1]), ws1 * xs1, acc[1][1]);
-        acc[1][2] = fma(float(iacc[1][2]), ws1 * xs2, acc[1][2]);
-        acc[1][3] = fma(float(iacc[1][3]), ws1 * xs3, acc[1][3]);
-        acc[2][0] = fma(float(iacc[2][0]), ws2 * xs0, acc[2][0]);
-        acc[2][1] = fma(float(iacc[2][1]), ws2 * xs1, acc[2][1]);
-        acc[2][2] = fma(float(iacc[2][2]), ws2 * xs2, acc[2][2]);
-        acc[2][3] = fma(float(iacc[2][3]), ws2 * xs3, acc[2][3]);
-        acc[3][0] = fma(float(iacc[3][0]), ws3 * xs0, acc[3][0]);
-        acc[3][1] = fma(float(iacc[3][1]), ws3 * xs1, acc[3][1]);
-        acc[3][2] = fma(float(iacc[3][2]), ws3 * xs2, acc[3][2]);
-        acc[3][3] = fma(float(iacc[3][3]), ws3 * xs3, acc[3][3]);
-
-        barrier();
+        // Epilogue: compute final block (n_blocks - 1).
+        RK_DP4A_64_COMPUTE_BLOCK();
     }
 
-    bool has_bias = (pc.flags & 1u) != 0u;
-    bool add_res  = (pc.flags & 2u) != 0u;
+    bool has_bias   = (pc.flags & 1u) != 0u;
+    bool add_res    = (pc.flags & 2u) != 0u;
+    bool apply_gelu = (pc.flags & 4u) != 0u;
+    bool apply_silu = (pc.flags & 8u) != 0u;
 
-    for (uint r = 0u; r < 4u; ++r) {
-        uint row = n_base + n_local + r;
-        if (row >= pc.N) continue;
-        float bv = has_bias ? b_data[pc.b_off + row] : 0.0;
-        for (uint c = 0u; c < 4u; ++c) {
-            uint tok = m_base + m_local + c;
-            if (tok >= pc.M) continue;
-            float val = acc[r][c] + bv;
-            uint idx = pc.out_off + tok * pc.N + row;
-            if (add_res) {
-                out_data[idx] += val * pc.alpha;
-            } else {
-                out_data[idx] = val;
-            }
-        }
-    }
+    RK_STORE_ROW(0u, a00, a01, a02, a03);
+    RK_STORE_ROW(1u, a10, a11, a12, a13);
+    RK_STORE_ROW(2u, a20, a21, a22, a23);
+    RK_STORE_ROW(3u, a30, a31, a32, a33);
 }

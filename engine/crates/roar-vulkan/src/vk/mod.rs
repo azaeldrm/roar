@@ -54,8 +54,8 @@ pub fn select_vk_tier(
     env_override: Option<&str>,
 ) -> VkTier {
     let want_dp4a = cfg!(roar_has_dp4a) && has_dp4a;
-    let has_sg_shuf = (subgroup_ops & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0
-        || (subgroup_ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    let has_sg_basic = (subgroup_ops & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+    let has_sg_shuf = has_sg_basic && (subgroup_ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
     let is_mali = vendor_id == VENDOR_ARM_MALI
         && device_type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
         && subgroup_size == 16
@@ -416,22 +416,35 @@ pub fn probe_vulkan_gpu() -> Option<[i32; 3]> {
 
 pub struct Pipelines {
     pub conv2d_sub: VkPipeline,
+    pub pw_conv2d: VkPipeline,
     pub dw_conv1d: VkPipeline,
     pub norm: VkPipeline,
+    pub norm_sg: VkPipeline,
     pub elem: VkPipeline,
     pub rope: VkPipeline,
     pub q8_gemm_f32: VkPipeline,
     pub q8_gemm_f32_64: VkPipeline,
+    pub q8_gemm_smallm: VkPipeline,
     pub q8_gemv: VkPipeline,
+    pub q8_gemv_sg: VkPipeline,
+    pub q8_gemv_sg_small: VkPipeline,
     pub f32_gemm: VkPipeline,
     pub f16_gemm: VkPipeline,
     pub enc_attn: VkPipeline,
     pub enc_attn_hd64: VkPipeline,
+    pub enc_attn_hd64_sg: VkPipeline,
+    pub enc_attn_hd64_f16: VkPipeline,
+    pub enc_attn_hd128_sg: VkPipeline,
     pub rel_pos_shift: VkPipeline,
+    pub rel_pos_shift_sg: VkPipeline,
     pub dec_attn: VkPipeline,
+    pub dec_attn_sg: VkPipeline,
     pub kv_write: VkPipeline,
+    pub kv_write_f16: VkPipeline,
     pub argmax_s1: VkPipeline,
     pub argmax_s2: VkPipeline,
+    pub whisper_pick_s1: VkPipeline,
+    pub whisper_pick_s2: VkPipeline,
     pub q8_gemm_mali: VkPipeline,
     pub quant_act: VkPipeline,
     pub q8_gemm_dp4a: VkPipeline,
@@ -442,22 +455,35 @@ impl Default for Pipelines {
     fn default() -> Self {
         Self {
             conv2d_sub: VK_NULL_HANDLE,
+            pw_conv2d: VK_NULL_HANDLE,
             dw_conv1d: VK_NULL_HANDLE,
             norm: VK_NULL_HANDLE,
+            norm_sg: VK_NULL_HANDLE,
             elem: VK_NULL_HANDLE,
             rope: VK_NULL_HANDLE,
             q8_gemm_f32: VK_NULL_HANDLE,
             q8_gemm_f32_64: VK_NULL_HANDLE,
+            q8_gemm_smallm: VK_NULL_HANDLE,
             q8_gemv: VK_NULL_HANDLE,
+            q8_gemv_sg: VK_NULL_HANDLE,
+            q8_gemv_sg_small: VK_NULL_HANDLE,
             f32_gemm: VK_NULL_HANDLE,
             f16_gemm: VK_NULL_HANDLE,
             enc_attn: VK_NULL_HANDLE,
             enc_attn_hd64: VK_NULL_HANDLE,
+            enc_attn_hd64_sg: VK_NULL_HANDLE,
+            enc_attn_hd64_f16: VK_NULL_HANDLE,
+            enc_attn_hd128_sg: VK_NULL_HANDLE,
             rel_pos_shift: VK_NULL_HANDLE,
+            rel_pos_shift_sg: VK_NULL_HANDLE,
             dec_attn: VK_NULL_HANDLE,
+            dec_attn_sg: VK_NULL_HANDLE,
             kv_write: VK_NULL_HANDLE,
+            kv_write_f16: VK_NULL_HANDLE,
             argmax_s1: VK_NULL_HANDLE,
             argmax_s2: VK_NULL_HANDLE,
+            whisper_pick_s1: VK_NULL_HANDLE,
+            whisper_pick_s2: VK_NULL_HANDLE,
             q8_gemm_mali: VK_NULL_HANDLE,
             quant_act: VK_NULL_HANDLE,
             q8_gemm_dp4a: VK_NULL_HANDLE,
@@ -489,6 +515,10 @@ pub struct VkContext {
     pub min_ssbo_offset_align: usize,
     pub max_shared_mem: usize,
     pub subgroup_size: u32,
+    pub subgroup_ops: VkFlags,
+    pub has_sg_shuf: bool,
+    pub has_sg_arith: bool,
+    pub use_fp16_kv: bool,
     pub has_fp16: bool,
     pub has_dp4a: bool,
     pub tier: VkTier,
@@ -713,6 +743,7 @@ impl VkContext {
         // Query subgroup properties & optional Vulkan 1.2/1.3 features safely.
         let mut subgroup_size = 32u32;
         let mut subgroup_ops: VkFlags = 0;
+        let mut subgroup_stages: VkFlags = 0;
         if let Some(gp2) = get_physical_device_properties2 {
             let mut sg = VkPhysicalDeviceSubgroupProperties {
                 s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
@@ -727,7 +758,12 @@ impl VkContext {
             unsafe { gp2(chosen_pd, &mut p2) };
             subgroup_size = sg.subgroup_size;
             subgroup_ops = sg.supported_operations;
+            subgroup_stages = sg.supported_stages;
         }
+        let sg_compute = (subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            && (subgroup_ops & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+        let has_sg_shuf = sg_compute && (subgroup_ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+        let has_sg_arith = sg_compute && (subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
 
         let can_vk12 = req_api >= VK_API_VERSION_1_2 && chosen_props.api_version >= VK_API_VERSION_1_2;
         let can_vk13 = req_api >= VK_API_VERSION_1_3 && chosen_props.api_version >= VK_API_VERSION_1_3;
@@ -1149,22 +1185,48 @@ impl VkContext {
             env_tier.as_deref(),
         );
 
+        let default_max_macs = if tier == VkTier::Dp4aVk13
+            || chosen_props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        {
+            VK_MAX_SUBMIT_MACS_DEFAULT
+        } else {
+            VK_MAX_SUBMIT_MACS_MOBILE_BASELINE
+        };
         let max_submit_macs = std::env::var("ROAR_VK_MAX_SUBMIT_MACS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(VK_MAX_SUBMIT_MACS_DEFAULT);
+            .unwrap_or(default_max_macs);
 
-        // Compile pipelines for all required shaders (+ Mali + optional DP4A).
+        let env_flag = |key: &str| -> bool {
+            std::env::var(key)
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        let no_sg = env_flag("ROAR_VK_NO_SG");
+        let use_fp16_kv = !env_flag("ROAR_VK_KV_FP32");
+        let attn_f32 = env_flag("ROAR_VK_ATTN_F32");
+
+        // Compile pipelines for all required shaders (+ subgroup + Mali + optional DP4A).
         let mk = |spv: &[u8], n_bind: usize, name: &str| -> RoarResult<VkPipeline> {
             create_compute_pipeline(&fns, device, pipeline_cache, pipe_layout[n_bind - 1], spv, name)
         };
         let can_64_lds = max_shared_mem >= 17 * 1024;
         let can_attn64_lds = max_shared_mem >= 16 * 1024;
+        let sg_mult8 = matches!(subgroup_size, 8 | 16 | 32 | 64);
+        let sg_mult16 = matches!(subgroup_size, 16 | 32 | 64);
+        let enable_sg_shuf = !no_sg && has_sg_shuf;
+        let enable_sg_arith = !no_sg && has_sg_arith;
         let pipes = Pipelines {
             conv2d_sub: mk(spirv::RK_CONV2D_SUB, 4, "rk_conv2d_sub")?,
+            pw_conv2d: mk(spirv::RK_PW_CONV2D, 4, "rk_pw_conv2d")?,
             dw_conv1d: mk(spirv::RK_DW_CONV1D, 6, "rk_dw_conv1d")?,
             norm: mk(spirv::RK_NORM, 5, "rk_norm")?,
+            norm_sg: if enable_sg_arith && sg_mult16 {
+                mk(spirv::RK_NORM_SG, 5, "rk_norm_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             elem: mk(spirv::RK_ELEM, 5, "rk_elem")?,
             rope: mk(spirv::RK_ROPE, 3, "rk_rope")?,
             q8_gemm_f32: mk(spirv::RK_Q8_GEMM_F32, 5, "rk_q8_gemm_f32")?,
@@ -1173,7 +1235,22 @@ impl VkContext {
             } else {
                 VK_NULL_HANDLE
             },
+            q8_gemm_smallm: if enable_sg_shuf && sg_mult8 {
+                mk(spirv::RK_Q8_GEMM_SMALLM, 5, "rk_q8_gemm_smallm").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             q8_gemv: mk(spirv::RK_Q8_GEMV, 5, "rk_q8_gemv")?,
+            q8_gemv_sg: if enable_sg_shuf && sg_mult8 {
+                mk(spirv::RK_Q8_GEMV_SG, 5, "rk_q8_gemv_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
+            q8_gemv_sg_small: if enable_sg_shuf && sg_mult8 {
+                mk(spirv::RK_Q8_GEMV_SG_SMALL, 5, "rk_q8_gemv_sg_small").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             f32_gemm: mk(spirv::RK_F32_GEMM, 4, "rk_f32_gemm")?,
             f16_gemm: mk(spirv::RK_F16_GEMM, 4, "rk_f16_gemm")?,
             enc_attn: mk(spirv::RK_ENC_ATTN, 4, "rk_enc_attn")?,
@@ -1182,12 +1259,46 @@ impl VkContext {
             } else {
                 VK_NULL_HANDLE
             },
+            enc_attn_hd64_sg: if enable_sg_shuf && sg_mult8 && can_attn64_lds {
+                mk(spirv::RK_ENC_ATTN_HD64_SG, 4, "rk_enc_attn_hd64_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
+            enc_attn_hd64_f16: if can_vk12
+                && has_fp16
+                && enable_sg_shuf
+                && sg_mult8
+                && max_shared_mem >= 8192
+                && !attn_f32
+            {
+                mk(spirv::RK_ENC_ATTN_HD64_F16, 4, "rk_enc_attn_hd64_f16").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
+            enc_attn_hd128_sg: if enable_sg_shuf && sg_mult16 && can_attn64_lds {
+                mk(spirv::RK_ENC_ATTN_HD128_SG, 4, "rk_enc_attn_hd128_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             rel_pos_shift: mk(spirv::RK_REL_POS_SHIFT, 7, "rk_rel_pos_shift")?,
+            rel_pos_shift_sg: if enable_sg_shuf && sg_mult16 && can_attn64_lds {
+                mk(spirv::RK_REL_POS_SHIFT_SG, 7, "rk_rel_pos_shift_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             dec_attn: mk(spirv::RK_DEC_ATTN, 4, "rk_dec_attn")?,
+            dec_attn_sg: if enable_sg_shuf && sg_mult16 {
+                mk(spirv::RK_DEC_ATTN_SG, 4, "rk_dec_attn_sg").unwrap_or(VK_NULL_HANDLE)
+            } else {
+                VK_NULL_HANDLE
+            },
             kv_write: mk(spirv::RK_KV_WRITE, 2, "rk_kv_write")?,
+            kv_write_f16: mk(spirv::RK_KV_WRITE_F16, 2, "rk_kv_write_f16")?,
             argmax_s1: mk(spirv::RK_ARGMAX_S1, 3, "rk_argmax_s1")?,
             argmax_s2: mk(spirv::RK_ARGMAX_S2, 3, "rk_argmax_s2")?,
-            q8_gemm_mali: if tier == VkTier::MaliValhall {
+            whisper_pick_s1: mk(spirv::RK_WHISPER_PICK_S1, 5, "rk_whisper_pick_s1")?,
+            whisper_pick_s2: mk(spirv::RK_WHISPER_PICK_S2, 5, "rk_whisper_pick_s2")?,
+            q8_gemm_mali: if enable_sg_shuf && tier == VkTier::MaliValhall {
                 mk(spirv::RK_Q8_GEMM_MALI, 5, "rk_q8_gemm_mali").unwrap_or(VK_NULL_HANDLE)
             } else {
                 VK_NULL_HANDLE
@@ -1239,6 +1350,10 @@ impl VkContext {
             min_ssbo_offset_align,
             max_shared_mem,
             subgroup_size,
+            subgroup_ops,
+            has_sg_shuf,
+            has_sg_arith,
+            use_fp16_kv,
             has_fp16,
             has_dp4a,
             tier,
@@ -1329,22 +1444,35 @@ impl Drop for VkContext {
         let p = &self.pipes;
         let all_pipes = [
             p.conv2d_sub,
+            p.pw_conv2d,
             p.dw_conv1d,
             p.norm,
+            p.norm_sg,
             p.elem,
             p.rope,
             p.q8_gemm_f32,
             p.q8_gemm_f32_64,
+            p.q8_gemm_smallm,
             p.q8_gemv,
+            p.q8_gemv_sg,
+            p.q8_gemv_sg_small,
             p.f32_gemm,
             p.f16_gemm,
             p.enc_attn,
             p.enc_attn_hd64,
+            p.enc_attn_hd64_sg,
+            p.enc_attn_hd64_f16,
+            p.enc_attn_hd128_sg,
             p.rel_pos_shift,
+            p.rel_pos_shift_sg,
             p.dec_attn,
+            p.dec_attn_sg,
             p.kv_write,
+            p.kv_write_f16,
             p.argmax_s1,
             p.argmax_s2,
+            p.whisper_pick_s1,
+            p.whisper_pick_s2,
             p.q8_gemm_mali,
             p.quant_act,
             p.q8_gemm_dp4a,
@@ -1400,12 +1528,42 @@ mod tests {
                 VENDOR_ARM_MALI,
                 VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
                 16,
-                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+                VK_SUBGROUP_FEATURE_BASIC_BIT
+                    | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+                    | VK_SUBGROUP_FEATURE_SHUFFLE_BIT,
                 true,
                 false,
                 None
             ),
             VkTier::MaliValhall
+        );
+        // SHUFFLE_RELATIVE_BIT alone without SHUFFLE_BIT (needed for subgroupShuffleXor) stays on BaselineVk11.
+        assert_eq!(
+            select_vk_tier(
+                VENDOR_ARM_MALI,
+                VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                16,
+                VK_SUBGROUP_FEATURE_BASIC_BIT
+                    | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+                    | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+                true,
+                false,
+                None
+            ),
+            VkTier::BaselineVk11
+        );
+        // Missing BASIC_BIT disables Mali subgroup tier.
+        assert_eq!(
+            select_vk_tier(
+                VENDOR_ARM_MALI,
+                VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                16,
+                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT,
+                true,
+                false,
+                None
+            ),
+            VkTier::BaselineVk11
         );
         // Adreno 7xx+ selects Dp4aVk13 when Vulkan 1.3 DP4A is compiled in, else BaselineVk11.
         let expected_adreno = if cfg!(roar_has_dp4a) {
@@ -1418,7 +1576,9 @@ mod tests {
                 VENDOR_QUALCOMM,
                 VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
                 64,
-                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+                VK_SUBGROUP_FEATURE_BASIC_BIT
+                    | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+                    | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
                 true,
                 true,
                 None

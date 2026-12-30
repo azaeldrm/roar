@@ -1,0 +1,125 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#include "rk_common.glsl"
+
+// High-occupancy small-N zero-barrier planar-SoA Q8_0 GEMV (m == 1, N <= 1536).
+//   - local_size_x = 64 = 8 groups of 8 lanes (g = tid >> 3, lane = tid & 7).
+//   - 1 output row per 8-lane group = 8 rows/WG (4x more WGs than rk_q8_gemv_sg!).
+//   - ZERO barriers, ZERO LDS. Subgroup-size agnostic for any multiple of 8 (8, 16, 32, 64).
+//   - Integer-decoded FP16 scales (Adreno subnormal FTZ safe).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { vec4 x_v4[];      };
+layout(std430, binding = 1) readonly buffer QsBuf  { uvec4 qs_v4[];    };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];   };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];   };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint row_qs_words;
+    uint row_sc_words;
+    uint x_off;       // guaranteed multiple of 4
+    uint out_off;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint b_off;
+    uint flags;       // bit0 = bias, bit1 = add_res, bit2 = GELU_erf, bit3 = SiLU
+    float alpha;
+} pc;
+
+float dot16(uvec4 q, vec4 a, vec4 b, vec4 c, vec4 d) {
+    float s = 0.0;
+    s = fma(q8_lane(q.x, 0), a.x, s);
+    s = fma(q8_lane(q.x, 1), a.y, s);
+    s = fma(q8_lane(q.x, 2), a.z, s);
+    s = fma(q8_lane(q.x, 3), a.w, s);
+    s = fma(q8_lane(q.y, 0), b.x, s);
+    s = fma(q8_lane(q.y, 1), b.y, s);
+    s = fma(q8_lane(q.y, 2), b.z, s);
+    s = fma(q8_lane(q.y, 3), b.w, s);
+    s = fma(q8_lane(q.z, 0), c.x, s);
+    s = fma(q8_lane(q.z, 1), c.y, s);
+    s = fma(q8_lane(q.z, 2), c.z, s);
+    s = fma(q8_lane(q.z, 3), c.w, s);
+    s = fma(q8_lane(q.w, 0), d.x, s);
+    s = fma(q8_lane(q.w, 1), d.y, s);
+    s = fma(q8_lane(q.w, 2), d.z, s);
+    s = fma(q8_lane(q.w, 3), d.w, s);
+    return s;
+}
+
+float bf8_sum(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void write_out(uint row, float val) {
+    if ((pc.flags & 1u) != 0u) {
+        val += b_data[pc.b_off + row];
+    }
+    if ((pc.flags & 4u) != 0u) {
+        val = rk_gelu_erf(val);
+    } else if ((pc.flags & 8u) != 0u) {
+        val = rk_silu(val);
+    }
+    uint idx = pc.out_off + row;
+    if ((pc.flags & 2u) != 0u) {
+        out_data[idx] += val * pc.alpha;
+    } else {
+        out_data[idx] = val;
+    }
+}
+
+void main() {
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint g = tid >> 3;     // 0..7
+    uint lane = tid & 7u;  // 0..7
+
+    uint wg = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint row = wg * 8u + g;
+    bool valid = (row < pc.N);
+
+    uint n_blocks = pc.K >> 5;
+    uint x_off4 = pc.x_off >> 2;
+    uint qv_base = (pc.qs_word_off + row * pc.row_qs_words) >> 2;
+    uint sc_base = pc.sc_word_off + row * pc.row_sc_words;
+
+    float sum = 0.0;
+    if (valid) {
+        for (uint b = lane; b < n_blocks; b += 8u) {
+            uint xb4 = x_off4 + b * 8u;
+            uint b2 = b * 2u;
+
+            float bs = dot16(
+                qs_v4[qv_base + b2],
+                x_v4[xb4 + 0u],
+                x_v4[xb4 + 1u],
+                x_v4[xb4 + 2u],
+                x_v4[xb4 + 3u]
+            );
+            bs += dot16(
+                qs_v4[qv_base + b2 + 1u],
+                x_v4[xb4 + 4u],
+                x_v4[xb4 + 5u],
+                x_v4[xb4 + 6u],
+                x_v4[xb4 + 7u]
+            );
+
+            uint sw = sc_data[sc_base + (b >> 1)];
+            float d = ((b & 1u) != 0u) ? f16_hi(sw) : f16_lo(sw);
+            sum = fma(bs, d, sum);
+        }
+    }
+
+    sum = bf8_sum(sum);
+
+    if (lane == 0u && valid) {
+        write_out(row, sum);
+    }
+}

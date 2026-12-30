@@ -4,22 +4,32 @@ use roar_core::{LayerObserver, RoarError, RoarResult};
 use roar_cpu::cohere::decoder::DecodeResult;
 use roar_cpu::cohere::weights::HParams;
 
-use crate::vk::buffer::{alloc_buffer_raw, free_buffer, read_device_buffer, BufKind, VkBuf};
+use crate::vk::buffer::{
+    alloc_buffer_raw, free_buffer, invalidate_host_buf, prefault_read_volatile, read_device_buffer,
+    BufKind, VkBuf,
+};
+use crate::vk::ffi::{VkBufferCopy, VkDeviceSize};
+use crate::vk::push::{as_bytes, ActKind, ArgmaxS1Push, ArgmaxS2Push};
 use crate::vk::VkContext;
 
 use super::ops;
 use super::weights::GpuCohereWeights;
 
+const ARGMAX_N_PARTS: usize = 32;
+
 pub struct GpuDecoderState {
     max_ctx: usize,
     kv_dim: usize,
     dm: usize,
+    use_fp16_kv: bool,
 
     self_k: Vec<VkBuf>,
     self_v: Vec<VkBuf>,
     cross_k: Vec<VkBuf>,
     cross_v: Vec<VkBuf>,
     cross_cap: usize,
+    cross_tmp_k: VkBuf,
+    cross_tmp_v: VkBuf,
 
     x: VkBuf,
     h: VkBuf,
@@ -34,6 +44,11 @@ pub struct GpuDecoderState {
     logits_host: Vec<f32>,
     xq_qs: VkBuf,
     xq_sc: VkBuf,
+
+    argmax_part_val: VkBuf,
+    argmax_part_idx: VkBuf,
+    argmax_out_dev: VkBuf,
+    argmax_out_host: VkBuf,
 }
 
 impl GpuDecoderState {
@@ -43,6 +58,8 @@ impl GpuDecoderState {
         let kv_dim = hp.dec_n_kv_heads * hp.dec_head_dim;
         let n_layers = hp.dec_n_layers;
         let cross_cap = max_cross_frames.max(1);
+        let use_fp16_kv = ctx.use_fp16_kv && hp.dec_head_dim.is_multiple_of(2);
+        let kv_elem_bytes = if use_fp16_kv { 2 } else { 4 };
 
         let mut self_k = Vec::with_capacity(n_layers);
         let mut self_v = Vec::with_capacity(n_layers);
@@ -50,23 +67,31 @@ impl GpuDecoderState {
         let mut cross_v = Vec::with_capacity(n_layers);
 
         for _ in 0..n_layers {
-            self_k.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, max_ctx * kv_dim * 4, BufKind::Device)?);
-            self_v.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, max_ctx * kv_dim * 4, BufKind::Device)?);
-            cross_k.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, cross_cap * dm * 4, BufKind::Device)?);
-            cross_v.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, cross_cap * dm * 4, BufKind::Device)?);
+            self_k.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, max_ctx * kv_dim * kv_elem_bytes, BufKind::Device)?);
+            self_v.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, max_ctx * kv_dim * kv_elem_bytes, BufKind::Device)?);
+            cross_k.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, cross_cap * dm * kv_elem_bytes, BufKind::Device)?);
+            cross_v.push(alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, cross_cap * dm * kv_elem_bytes, BufKind::Device)?);
         }
 
         let logits_gpu = alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, hp.vocab_size * 4, BufKind::Device)?;
+        let argmax_part_val = alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, ARGMAX_N_PARTS * 4, BufKind::Device)?;
+        let argmax_part_idx = alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, ARGMAX_N_PARTS * 4, BufKind::Device)?;
+        let argmax_out_dev = alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, 16, BufKind::Device)?;
+        let argmax_out_host = alloc_buffer_raw(&ctx.fns, ctx.device, &ctx.mem_props, ctx.is_uma, 16, BufKind::HostReadback)?;
+        prefault_read_volatile(&argmax_out_host);
 
         Ok(Self {
             max_ctx,
             kv_dim,
             dm,
+            use_fp16_kv,
             self_k,
             self_v,
             cross_k,
             cross_v,
             cross_cap,
+            cross_tmp_k: VkBuf::default(),
+            cross_tmp_v: VkBuf::default(),
             x: VkBuf::default(),
             h: VkBuf::default(),
             q: VkBuf::default(),
@@ -80,6 +105,10 @@ impl GpuDecoderState {
             logits_host: vec![0.0f32; hp.vocab_size],
             xq_qs: VkBuf::default(),
             xq_sc: VkBuf::default(),
+            argmax_part_val,
+            argmax_part_idx,
+            argmax_out_dev,
+            argmax_out_host,
         })
     }
 
@@ -98,7 +127,8 @@ impl GpuDecoderState {
         if t_valid <= self.cross_cap {
             return Ok(());
         }
-        let bytes = t_valid * self.dm * 4;
+        let kv_elem_bytes = if self.use_fp16_kv { 2 } else { 4 };
+        let bytes = t_valid * self.dm * kv_elem_bytes;
         for ck in &mut self.cross_k {
             Self::ensure_buf(ctx, ck, bytes)?;
         }
@@ -136,6 +166,8 @@ impl GpuDecoderState {
         for b in &mut self.self_v { free_buffer(ctx, b); }
         for b in &mut self.cross_k { free_buffer(ctx, b); }
         for b in &mut self.cross_v { free_buffer(ctx, b); }
+        free_buffer(ctx, &mut self.cross_tmp_k);
+        free_buffer(ctx, &mut self.cross_tmp_v);
         free_buffer(ctx, &mut self.x);
         free_buffer(ctx, &mut self.h);
         free_buffer(ctx, &mut self.q);
@@ -148,6 +180,10 @@ impl GpuDecoderState {
         free_buffer(ctx, &mut self.logits_gpu);
         free_buffer(ctx, &mut self.xq_qs);
         free_buffer(ctx, &mut self.xq_sc);
+        free_buffer(ctx, &mut self.argmax_part_val);
+        free_buffer(ctx, &mut self.argmax_part_idx);
+        free_buffer(ctx, &mut self.argmax_out_dev);
+        free_buffer(ctx, &mut self.argmax_out_host);
     }
 }
 
@@ -200,6 +236,10 @@ fn prepare_cross_kv_gpu(
     let nh = hp.dec_n_heads;
     let hd = hp.dec_head_dim;
     let eps = hp.dec_rms_eps;
+    if state.use_fp16_kv {
+        GpuDecoderState::ensure_buf(ctx, &mut state.cross_tmp_k, t_valid * dm * 4)?;
+        GpuDecoderState::ensure_buf(ctx, &mut state.cross_tmp_v, t_valid * dm * 4)?;
+    }
     if ctx.tier == crate::vk::VkTier::Dp4aVk13 {
         let max_blocks = t_valid * dm.div_ceil(32);
         GpuDecoderState::ensure_buf(ctx, &mut state.xq_qs, max_blocks * 8 * 4)?;
@@ -207,16 +247,38 @@ fn prepare_cross_kv_gpu(
     }
 
     ctx.begin_batch()?;
-    for (l, b) in w.dec_blocks.iter().enumerate() {
-        ops::linear(ctx, w, &b.cross_k_w, enc_out.buffer, None, state.cross_k[l].buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::rms_norm_rows(ctx, w, state.cross_k[l].buffer, b.cross_k_norm, state.cross_k[l].buffer, t_valid * nh, hd, 0, 0, eps)?;
-        ops::linear(ctx, w, &b.cross_v_w, enc_out.buffer, None, state.cross_v[l].buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+    let enc_pq = ops::quantize_act(ctx, enc_out.buffer, t_valid, dm, &state.xq_qs, &state.xq_sc)?;
+    if state.use_fp16_kv {
+        for (l, b) in w.dec_blocks.iter().enumerate() {
+            let mut layer_macs = 0u64;
+            layer_macs += ops::linear_ex(ctx, w, &b.cross_k_w, enc_out.buffer, None, state.cross_tmp_k.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), enc_pq, false)?;
+            layer_macs += ops::linear_ex(ctx, w, &b.cross_v_w, enc_out.buffer, None, state.cross_tmp_v.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), enc_pq, false)?;
+            ctx.barrier_compute();
+            ops::rms_norm_rows_ex(ctx, w, state.cross_tmp_k.buffer, b.cross_k_norm, state.cross_tmp_k.buffer, t_valid * nh, hd, 0, 0, eps, false)?;
+            ctx.barrier_compute();
+            ops::kv_write_f16_ex(ctx, state.cross_tmp_k.buffer, state.cross_k[l].buffer, t_valid, nh, hd, state.cross_cap, 0, false)?;
+            ops::kv_write_f16_ex(ctx, state.cross_tmp_v.buffer, state.cross_v[l].buffer, t_valid, nh, hd, state.cross_cap, 0, false)?;
+            ctx.barrier_compute();
+            ctx.maybe_split_submit(layer_macs)?;
+        }
+    } else {
+        let mut cross_macs = 0u64;
+        for (l, b) in w.dec_blocks.iter().enumerate() {
+            cross_macs += ops::linear_ex(ctx, w, &b.cross_k_w, enc_out.buffer, None, state.cross_k[l].buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), enc_pq, false)?;
+            cross_macs += ops::linear_ex(ctx, w, &b.cross_v_w, enc_out.buffer, None, state.cross_v[l].buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), enc_pq, false)?;
+        }
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(cross_macs)?;
+        for (l, b) in w.dec_blocks.iter().enumerate() {
+            ops::rms_norm_rows_ex(ctx, w, state.cross_k[l].buffer, b.cross_k_norm, state.cross_k[l].buffer, t_valid * nh, hd, 0, 0, eps, false)?;
+        }
+        ctx.barrier_compute();
     }
     ctx.submit_and_wait()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_decoder_forward_gpu(
+fn record_decoder_graph(
     ctx: &mut VkContext,
     hp: &HParams,
     w: &GpuCohereWeights,
@@ -247,24 +309,38 @@ fn run_decoder_forward_gpu(
                 hp.vocab_size
             )));
         }
-        ops::embed_lookup(ctx, w, &w.dec_embed, idx as u32, state.x.buffer, (t * dm) as u32)?;
+        ops::embed_lookup_ex(ctx, w, &w.dec_embed, idx as u32, state.x.buffer, (t * dm) as u32, false)?;
     }
+    ctx.barrier_compute();
 
     for (l, b) in w.dec_blocks.iter().enumerate() {
-        // 1. Causal self-attention (GQA)
+        // 1. Causal self-attention (GQA; shared quant_act + concurrent Q/K/V, norm, rope, kv_write)
         ops::rms_norm_rows(ctx, w, state.x.buffer, b.norm_self_w, state.h.buffer, n_tok, dm, 0, 0, eps)?;
-        ops::linear(ctx, w, &b.self_q_w, state.h.buffer, None, state.q.buffer, n_tok, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.self_k_w, state.h.buffer, None, state.k.buffer, n_tok, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.self_v_w, state.h.buffer, None, state.v.buffer, n_tok, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, n_tok, dm, &state.xq_qs, &state.xq_sc)?;
+        let mut qkv_macs = 0u64;
+        qkv_macs += ops::linear_ex(ctx, w, &b.self_q_w, state.h.buffer, None, state.q.buffer, n_tok, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.self_k_w, state.h.buffer, None, state.k.buffer, n_tok, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.self_v_w, state.h.buffer, None, state.v.buffer, n_tok, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(qkv_macs)?;
 
-        ops::rms_norm_rows(ctx, w, state.q.buffer, b.self_q_norm, state.q.buffer, n_tok * nh, hd, 0, 0, eps)?;
-        ops::rms_norm_rows(ctx, w, state.k.buffer, b.self_k_norm, state.k.buffer, n_tok * n_kv, hd, 0, 0, eps)?;
-        ops::rope_neox_inplace(ctx, w, state.q.buffer, w.dec_rope_cos, w.dec_rope_sin, n_tok, nh, hd, past_len, hp.dec_rope_theta, use_rope_tables)?;
-        ops::rope_neox_inplace(ctx, w, state.k.buffer, w.dec_rope_cos, w.dec_rope_sin, n_tok, n_kv, hd, past_len, hp.dec_rope_theta, use_rope_tables)?;
+        ops::rms_norm_rows_ex(ctx, w, state.q.buffer, b.self_q_norm, state.q.buffer, n_tok * nh, hd, 0, 0, eps, false)?;
+        ops::rms_norm_rows_ex(ctx, w, state.k.buffer, b.self_k_norm, state.k.buffer, n_tok * n_kv, hd, 0, 0, eps, false)?;
+        ctx.barrier_compute();
 
-        let dst_off = (past_len * kv_dim) as u32;
-        ops::kv_write(ctx, state.k.buffer, state.self_k[l].buffer, n_tok * kv_dim, 0, dst_off)?;
-        ops::kv_write(ctx, state.v.buffer, state.self_v[l].buffer, n_tok * kv_dim, 0, dst_off)?;
+        ops::rope_neox_inplace_ex(ctx, w, state.q.buffer, w.dec_rope_cos, w.dec_rope_sin, n_tok, nh, hd, past_len, hp.dec_rope_theta, use_rope_tables, false)?;
+        ops::rope_neox_inplace_ex(ctx, w, state.k.buffer, w.dec_rope_cos, w.dec_rope_sin, n_tok, n_kv, hd, past_len, hp.dec_rope_theta, use_rope_tables, false)?;
+        ctx.barrier_compute();
+
+        if state.use_fp16_kv {
+            ops::kv_write_f16_ex(ctx, state.k.buffer, state.self_k[l].buffer, n_tok, n_kv, hd, state.max_ctx, past_len, false)?;
+            ops::kv_write_f16_ex(ctx, state.v.buffer, state.self_v[l].buffer, n_tok, n_kv, hd, state.max_ctx, past_len, false)?;
+        } else {
+            let dst_off = (past_len * kv_dim) as u32;
+            ops::kv_write_ex(ctx, state.k.buffer, state.self_k[l].buffer, n_tok * kv_dim, 0, dst_off, false)?;
+            ops::kv_write_ex(ctx, state.v.buffer, state.self_v[l].buffer, n_tok * kv_dim, 0, dst_off, false)?;
+        }
+        ctx.barrier_compute();
 
         ops::dec_attn(
             ctx,
@@ -279,6 +355,8 @@ fn run_decoder_forward_gpu(
             n_kv,
             hd,
             true,
+            state.max_ctx,
+            state.use_fp16_kv,
         )?;
         ops::linear(ctx, w, &b.self_out_w, state.attn_out.buffer, None, state.x.buffer, n_tok, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
@@ -299,13 +377,19 @@ fn run_decoder_forward_gpu(
             nh,
             hd,
             false,
+            state.cross_cap,
+            state.use_fp16_kv,
         )?;
         ops::linear(ctx, w, &b.cross_out_w, state.attn_out.buffer, None, state.x.buffer, n_tok, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // 3. SwiGLU MLP
+        // 3. SwiGLU MLP (shared quant_act + concurrent gate/up)
         ops::rms_norm_rows(ctx, w, state.x.buffer, b.norm_ff_w, state.h.buffer, n_tok, dm, 0, 0, eps)?;
-        ops::linear(ctx, w, &b.ff_gate_w, state.h.buffer, None, state.gate.buffer, n_tok, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.ff_up_w, state.h.buffer, None, state.up.buffer, n_tok, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, n_tok, dm, &state.xq_qs, &state.xq_sc)?;
+        let mut ff_macs = 0u64;
+        ff_macs += ops::linear_ex(ctx, w, &b.ff_gate_w, state.h.buffer, None, state.gate.buffer, n_tok, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ff_macs += ops::linear_ex(ctx, w, &b.ff_up_w, state.h.buffer, None, state.up.buffer, n_tok, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(ff_macs)?;
         ops::swiglu_split(ctx, state.gate.buffer, state.up.buffer, state.sw.buffer, n_tok * d_ff)?;
         ops::linear(ctx, w, &b.ff_down_w, state.sw.buffer, None, state.x.buffer, n_tok, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
     }
@@ -314,7 +398,90 @@ fn run_decoder_forward_gpu(
     let last_off = ((n_tok - 1) * dm) as u32;
     ops::rms_norm_rows(ctx, w, state.x.buffer, w.dec_final_norm, state.h.buffer, 1, dm, last_off, 0, eps)?;
     ops::linear(ctx, w, &w.dec_embed, state.h.buffer, None, state.logits_gpu.buffer, 1, false, 1.0, None, None)?;
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_decoder_forward_argmax_gpu(
+    ctx: &mut VkContext,
+    hp: &HParams,
+    w: &GpuCohereWeights,
+    tokens: &[i32],
+    past_len: usize,
+    t_valid: usize,
+    state: &mut GpuDecoderState,
+) -> RoarResult<i32> {
+    record_decoder_graph(ctx, hp, w, tokens, past_len, t_valid, state)?;
+
+    let s1 = ArgmaxS1Push {
+        n: hp.vocab_size as u32,
+        off_logits: 0,
+    };
+    ctx.dispatch(
+        ctx.pipes.argmax_s1,
+        &[state.logits_gpu.buffer, state.argmax_part_val.buffer, state.argmax_part_idx.buffer],
+        &[false, true, true],
+        as_bytes(&s1),
+        ARGMAX_N_PARTS as u32,
+        1,
+        1,
+    )?;
+    ctx.barrier_compute();
+
+    let uma_direct = state.argmax_out_host.is_device_local && !state.argmax_out_host.mapped.is_null();
+    let dst_buf = if uma_direct {
+        state.argmax_out_host.buffer
+    } else {
+        state.argmax_out_dev.buffer
+    };
+    let s2 = ArgmaxS2Push {
+        n_parts: ARGMAX_N_PARTS as u32,
+    };
+    ctx.dispatch(
+        ctx.pipes.argmax_s2,
+        &[state.argmax_part_val.buffer, state.argmax_part_idx.buffer, dst_buf],
+        &[false, false, true],
+        as_bytes(&s2),
+        1,
+        1,
+        1,
+    )?;
+
+    if !uma_direct {
+        ctx.barrier_transfer();
+        let region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: 16 as VkDeviceSize,
+        };
+        unsafe {
+            (ctx.fns.cmd_copy_buffer)(
+                ctx.active_cb(),
+                state.argmax_out_dev.buffer,
+                state.argmax_out_host.buffer,
+                1,
+                &region,
+            );
+        }
+    }
+
+    ctx.submit_and_wait()?;
+    invalidate_host_buf(ctx, &state.argmax_out_host, 0, 16)?;
+    let tok = unsafe { std::ptr::read_volatile(state.argmax_out_host.mapped.cast::<u32>()) };
+    Ok(if tok == u32::MAX { 0 } else { tok as i32 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decoder_forward_gpu(
+    ctx: &mut VkContext,
+    hp: &HParams,
+    w: &GpuCohereWeights,
+    tokens: &[i32],
+    past_len: usize,
+    t_valid: usize,
+    state: &mut GpuDecoderState,
+) -> RoarResult<()> {
+    record_decoder_graph(ctx, hp, w, tokens, past_len, t_valid, state)?;
     ctx.submit_and_wait()?;
 
     let out_bytes = unsafe {
@@ -344,15 +511,20 @@ pub fn decode_gpu(
 
     prepare_cross_kv_gpu(ctx, hp, w, enc_out, t_valid, state)?;
 
+    let use_gpu_argmax = observer.is_none() && boost.is_none();
     let mut boost_state = PhraseBoost::K_START;
 
     // Prompt prefill (step 0).
-    run_decoder_forward_gpu(ctx, hp, w, prompt, 0, t_valid, state)?;
-    if let Some(obs) = observer.as_deref_mut() {
-        obs.observe("decoder_logits_step_0", &[hp.vocab_size], &state.logits_host);
-    }
+    let first_tok = if use_gpu_argmax {
+        run_decoder_forward_argmax_gpu(ctx, hp, w, prompt, 0, t_valid, state)?
+    } else {
+        run_decoder_forward_gpu(ctx, hp, w, prompt, 0, t_valid, state)?;
+        if let Some(obs) = observer.as_deref_mut() {
+            obs.observe("decoder_logits_step_0", &[hp.vocab_size], &state.logits_host);
+        }
+        pick_token(&mut state.logits_host, hp.eos_id, boost, &mut boost_state)
+    };
 
-    let first_tok = pick_token(&mut state.logits_host, hp.eos_id, boost, &mut boost_state);
     if first_tok == hp.eos_id {
         result.hit_eos = true;
         return Ok(result);
@@ -376,13 +548,16 @@ pub fn decode_gpu(
             return Err(RoarError::cancelled());
         }
         let cur_tok = *result.tokens.last().expect("tokens non-empty");
-        run_decoder_forward_gpu(ctx, hp, w, &[cur_tok], n_past, t_valid, state)?;
-        if let Some(obs) = observer.as_deref_mut() {
-            let name = format!("decoder_logits_step_{step_idx}");
-            obs.observe(&name, &[hp.vocab_size], &state.logits_host);
-        }
-
-        let chosen = pick_token(&mut state.logits_host, hp.eos_id, boost, &mut boost_state);
+        let chosen = if use_gpu_argmax {
+            run_decoder_forward_argmax_gpu(ctx, hp, w, &[cur_tok], n_past, t_valid, state)?
+        } else {
+            run_decoder_forward_gpu(ctx, hp, w, &[cur_tok], n_past, t_valid, state)?;
+            if let Some(obs) = observer.as_deref_mut() {
+                let name = format!("decoder_logits_step_{step_idx}");
+                obs.observe(&name, &[hp.vocab_size], &state.logits_host);
+            }
+            pick_token(&mut state.logits_host, hp.eos_id, boost, &mut boost_state)
+        };
         n_past += 1;
         step_idx += 1;
 

@@ -2,7 +2,8 @@ use roar_core::cancel::CancelCheck;
 use roar_core::{LayerObserver, RoarError, RoarResult};
 use roar_cpu::cohere::weights::{subsample_stage, HParams};
 
-use crate::vk::buffer::{alloc_buffer_raw, free_buffer, read_device_buffer, upload_device_buffer, BufKind, VkBuf};
+use crate::vk::buffer::{alloc_buffer_raw, free_buffer, read_device_buffer, upload_into_buf, BufKind, VkBuf};
+use crate::vk::push::ActKind;
 use crate::vk::VkContext;
 
 use super::ops;
@@ -140,14 +141,11 @@ pub fn run_encoder_gpu(
     }
     let flat_dim = sc * f_cur_final;
 
-    // Upload mel input.
+    // Upload mel input (reusing buffer across runs).
     let mel_bytes = unsafe {
         std::slice::from_raw_parts(mel.as_ptr().cast::<u8>(), hp.n_mels * n_mel_frames * 4)
     };
-    if state.mel_in.is_valid() {
-        free_buffer(ctx, &mut state.mel_in);
-    }
-    state.mel_in = upload_device_buffer(ctx, mel_bytes)?;
+    upload_into_buf(ctx, &mut state.mel_in, mel_bytes)?;
 
     // Ensure scratch buffers.
     GpuEncoderState::ensure_buf(ctx, &mut state.mel_t, hp.n_mels * n_mel_frames * 4)?;
@@ -297,23 +295,35 @@ pub fn run_encoder_gpu(
             return Err(RoarError::cancelled());
         }
 
-        // Half-step SwiGLU FFN 1
+        // Half-step SwiGLU FFN 1 (shared quant_act + concurrent gate/up)
         ops::rms_norm_rows(ctx, w, state.x.buffer, b.norm_ff1_w, state.h.buffer, t_valid, d, 0, 0, hp.enc_rms_eps)?;
-        ops::linear(ctx, w, &b.ff1_gate_w, state.h.buffer, b.ff1_gate_b, state.gate.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.ff1_up_w, state.h.buffer, b.ff1_up_b, state.up.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, t_valid, d, &state.xq_qs, &state.xq_sc)?;
+        let mut ff1_macs = 0u64;
+        ff1_macs += ops::linear_ex(ctx, w, &b.ff1_gate_w, state.h.buffer, b.ff1_gate_b, state.gate.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ff1_macs += ops::linear_ex(ctx, w, &b.ff1_up_w, state.h.buffer, b.ff1_up_b, state.up.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(ff1_macs)?;
         ops::swiglu_split(ctx, state.gate.buffer, state.up.buffer, state.sw.buffer, t_valid * d_ff)?;
         ops::linear(ctx, w, &b.ff1_down_w, state.sw.buffer, b.ff1_down_b, state.x.buffer, t_valid, true, hp.enc_ffn_scale, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // Self-attention with Q/K RMSNorm and NeoX RoPE
+        // Self-attention with Q/K RMSNorm and NeoX RoPE (shared quant_act + concurrent Q/K/V, norm, rope)
         ops::rms_norm_rows(ctx, w, state.x.buffer, b.norm_attn_w, state.h.buffer, t_valid, d, 0, 0, hp.enc_rms_eps)?;
-        ops::linear(ctx, w, &b.attn_q_w, state.h.buffer, None, state.q.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.attn_k_w, state.h.buffer, None, state.k.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.attn_v_w, state.h.buffer, None, state.v.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, t_valid, d, &state.xq_qs, &state.xq_sc)?;
+        let mut qkv_macs = 0u64;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_q_w, state.h.buffer, None, state.q.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_k_w, state.h.buffer, None, state.k.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_v_w, state.h.buffer, None, state.v.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(qkv_macs)?;
 
-        ops::rms_norm_rows(ctx, w, state.q.buffer, b.attn_q_norm, state.q.buffer, t_valid * nh, hd, 0, 0, hp.enc_rms_eps)?;
-        ops::rms_norm_rows(ctx, w, state.k.buffer, b.attn_k_norm, state.k.buffer, t_valid * nh, hd, 0, 0, hp.enc_rms_eps)?;
-        ops::rope_neox_inplace(ctx, w, state.q.buffer, w.enc_rope_cos, w.enc_rope_sin, t_valid, nh, hd, 0, hp.enc_rope_theta, use_rope_tables)?;
-        ops::rope_neox_inplace(ctx, w, state.k.buffer, w.enc_rope_cos, w.enc_rope_sin, t_valid, nh, hd, 0, hp.enc_rope_theta, use_rope_tables)?;
+        ops::rms_norm_rows_ex(ctx, w, state.q.buffer, b.attn_q_norm, state.q.buffer, t_valid * nh, hd, 0, 0, hp.enc_rms_eps, false)?;
+        ops::rms_norm_rows_ex(ctx, w, state.k.buffer, b.attn_k_norm, state.k.buffer, t_valid * nh, hd, 0, 0, hp.enc_rms_eps, false)?;
+        ctx.barrier_compute();
+
+        ops::rope_neox_inplace_ex(ctx, w, state.q.buffer, w.enc_rope_cos, w.enc_rope_sin, t_valid, nh, hd, 0, hp.enc_rope_theta, use_rope_tables, false)?;
+        ops::rope_neox_inplace_ex(ctx, w, state.k.buffer, w.enc_rope_cos, w.enc_rope_sin, t_valid, nh, hd, 0, hp.enc_rope_theta, use_rope_tables, false)?;
+        ctx.barrier_compute();
+
         ops::enc_attn(ctx, state.q.buffer, state.k.buffer, state.v.buffer, state.attn_out.buffer, t_valid, t_valid, nh, hd)?;
         ops::linear(ctx, w, &b.attn_out_w, state.attn_out.buffer, b.attn_out_b, state.x.buffer, t_valid, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
@@ -337,10 +347,14 @@ pub fn run_encoder_gpu(
         )?;
         ops::linear(ctx, w, &b.conv_pw2_w, state.conv_dw.buffer, b.conv_pw2_b, state.x.buffer, t_valid, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // Half-step SwiGLU FFN 2
+        // Half-step SwiGLU FFN 2 (shared quant_act + concurrent gate/up)
         ops::rms_norm_rows(ctx, w, state.x.buffer, b.norm_ff2_w, state.h.buffer, t_valid, d, 0, 0, hp.enc_rms_eps)?;
-        ops::linear(ctx, w, &b.ff2_gate_w, state.h.buffer, b.ff2_gate_b, state.gate.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.ff2_up_w, state.h.buffer, b.ff2_up_b, state.up.buffer, t_valid, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, t_valid, d, &state.xq_qs, &state.xq_sc)?;
+        let mut ff2_macs = 0u64;
+        ff2_macs += ops::linear_ex(ctx, w, &b.ff2_gate_w, state.h.buffer, b.ff2_gate_b, state.gate.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ff2_macs += ops::linear_ex(ctx, w, &b.ff2_up_w, state.h.buffer, b.ff2_up_b, state.up.buffer, t_valid, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(ff2_macs)?;
         ops::swiglu_split(ctx, state.gate.buffer, state.up.buffer, state.sw.buffer, t_valid * d_ff)?;
         ops::linear(ctx, w, &b.ff2_down_w, state.sw.buffer, b.ff2_down_b, state.x.buffer, t_valid, true, hp.enc_ffn_scale, Some(&state.xq_qs), Some(&state.xq_sc))?;
 

@@ -5,25 +5,39 @@ use std::process::Command;
 
 const VK11_SHADERS: &[&str] = &[
     "rk_conv2d_sub",
+    "rk_pw_conv2d",
     "rk_dw_conv1d",
     "rk_norm",
+    "rk_norm_sg",
     "rk_elem",
     "rk_rope",
     "rk_q8_gemm_f32",
     "rk_q8_gemm_f32_64",
+    "rk_q8_gemm_smallm",
     "rk_q8_gemv",
+    "rk_q8_gemv_sg",
+    "rk_q8_gemv_sg_small",
     "rk_f32_gemm",
     "rk_f16_gemm",
     "rk_enc_attn",
     "rk_enc_attn_hd64",
+    "rk_enc_attn_hd64_sg",
+    "rk_enc_attn_hd128_sg",
     "rk_rel_pos_shift",
+    "rk_rel_pos_shift_sg",
     "rk_dec_attn",
+    "rk_dec_attn_sg",
     "rk_kv_write",
+    "rk_kv_write_f16",
     "rk_argmax_s1",
     "rk_argmax_s2",
+    "rk_whisper_pick_s1",
+    "rk_whisper_pick_s2",
     "rk_q8_gemm_mali",
     "rk_quant_act",
 ];
+
+const VK12_F16_SHADERS: &[&str] = &["rk_enc_attn_hd64_f16"];
 
 const DP4A_SHADERS: &[&str] = &["rk_q8_gemm_dp4a", "rk_q8_gemm_dp4a_64"];
 
@@ -328,6 +342,34 @@ fn main() {
                 Command::new(val)
                     .arg("--target-env")
                     .arg("vulkan1.1")
+                    .arg(&dst),
+                &format!("spirv-val {name}.spv"),
+            );
+        }
+    }
+
+    for name in VK12_F16_SHADERS {
+        let src = shaders_dir.join(format!("{name}.comp"));
+        let dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", src.display());
+
+        run_checked(
+            Command::new(&glslc)
+                .arg("-O")
+                .arg("--target-env=vulkan1.2")
+                .arg("-I")
+                .arg(&shaders_dir)
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst),
+            &format!("glslc {name}.comp"),
+        );
+
+        if let Some(ref val) = spirv_val {
+            run_checked(
+                Command::new(val)
+                    .arg("--target-env")
+                    .arg("vulkan1.2")
                     .arg(&dst),
                 &format!("spirv-val {name}.spv"),
             );

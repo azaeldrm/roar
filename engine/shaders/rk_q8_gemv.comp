@@ -107,6 +107,11 @@ void main() {
         if ((pc.flags & 1u) != 0u) {
             val += b_data[pc.b_off + row];
         }
+        if ((pc.flags & 4u) != 0u) {
+            val = rk_gelu_erf(val);
+        } else if ((pc.flags & 8u) != 0u) {
+            val = rk_silu(val);
+        }
         uint idx = pc.out_off + row;
         if ((pc.flags & 2u) != 0u) {
             out_data[idx] += val * pc.alpha;

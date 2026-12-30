@@ -3,7 +3,7 @@ use roar_core::RoarResult;
 use crate::vk::buffer::VkBuf;
 use crate::vk::ffi::{VkBuffer, VK_NULL_HANDLE};
 use crate::vk::push::{
-    as_bytes, Conv2dPush, DenseGemmPush, DwConv1dPush, ElemPush, NormPush, Q8GemmPush,
+    as_bytes, ActKind, Conv2dPush, DenseGemmPush, DwConv1dPush, ElemPush, NormPush, Q8GemmPush,
     QuantActPush, RelPosAttnPush,
 };
 use crate::vk::{VkContext, VkTier};
@@ -58,20 +58,39 @@ pub fn conv2d_sub(
         has_bias: 1,
         apply_silu: act_mode,
     };
-    ctx.dispatch_off(
-        ctx.pipes.conv2d_sub,
-        &[
-            (in_buf, 0),
-            w.f32_binding(weight),
-            w.f32_binding(bias),
-            (out_buf, 0),
-        ],
-        &[false, false, false, true],
-        as_bytes(&push),
-        total.div_ceil(64),
-        1,
-        1,
-    )?;
+    if mode == 2 && ctx.pipes.pw_conv2d != VK_NULL_HANDLE {
+        let gx = ((h_out * w_out) as u32).div_ceil(32);
+        let gy = (c_out as u32).div_ceil(32);
+        ctx.dispatch_off(
+            ctx.pipes.pw_conv2d,
+            &[
+                (in_buf, 0),
+                w.f32_binding(weight),
+                w.f32_binding(bias),
+                (out_buf, 0),
+            ],
+            &[false, false, false, true],
+            as_bytes(&push),
+            gx,
+            gy,
+            1,
+        )?;
+    } else {
+        ctx.dispatch_off(
+            ctx.pipes.conv2d_sub,
+            &[
+                (in_buf, 0),
+                w.f32_binding(weight),
+                w.f32_binding(bias),
+                (out_buf, 0),
+            ],
+            &[false, false, false, true],
+            as_bytes(&push),
+            total.div_ceil(64),
+            1,
+            1,
+        )?;
+    }
     ctx.barrier_compute();
     Ok(())
 }
@@ -144,8 +163,13 @@ pub fn layer_norm_rows(
         eps,
     };
     let (gx, gy) = grid_1d_32k(rows as u32);
+    let pipe = if ctx.pipes.norm_sg != VK_NULL_HANDLE {
+        ctx.pipes.norm_sg
+    } else {
+        ctx.pipes.norm
+    };
     ctx.dispatch_off(
-        ctx.pipes.norm,
+        pipe,
         &[
             (in_buf, 0),
             w.f32_binding(gamma),
@@ -282,8 +306,54 @@ pub fn sub_flatten(
     )
 }
 
+#[inline]
+pub fn can_dp4a(ctx: &VkContext, m: usize) -> bool {
+    let min_m = if ctx.pipes.q8_gemm_smallm != VK_NULL_HANDLE {
+        9
+    } else {
+        8
+    };
+    ctx.tier == VkTier::Dp4aVk13
+        && m >= min_m
+        && ctx.pipes.quant_act != VK_NULL_HANDLE
+        && ctx.pipes.q8_gemm_dp4a != VK_NULL_HANDLE
+}
+
+/// Pre-quantize activations `x_buf` (`[m, k]`) into `(xq_qs, xq_sc)` for shared DP4A linears.
+/// Returns `true` if quantization was dispatched (and barrier emitted).
+pub fn quantize_act(
+    ctx: &mut VkContext,
+    x_buf: VkBuffer,
+    m: usize,
+    k: usize,
+    xq_qs: &VkBuf,
+    xq_sc: &VkBuf,
+) -> RoarResult<bool> {
+    if !can_dp4a(ctx, m) || !k.is_multiple_of(32) || !xq_qs.is_valid() || !xq_sc.is_valid() {
+        return Ok(false);
+    }
+    let qpush = QuantActPush {
+        m: m as u32,
+        k: k as u32,
+        x_off: 0,
+    };
+    let total_blocks = (m * (k / 32)) as u32;
+    let (qgx, qgy) = grid_1d_32k(total_blocks.div_ceil(2));
+    ctx.dispatch(
+        ctx.pipes.quant_act,
+        &[x_buf, xq_qs.buffer, xq_sc.buffer],
+        &[false, true, true],
+        as_bytes(&qpush),
+        qgx,
+        qgy,
+        1,
+    )?;
+    ctx.barrier_compute();
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn linear(
+pub fn linear_ex(
     ctx: &mut VkContext,
     w: &GpuParakeetWeights,
     lin: &GpuWeight,
@@ -293,16 +363,19 @@ pub fn linear(
     m: usize,
     add_res: bool,
     alpha: f32,
+    act: ActKind,
     xq_qs: Option<&VkBuf>,
     xq_sc: Option<&VkBuf>,
-) -> RoarResult<()> {
+    prequant: bool,
+    emit_barrier: bool,
+) -> RoarResult<u64> {
     let (b_buf, b_off, has_bias) = match bias {
         Some(bs) => (w.f32_slabs[bs.slab].buffer, bs.off, 1u32),
         None => (VK_NULL_HANDLE, 0u32, 0u32),
     };
-    let flags = has_bias | if add_res { 2u32 } else { 0u32 };
+    let flags = has_bias | if add_res { 2u32 } else { 0u32 } | act.flag_bits();
 
-    match *lin {
+    let macs = match *lin {
         GpuWeight::Q8SoA {
             k,
             n,
@@ -331,9 +404,50 @@ pub fn linear(
             let sc_buf = w.sc_slabs[sc_slab].buffer;
 
             if m == 1 {
-                let (gx, gy) = grid_1d_32k((n as u32).div_ceil(2));
+                if n <= 1536
+                    && ctx.pipes.q8_gemv_sg_small != VK_NULL_HANDLE
+                    && k.is_multiple_of(32)
+                {
+                    let (gx, gy) = grid_1d_32k((n as u32).div_ceil(8));
+                    ctx.dispatch(
+                        ctx.pipes.q8_gemv_sg_small,
+                        &[x_buf, qs_buf, sc_buf, b_buf, out_buf],
+                        &[false, false, false, false, true],
+                        as_bytes(&push),
+                        gx,
+                        gy,
+                        1,
+                    )?;
+                } else if ctx.pipes.q8_gemv_sg != VK_NULL_HANDLE && k.is_multiple_of(32) {
+                    let (gx, gy) = grid_1d_32k((n as u32).div_ceil(32));
+                    ctx.dispatch(
+                        ctx.pipes.q8_gemv_sg,
+                        &[x_buf, qs_buf, sc_buf, b_buf, out_buf],
+                        &[false, false, false, false, true],
+                        as_bytes(&push),
+                        gx,
+                        gy,
+                        1,
+                    )?;
+                } else {
+                    let (gx, gy) = grid_1d_32k((n as u32).div_ceil(2));
+                    ctx.dispatch(
+                        ctx.pipes.q8_gemv,
+                        &[x_buf, qs_buf, sc_buf, b_buf, out_buf],
+                        &[false, false, false, false, true],
+                        as_bytes(&push),
+                        gx,
+                        gy,
+                        1,
+                    )?;
+                }
+            } else if (2..=8).contains(&m)
+                && ctx.pipes.q8_gemm_smallm != VK_NULL_HANDLE
+                && k.is_multiple_of(32)
+            {
+                let (gx, gy) = grid_1d_32k((n as u32).div_ceil(8));
                 ctx.dispatch(
-                    ctx.pipes.q8_gemv,
+                    ctx.pipes.q8_gemm_smallm,
                     &[x_buf, qs_buf, sc_buf, b_buf, out_buf],
                     &[false, false, false, false, true],
                     as_bytes(&push),
@@ -341,29 +455,28 @@ pub fn linear(
                     gy,
                     1,
                 )?;
-            } else if ctx.tier == VkTier::Dp4aVk13
-                && m >= 8
-                && ctx.pipes.quant_act != VK_NULL_HANDLE
-                && ctx.pipes.q8_gemm_dp4a != VK_NULL_HANDLE
+            } else if can_dp4a(ctx, m)
                 && let (Some(xqq), Some(xqs)) = (xq_qs, xq_sc)
             {
-                let qpush = QuantActPush {
-                    m: m as u32,
-                    k: k as u32,
-                    x_off: 0,
-                };
-                let total_blocks = (m * (k / 32)) as u32;
-                let (qgx, qgy) = grid_1d_32k(total_blocks.div_ceil(2));
-                ctx.dispatch(
-                    ctx.pipes.quant_act,
-                    &[x_buf, xqq.buffer, xqs.buffer],
-                    &[false, true, true],
-                    as_bytes(&qpush),
-                    qgx,
-                    qgy,
-                    1,
-                )?;
-                ctx.barrier_compute();
+                if !prequant {
+                    let qpush = QuantActPush {
+                        m: m as u32,
+                        k: k as u32,
+                        x_off: 0,
+                    };
+                    let total_blocks = (m * (k / 32)) as u32;
+                    let (qgx, qgy) = grid_1d_32k(total_blocks.div_ceil(2));
+                    ctx.dispatch(
+                        ctx.pipes.quant_act,
+                        &[x_buf, xqq.buffer, xqs.buffer],
+                        &[false, true, true],
+                        as_bytes(&qpush),
+                        qgx,
+                        qgy,
+                        1,
+                    )?;
+                    ctx.barrier_compute();
+                }
                 if m >= 48 && n >= 48 && ctx.pipes.q8_gemm_dp4a_64 != VK_NULL_HANDLE {
                     let gx = (n as u32).div_ceil(64);
                     let gy = (m as u32).div_ceil(64);
@@ -426,9 +539,7 @@ pub fn linear(
                     1,
                 )?;
             }
-            ctx.barrier_compute();
-            ctx.maybe_split_submit((m as u64) * (n as u64) * (k as u64))?;
-            Ok(())
+            (m as u64) * (n as u64) * (k as u64)
         }
         GpuWeight::F16 { k, n, slab, word_off } => {
             let push = DenseGemmPush {
@@ -453,9 +564,7 @@ pub fn linear(
                 gy,
                 1,
             )?;
-            ctx.barrier_compute();
-            ctx.maybe_split_submit((m as u64) * (n as u64) * (k as u64))?;
-            Ok(())
+            (m as u64) * (n as u64) * (k as u64)
         }
         GpuWeight::F32 { k, n, slab, off } => {
             let push = DenseGemmPush {
@@ -469,8 +578,8 @@ pub fn linear(
                 flags,
                 alpha,
             };
-            let gx = (n as u32).div_ceil(32);
-            let gy = (m as u32).div_ceil(32);
+            let gx = (n as u32).div_ceil(64);
+            let gy = (m as u32).div_ceil(64);
             ctx.dispatch(
                 ctx.pipes.f32_gemm,
                 &[x_buf, w.f32_slabs[slab].buffer, b_buf, out_buf],
@@ -480,11 +589,49 @@ pub fn linear(
                 gy,
                 1,
             )?;
-            ctx.barrier_compute();
-            ctx.maybe_split_submit((m as u64) * (n as u64) * (k as u64))?;
-            Ok(())
+            (m as u64) * (n as u64) * (k as u64)
         }
+    };
+
+    if emit_barrier {
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(macs)?;
     }
+    Ok(macs)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn linear(
+    ctx: &mut VkContext,
+    w: &GpuParakeetWeights,
+    lin: &GpuWeight,
+    x_buf: VkBuffer,
+    bias: Option<GpuF32Slice>,
+    out_buf: VkBuffer,
+    m: usize,
+    add_res: bool,
+    alpha: f32,
+    xq_qs: Option<&VkBuf>,
+    xq_sc: Option<&VkBuf>,
+) -> RoarResult<()> {
+    let _ = linear_ex(
+        ctx,
+        w,
+        lin,
+        x_buf,
+        bias,
+        out_buf,
+        m,
+        add_res,
+        alpha,
+        ActKind::None,
+        xq_qs,
+        xq_sc,
+        false,
+        true,
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -520,9 +667,17 @@ pub fn rel_pos_attn(
         w_right,
         scale: 1.0 / (head_dim as f32).sqrt(),
     };
-    let (gx, gy) = grid_1d_32k((t_enc * n_heads) as u32);
+    let (pipe, gx, gy) = if (head_dim == 64 || head_dim == 128)
+        && ctx.pipes.rel_pos_shift_sg != VK_NULL_HANDLE
+    {
+        let (x, y) = grid_1d_32k((t_enc.div_ceil(8) * n_heads) as u32);
+        (ctx.pipes.rel_pos_shift_sg, x, y)
+    } else {
+        let (x, y) = grid_1d_32k((t_enc * n_heads) as u32);
+        (ctx.pipes.rel_pos_shift, x, y)
+    };
     ctx.dispatch_off(
-        ctx.pipes.rel_pos_shift,
+        pipe,
         &[
             (q, 0),
             (k, 0),

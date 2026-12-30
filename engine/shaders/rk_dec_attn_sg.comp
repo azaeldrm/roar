@@ -1,0 +1,206 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Split-KV FlashDecoding for decoder attention (head_dim == 64 or 128).
+// Supports both FP32 row-major KV (flags=0) and head-major packed FP16 KV (flags&1 != 0).
+// Uses hardware unpackHalf2x16 for KV cache activations only (Q8_0 weight scales keep integer decode).
+//   - local_size_x = 256 (16 groups of 16 lanes: g = tid >> 4, lane = tid & 15).
+//   - LDS: s_m[16] + s_l[16] + s_o0[16][16] + s_o1[16][16] = 8,320 B (8.1 KiB).
+//   - ZERO barriers inside the KV loop; 1 barrier TOTAL to merge 16 splits in FP32!
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer QBuf   { float q_data[];   };
+layout(std430, binding = 1) readonly buffer KBuf   { uint k_u32[];     };
+layout(std430, binding = 2) readonly buffer VBuf   { uint v_u32[];     };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n_q;
+    uint past_len;
+    uint t_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim; // 64 or 128
+    uint is_causal;
+    float scale;
+    uint kv_cap;   // head-major capacity per kv head (used when is_fp16_hm)
+    uint flags;    // bit 0 = is_fp16_hm
+} pc;
+
+shared float s_m[16];
+shared float s_l[16];
+shared vec4  s_o0[16][16];
+shared vec4  s_o1[16][16];
+
+float bf16_sum(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+void main() {
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint g = tid >> 4;      // 0..15 (KV split group)
+    uint lane = tid & 15u;  // 0..15 (dim slice)
+
+    uint idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint total = pc.n_q * pc.n_heads;
+    if (idx >= total) return;
+
+    uint h = idx / pc.n_q;
+    uint qi = idx - h * pc.n_q;
+    uint hd = pc.head_dim;
+    bool is128 = (hd == 128u);
+    bool is_f16 = (pc.flags & 1u) != 0u;
+    uint hd2 = hd >> 1;
+
+    uint q_stride = pc.n_heads * hd;
+    uint kv_stride = pc.n_kv_heads * hd;
+    uint kv_group = pc.n_heads / pc.n_kv_heads;
+    uint kv_h = h / kv_group;
+
+    uint q_base = qi * q_stride + h * hd;
+    uint kv_h_off = kv_h * hd;
+    uint valid_kv = (pc.is_causal != 0u) ? (pc.past_len + qi + 1u) : pc.t_kv;
+
+    uint d0 = lane * 4u;
+    uint d1 = (lane + 16u) * 4u;
+
+    if (valid_kv == 0u) {
+        if (g == 0u) {
+            out_data[q_base + d0 + 0u] = 0.0;
+            out_data[q_base + d0 + 1u] = 0.0;
+            out_data[q_base + d0 + 2u] = 0.0;
+            out_data[q_base + d0 + 3u] = 0.0;
+            if (is128) {
+                out_data[q_base + d1 + 0u] = 0.0;
+                out_data[q_base + d1 + 1u] = 0.0;
+                out_data[q_base + d1 + 2u] = 0.0;
+                out_data[q_base + d1 + 3u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    vec4 q0 = vec4(q_data[q_base + d0 + 0u], q_data[q_base + d0 + 1u], q_data[q_base + d0 + 2u], q_data[q_base + d0 + 3u]) * pc.scale;
+    vec4 q1 = vec4(0.0);
+    if (is128) {
+        q1 = vec4(q_data[q_base + d1 + 0u], q_data[q_base + d1 + 1u], q_data[q_base + d1 + 2u], q_data[q_base + d1 + 3u]) * pc.scale;
+    }
+
+    float mg = -3.402823466e+38;
+    float lg = 0.0;
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+
+    uint hm_head_base = kv_h * pc.kv_cap * hd2;
+    uint f16_off0 = lane * 2u;
+    uint f16_off1 = (lane + 16u) * 2u;
+
+    uint n_iter = (valid_kv + 15u) >> 4;
+    for (uint it = 0u; it < n_iter; ++it) {
+        uint ki = it * 16u + g;
+        bool valid_k = (ki < valid_kv);
+        vec4 k0 = vec4(0.0);
+        vec4 k1 = vec4(0.0);
+        vec4 v0 = vec4(0.0);
+        vec4 v1 = vec4(0.0);
+
+        if (valid_k) {
+            if (is_f16) {
+                uint b0 = hm_head_base + ki * hd2 + f16_off0;
+                uint kp0 = k_u32[b0];
+                uint kp1 = k_u32[b0 + 1u];
+                k0 = vec4(unpackHalf2x16(kp0), unpackHalf2x16(kp1));
+                uint vp0 = v_u32[b0];
+                uint vp1 = v_u32[b0 + 1u];
+                v0 = vec4(unpackHalf2x16(vp0), unpackHalf2x16(vp1));
+                if (is128) {
+                    uint b1 = hm_head_base + ki * hd2 + f16_off1;
+                    uint kp2 = k_u32[b1];
+                    uint kp3 = k_u32[b1 + 1u];
+                    k1 = vec4(unpackHalf2x16(kp2), unpackHalf2x16(kp3));
+                    uint vp2 = v_u32[b1];
+                    uint vp3 = v_u32[b1 + 1u];
+                    v1 = vec4(unpackHalf2x16(vp2), unpackHalf2x16(vp3));
+                }
+            } else {
+                uint b0 = ki * kv_stride + kv_h_off + d0;
+                k0 = vec4(uintBitsToFloat(k_u32[b0 + 0u]), uintBitsToFloat(k_u32[b0 + 1u]), uintBitsToFloat(k_u32[b0 + 2u]), uintBitsToFloat(k_u32[b0 + 3u]));
+                v0 = vec4(uintBitsToFloat(v_u32[b0 + 0u]), uintBitsToFloat(v_u32[b0 + 1u]), uintBitsToFloat(v_u32[b0 + 2u]), uintBitsToFloat(v_u32[b0 + 3u]));
+                if (is128) {
+                    uint b1 = ki * kv_stride + kv_h_off + d1;
+                    k1 = vec4(uintBitsToFloat(k_u32[b1 + 0u]), uintBitsToFloat(k_u32[b1 + 1u]), uintBitsToFloat(k_u32[b1 + 2u]), uintBitsToFloat(k_u32[b1 + 3u]));
+                    v1 = vec4(uintBitsToFloat(v_u32[b1 + 0u]), uintBitsToFloat(v_u32[b1 + 1u]), uintBitsToFloat(v_u32[b1 + 2u]), uintBitsToFloat(v_u32[b1 + 3u]));
+                }
+            }
+        }
+
+        float d = valid_k ? dot(q0, k0) : 0.0;
+        if (valid_k && is128) {
+            d += dot(q1, k1);
+        }
+        d = bf16_sum(d);
+
+        if (valid_k) {
+            float new_m = max(mg, d);
+            float corr = (lg == 0.0) ? 0.0 : exp(mg - new_m);
+            float pv = exp(d - new_m);
+            lg = lg * corr + pv;
+            mg = new_m;
+            o0 = fma(vec4(pv), v0, o0 * corr);
+            if (is128) {
+                o1 = fma(vec4(pv), v1, o1 * corr);
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        s_m[g] = mg;
+        s_l[g] = lg;
+    }
+    s_o0[g][lane] = o0;
+    if (is128) {
+        s_o1[g][lane] = o1;
+    }
+    barrier();
+
+    if (g == 0u) {
+        float gm = -3.402823466e+38;
+        for (uint i = 0u; i < 16u; ++i) {
+            if (s_l[i] > 0.0) {
+                gm = max(gm, s_m[i]);
+            }
+        }
+        float gl = 0.0;
+        vec4 go0 = vec4(0.0);
+        vec4 go1 = vec4(0.0);
+        for (uint i = 0u; i < 16u; ++i) {
+            float li = s_l[i];
+            if (li > 0.0) {
+                float w = exp(s_m[i] - gm);
+                gl += li * w;
+                go0 = fma(vec4(w), s_o0[i][lane], go0);
+                if (is128) {
+                    go1 = fma(vec4(w), s_o1[i][lane], go1);
+                }
+            }
+        }
+        float inv_l = (gl > 0.0) ? (1.0 / gl) : 0.0;
+        go0 *= inv_l;
+        out_data[q_base + d0 + 0u] = go0.x;
+        out_data[q_base + d0 + 1u] = go0.y;
+        out_data[q_base + d0 + 2u] = go0.z;
+        out_data[q_base + d0 + 3u] = go0.w;
+        if (is128) {
+            go1 *= inv_l;
+            out_data[q_base + d1 + 0u] = go1.x;
+            out_data[q_base + d1 + 1u] = go1.y;
+            out_data[q_base + d1 + 2u] = go1.z;
+            out_data[q_base + d1 + 3u] = go1.w;
+        }
+    }
+}

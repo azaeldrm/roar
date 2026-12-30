@@ -1,0 +1,96 @@
+#version 450
+
+// Stage 1 Whisper greedy pick: masked argmax + log-sum-exp partial over vocab.
+// Matches CPU suppress_tokens_inplace + argmax_and_logprob / no_speech_prob.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf  { float logits[];     };
+layout(std430, binding = 1) readonly buffer MaskBuf    { uint mask_words[];  };
+layout(std430, binding = 2) writeonly buffer PartMax   { float part_max[];   };
+layout(std430, binding = 3) writeonly buffer PartIdx   { uint part_idx[];    };
+layout(std430, binding = 4) writeonly buffer PartSum   { float part_sum[];   };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint off_logits;
+    uint use_mask;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+shared float s_sum[256];
+
+bool is_allowed(uint i, float v) {
+    if (isnan(v) || isinf(v)) return false;
+    if (pc.use_mask != 0u) {
+        if ((mask_words[i >> 5] & (1u << (i & 31u))) != 0u) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint n_wg = gl_NumWorkGroups.x;
+    uint stride = n_wg * 256u;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = wg * 256u + tid; i < pc.n; i += stride) {
+        float v = logits[pc.off_logits + i];
+        if (is_allowed(i, v)) {
+            if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            float cv = s_val[tid];
+            uint ci = s_idx[tid];
+            if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    float wg_max = s_val[0];
+    uint wg_idx = s_idx[0];
+
+    float local_sum = 0.0;
+    if (wg_idx != 0xFFFFFFFFu) {
+        for (uint i = wg * 256u + tid; i < pc.n; i += stride) {
+            float v = logits[pc.off_logits + i];
+            if (is_allowed(i, v)) {
+                local_sum += exp(v - wg_max);
+            }
+        }
+    }
+
+    s_sum[tid] = local_sum;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        part_max[wg] = wg_max;
+        part_idx[wg] = wg_idx;
+        part_sum[wg] = (wg_idx != 0xFFFFFFFFu) ? s_sum[0] : 0.0;
+    }
+}

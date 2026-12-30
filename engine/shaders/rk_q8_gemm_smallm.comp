@@ -1,0 +1,154 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#include "rk_common.glsl"
+
+// Small-batch (2 <= M <= 8) zero-barrier planar-SoA Q8_0 GEMM.
+//   - local_size_x = 64 = 8 groups of 8 lanes (g = tid >> 3, lane = tid & 7).
+//   - Each group computes 1 output row across all M tokens (8 rows/WG).
+//   - Loads & decodes weight block ONCE per block, amortizes across M tokens!
+//   - Static accumulators s0..s7 (no dynamic local array spill on Adreno).
+//   - ZERO barriers, ZERO LDS, 0% wasted rows. Subgroup-size agnostic (multiple of 8).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer XBuf   { vec4 x_v4[];      };
+layout(std430, binding = 1) readonly buffer QsBuf  { uvec4 qs_v4[];    };
+layout(std430, binding = 2) readonly buffer ScBuf  { uint sc_data[];   };
+layout(std430, binding = 3) readonly buffer BBuf   { float b_data[];   };
+layout(std430, binding = 4) buffer OutBuf          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint M;           // 2..8
+    uint N;
+    uint K;           // multiple of 32
+    uint row_qs_words;
+    uint row_sc_words;
+    uint x_off;       // multiple of 4
+    uint out_off;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint b_off;
+    uint flags;       // bit0 = bias, bit1 = add_res, bit2 = GELU_erf, bit3 = SiLU
+    float alpha;
+} pc;
+
+float bf8_sum(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+float dot_w16(uint xb4, vec4 w0, vec4 w1, vec4 w2, vec4 w3) {
+    return dot(w0, x_v4[xb4 + 0u])
+         + dot(w1, x_v4[xb4 + 1u])
+         + dot(w2, x_v4[xb4 + 2u])
+         + dot(w3, x_v4[xb4 + 3u]);
+}
+
+void write_out(uint m, uint row, float val, float bias) {
+    val += bias;
+    if ((pc.flags & 4u) != 0u) {
+        val = rk_gelu_erf(val);
+    } else if ((pc.flags & 8u) != 0u) {
+        val = rk_silu(val);
+    }
+    uint idx = pc.out_off + m * pc.N + row;
+    if ((pc.flags & 2u) != 0u) {
+        out_data[idx] += val * pc.alpha;
+    } else {
+        out_data[idx] = val;
+    }
+}
+
+void main() {
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint g = tid >> 3;     // 0..7
+    uint lane = tid & 7u;  // 0..7
+
+    uint row = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 8u + g;
+    bool valid = (row < pc.N);
+
+    uint M = pc.M;
+    uint n_blocks = pc.K >> 5;
+    uint x_off4 = pc.x_off >> 2;
+    uint x_stride4 = pc.K >> 2;
+    uint qv_base = (pc.qs_word_off + row * pc.row_qs_words) >> 2;
+    uint sc_base = pc.sc_word_off + row * pc.row_sc_words;
+
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    float s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+
+    if (valid) {
+        for (uint b = lane; b < n_blocks; b += 8u) {
+            uint b2 = b * 2u;
+            uint xb4 = x_off4 + b * 8u;
+
+            // Half 0 (elems 0..15)
+            uvec4 q = qs_v4[qv_base + b2];
+            vec4 w0 = vec4(q8_lane(q.x, 0), q8_lane(q.x, 1), q8_lane(q.x, 2), q8_lane(q.x, 3));
+            vec4 w1 = vec4(q8_lane(q.y, 0), q8_lane(q.y, 1), q8_lane(q.y, 2), q8_lane(q.y, 3));
+            vec4 w2 = vec4(q8_lane(q.z, 0), q8_lane(q.z, 1), q8_lane(q.z, 2), q8_lane(q.z, 3));
+            vec4 w3 = vec4(q8_lane(q.w, 0), q8_lane(q.w, 1), q8_lane(q.w, 2), q8_lane(q.w, 3));
+
+            float bs0 = dot_w16(xb4, w0, w1, w2, w3);
+            float bs1 = (M > 1u) ? dot_w16(xb4 + x_stride4 * 1u, w0, w1, w2, w3) : 0.0;
+            float bs2 = (M > 2u) ? dot_w16(xb4 + x_stride4 * 2u, w0, w1, w2, w3) : 0.0;
+            float bs3 = (M > 3u) ? dot_w16(xb4 + x_stride4 * 3u, w0, w1, w2, w3) : 0.0;
+            float bs4 = (M > 4u) ? dot_w16(xb4 + x_stride4 * 4u, w0, w1, w2, w3) : 0.0;
+            float bs5 = (M > 5u) ? dot_w16(xb4 + x_stride4 * 5u, w0, w1, w2, w3) : 0.0;
+            float bs6 = (M > 6u) ? dot_w16(xb4 + x_stride4 * 6u, w0, w1, w2, w3) : 0.0;
+            float bs7 = (M > 7u) ? dot_w16(xb4 + x_stride4 * 7u, w0, w1, w2, w3) : 0.0;
+
+            // Half 1 (elems 16..31)
+            q = qs_v4[qv_base + b2 + 1u];
+            w0 = vec4(q8_lane(q.x, 0), q8_lane(q.x, 1), q8_lane(q.x, 2), q8_lane(q.x, 3));
+            w1 = vec4(q8_lane(q.y, 0), q8_lane(q.y, 1), q8_lane(q.y, 2), q8_lane(q.y, 3));
+            w2 = vec4(q8_lane(q.z, 0), q8_lane(q.z, 1), q8_lane(q.z, 2), q8_lane(q.z, 3));
+            w3 = vec4(q8_lane(q.w, 0), q8_lane(q.w, 1), q8_lane(q.w, 2), q8_lane(q.w, 3));
+
+            uint xb4h = xb4 + 4u;
+            bs0 += dot_w16(xb4h, w0, w1, w2, w3);
+            if (M > 1u) bs1 += dot_w16(xb4h + x_stride4 * 1u, w0, w1, w2, w3);
+            if (M > 2u) bs2 += dot_w16(xb4h + x_stride4 * 2u, w0, w1, w2, w3);
+            if (M > 3u) bs3 += dot_w16(xb4h + x_stride4 * 3u, w0, w1, w2, w3);
+            if (M > 4u) bs4 += dot_w16(xb4h + x_stride4 * 4u, w0, w1, w2, w3);
+            if (M > 5u) bs5 += dot_w16(xb4h + x_stride4 * 5u, w0, w1, w2, w3);
+            if (M > 6u) bs6 += dot_w16(xb4h + x_stride4 * 6u, w0, w1, w2, w3);
+            if (M > 7u) bs7 += dot_w16(xb4h + x_stride4 * 7u, w0, w1, w2, w3);
+
+            uint sw = sc_data[sc_base + (b >> 1)];
+            float d = ((b & 1u) == 0u) ? f16_lo(sw) : f16_hi(sw);
+
+            s0 = fma(bs0, d, s0);
+            if (M > 1u) s1 = fma(bs1, d, s1);
+            if (M > 2u) s2 = fma(bs2, d, s2);
+            if (M > 3u) s3 = fma(bs3, d, s3);
+            if (M > 4u) s4 = fma(bs4, d, s4);
+            if (M > 5u) s5 = fma(bs5, d, s5);
+            if (M > 6u) s6 = fma(bs6, d, s6);
+            if (M > 7u) s7 = fma(bs7, d, s7);
+        }
+    }
+
+    s0 = bf8_sum(s0);
+    if (M > 1u) s1 = bf8_sum(s1);
+    if (M > 2u) s2 = bf8_sum(s2);
+    if (M > 3u) s3 = bf8_sum(s3);
+    if (M > 4u) s4 = bf8_sum(s4);
+    if (M > 5u) s5 = bf8_sum(s5);
+    if (M > 6u) s6 = bf8_sum(s6);
+    if (M > 7u) s7 = bf8_sum(s7);
+
+    if (valid && lane == 0u) {
+        float bias = ((pc.flags & 1u) != 0u) ? b_data[pc.b_off + row] : 0.0;
+        write_out(0u, row, s0, bias);
+        if (M > 1u) write_out(1u, row, s1, bias);
+        if (M > 2u) write_out(2u, row, s2, bias);
+        if (M > 3u) write_out(3u, row, s3, bias);
+        if (M > 4u) write_out(4u, row, s4, bias);
+        if (M > 5u) write_out(5u, row, s5, bias);
+        if (M > 6u) write_out(6u, row, s6, bias);
+        if (M > 7u) write_out(7u, row, s7, bias);
+    }
+}

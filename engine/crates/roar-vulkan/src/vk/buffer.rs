@@ -377,6 +377,63 @@ pub fn upload_device_buffer(ctx: &mut VkContext, bytes: &[u8]) -> RoarResult<VkB
     Ok(dst)
 }
 
+/// Upload raw bytes into an existing `Device` buffer when large enough, otherwise (re)allocate.
+pub fn upload_into_buf(ctx: &mut VkContext, buf: &mut VkBuf, bytes: &[u8]) -> RoarResult<()> {
+    ctx.check_not_lost()?;
+    let need = bytes.len().max(4);
+    if !buf.is_valid() || buf.size < need {
+        if buf.is_valid() {
+            free_buffer(ctx, buf);
+        }
+        *buf = alloc_buffer_raw(
+            &ctx.fns,
+            ctx.device,
+            &ctx.mem_props,
+            ctx.is_uma,
+            need,
+            BufKind::Device,
+        )?;
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if !buf.mapped.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.mapped, bytes.len());
+        }
+        flush_host_buf(ctx, buf, 0, bytes.len())?;
+        return Ok(());
+    }
+
+    let mut staging = alloc_buffer_raw(
+        &ctx.fns,
+        ctx.device,
+        &ctx.mem_props,
+        ctx.is_uma,
+        bytes.len(),
+        BufKind::Staging,
+    )?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped, bytes.len());
+    }
+    let res = (|| -> RoarResult<()> {
+        flush_host_buf(ctx, &staging, 0, bytes.len())?;
+        ctx.begin_batch()?;
+        let region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: bytes.len() as VkDeviceSize,
+        };
+        unsafe {
+            (ctx.fns.cmd_copy_buffer)(ctx.active_cb(), staging.buffer, buf.buffer, 1, &region);
+        }
+        ctx.barrier_transfer();
+        ctx.submit_and_wait()
+    })();
+    free_buffer(ctx, &mut staging);
+    res
+}
+
 /// Read raw bytes from a `Device` buffer into `out`.
 pub fn read_device_buffer(ctx: &mut VkContext, src: &VkBuf, out: &mut [u8]) -> RoarResult<()> {
     ctx.check_not_lost()?;

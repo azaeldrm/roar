@@ -136,8 +136,10 @@ void main() {
     }
 
     if (lane == 0u) {
-        bool has_bias = (pc.flags & 1u) != 0u;
-        bool add_res  = (pc.flags & 2u) != 0u;
+        bool has_bias   = (pc.flags & 1u) != 0u;
+        bool add_res    = (pc.flags & 2u) != 0u;
+        bool apply_gelu = (pc.flags & 4u) != 0u;
+        bool apply_silu = (pc.flags & 8u) != 0u;
         for (uint r = 0u; r < 2u; ++r) {
             uint row = n_base + r;
             if (row >= pc.N) continue;
@@ -146,6 +148,11 @@ void main() {
                 uint tok = m_base + c;
                 if (tok >= pc.M) continue;
                 float val = acc[r][c] + bv;
+                if (apply_gelu) {
+                    val = rk_gelu_erf(val);
+                } else if (apply_silu) {
+                    val = rk_silu(val);
+                }
                 uint idx = pc.out_off + tok * pc.N + row;
                 if (add_res) {
                     out_data[idx] += val * pc.alpha;

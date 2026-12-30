@@ -2,13 +2,15 @@
 
 // Decoder attention: causal GQA self-attention (is_causal=1) & cross-attention (is_causal=0).
 // Supports both prompt prefill (n_q > 1) and single-token decode (n_q == 1).
+// Supports both FP32 row-major KV (flags=0) and head-major packed FP16 KV (flags&1 != 0).
+// Uses hardware unpackHalf2x16 for KV cache activations only (Q8_0 weight scales keep integer decode).
 // Vectorized vec4 loads (when head_dim % 4 == 0) + parallel max/exp/sum (no tid==0 loop).
 // 1 WG per (q_tok, head), zero subgroup ops, LDS acc (Adreno safe), FP32 online softmax.
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer QBuf   { float q_data[];   };
-layout(std430, binding = 1) readonly buffer KBuf   { float k_data[];   };
-layout(std430, binding = 2) readonly buffer VBuf   { float v_data[];   };
+layout(std430, binding = 1) readonly buffer KBuf   { uint k_u32[];     };
+layout(std430, binding = 2) readonly buffer VBuf   { uint v_u32[];     };
 layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
 
 layout(push_constant) uniform Push {
@@ -20,6 +22,8 @@ layout(push_constant) uniform Push {
     uint head_dim;
     uint is_causal;
     float scale;
+    uint kv_cap;     // head-major capacity per kv head (used when is_fp16_hm)
+    uint flags;      // bit 0 = is_fp16_hm
 } pc;
 
 shared float s_q[256];
@@ -33,6 +37,31 @@ shared float s_m;
 shared float s_l;
 shared float s_corr;
 
+vec4 load_k_vec4(uint ki, uint kv_h, uint kv_stride, uint kv_h_off, uint hd2, uint d, bool is_f16) {
+    if (is_f16) {
+        uint base = (kv_h * pc.kv_cap + ki) * hd2 + (d >> 1);
+        uint p0 = k_u32[base];
+        uint p1 = k_u32[base + 1u];
+        return vec4(unpackHalf2x16(p0), unpackHalf2x16(p1));
+    }
+    uint k_base = ki * kv_stride + kv_h_off + d;
+    return vec4(
+        uintBitsToFloat(k_u32[k_base + 0u]),
+        uintBitsToFloat(k_u32[k_base + 1u]),
+        uintBitsToFloat(k_u32[k_base + 2u]),
+        uintBitsToFloat(k_u32[k_base + 3u])
+    );
+}
+
+float load_v_elem(uint ki, uint kv_h, uint kv_stride, uint kv_h_off, uint hd2, uint d, bool is_f16) {
+    if (is_f16) {
+        uint word = v_u32[(kv_h * pc.kv_cap + ki) * hd2 + (d >> 1)];
+        vec2 pair = unpackHalf2x16(word);
+        return ((d & 1u) == 0u) ? pair.x : pair.y;
+    }
+    return uintBitsToFloat(v_u32[ki * kv_stride + kv_h_off + d]);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
@@ -42,12 +71,14 @@ void main() {
     uint h = idx / pc.n_q;
     uint qi = idx - h * pc.n_q;
     uint hd = pc.head_dim;
+    uint hd2 = hd >> 1;
     uint q_stride = pc.n_heads * hd;
     uint kv_stride = pc.n_kv_heads * hd;
     uint kv_group = pc.n_heads / pc.n_kv_heads;
     uint kv_h = h / kv_group;
     bool vec_ok = ((hd & 3u) == 0u);
     uint hd4 = hd >> 2;
+    bool is_f16 = (pc.flags & 1u) != 0u;
 
     uint q_base = qi * q_stride + h * hd;
     uint kv_h_off = kv_h * hd;
@@ -79,17 +110,23 @@ void main() {
         uint ki = k0 + g;
         float partial = 0.0;
         if (ki < valid_kv) {
-            uint k_base = ki * kv_stride + kv_h_off;
             if (vec_ok) {
                 for (uint d4 = lane; d4 < hd4; d4 += 4u) {
                     uint d = d4 * 4u;
                     vec4 qv = vec4(s_q[d], s_q[d + 1u], s_q[d + 2u], s_q[d + 3u]);
-                    vec4 kv = vec4(k_data[k_base + d], k_data[k_base + d + 1u], k_data[k_base + d + 2u], k_data[k_base + d + 3u]);
+                    vec4 kv = load_k_vec4(ki, kv_h, kv_stride, kv_h_off, hd2, d, is_f16);
                     partial += dot(qv, kv);
                 }
             } else {
                 for (uint d = lane; d < hd; d += 4u) {
-                    partial = fma(s_q[d], k_data[k_base + d], partial);
+                    float kval;
+                    if (is_f16) {
+                        vec2 kp = unpackHalf2x16(k_u32[(kv_h * pc.kv_cap + ki) * hd2 + (d >> 1)]);
+                        kval = ((d & 1u) == 0u) ? kp.x : kp.y;
+                    } else {
+                        kval = uintBitsToFloat(k_u32[ki * kv_stride + kv_h_off + d]);
+                    }
+                    partial = fma(s_q[d], kval, partial);
                 }
             }
         }
@@ -141,7 +178,7 @@ void main() {
         for (uint d = tid; d < hd; d += 64u) {
             float a = s_acc[d] * c_val;
             for (uint j = 0u; j < count; ++j) {
-                a = fma(s_p[j], v_data[(k0 + j) * kv_stride + kv_h_off + d], a);
+                a = fma(s_p[j], load_v_elem(k0 + j, kv_h, kv_stride, kv_h_off, hd2, d, is_f16), a);
             }
             s_acc[d] = a;
         }

@@ -4,8 +4,10 @@ use roar_cpu::parakeet::encoder::fill_rel_pos_emb;
 use roar_cpu::parakeet::weights::{ConvNormType, HParams, NORM_EPS};
 
 use crate::vk::buffer::{
-    alloc_buffer_raw, free_buffer, read_device_buffer, upload_device_buffer, BufKind, VkBuf,
+    alloc_buffer_raw, free_buffer, read_device_buffer, upload_device_buffer, upload_into_buf,
+    BufKind, VkBuf,
 };
+use crate::vk::push::ActKind;
 use crate::vk::VkContext;
 
 use super::ops;
@@ -37,6 +39,9 @@ pub struct GpuParakeetEncoderState {
 
     xq_qs: VkBuf,
     xq_sc: VkBuf,
+    pos_xq_qs: VkBuf,
+    pos_xq_sc: VkBuf,
+    pos_xq_valid: bool,
 }
 
 impl GpuParakeetEncoderState {
@@ -80,6 +85,8 @@ impl GpuParakeetEncoderState {
         free_buffer(ctx, &mut self.conv_pw2);
         free_buffer(ctx, &mut self.xq_qs);
         free_buffer(ctx, &mut self.xq_sc);
+        free_buffer(ctx, &mut self.pos_xq_qs);
+        free_buffer(ctx, &mut self.pos_xq_sc);
     }
 }
 
@@ -161,14 +168,11 @@ pub fn run_encoder_gpu(
         (2 * t_enc - 1, t_enc - 1)
     };
 
-    // Upload mel input.
+    // Upload mel input (reusing buffer across runs).
     let mel_bytes = unsafe {
         std::slice::from_raw_parts(mel.as_ptr().cast::<u8>(), n_mels * n_mel_frames * 4)
     };
-    if state.mel_in.is_valid() {
-        free_buffer(ctx, &mut state.mel_in);
-    }
-    state.mel_in = upload_device_buffer(ctx, mel_bytes)?;
+    upload_into_buf(ctx, &mut state.mel_in, mel_bytes)?;
 
     // Upload sinusoidal rel_pos_emb only when (d, pos_len, zero_index) changes.
     let pos_key = (d, pos_len, zero_index);
@@ -186,6 +190,7 @@ pub fn run_encoder_gpu(
         }
         state.pos_emb_gpu = upload_device_buffer(ctx, pbytes)?;
         state.cached_pos_key = pos_key;
+        state.pos_xq_valid = false;
     }
 
     // Ensure scratch buffers.
@@ -214,6 +219,19 @@ pub fn run_encoder_gpu(
         let max_blocks = max_m * max_k.div_ceil(32);
         GpuParakeetEncoderState::ensure_buf(ctx, &mut state.xq_qs, max_blocks * 8 * 4)?;
         GpuParakeetEncoderState::ensure_buf(ctx, &mut state.xq_sc, max_blocks * 4)?;
+
+        let pos_blocks = pos_len * d.div_ceil(32);
+        let pos_qs_bytes = pos_blocks * 8 * 4;
+        let pos_sc_bytes = pos_blocks * 4;
+        if !state.pos_xq_qs.is_valid()
+            || state.pos_xq_qs.size < pos_qs_bytes
+            || !state.pos_xq_sc.is_valid()
+            || state.pos_xq_sc.size < pos_sc_bytes
+        {
+            GpuParakeetEncoderState::ensure_buf(ctx, &mut state.pos_xq_qs, pos_qs_bytes)?;
+            GpuParakeetEncoderState::ensure_buf(ctx, &mut state.pos_xq_sc, pos_sc_bytes)?;
+            state.pos_xq_valid = false;
+        }
     }
 
     let dw_pad_left = if hp.enc_conv_context_left >= 0 && hp.enc_conv_context_right >= 0 {
@@ -223,6 +241,18 @@ pub fn run_encoder_gpu(
     };
 
     ctx.begin_batch()?;
+
+    // Pre-quantize rel_pos_emb once per unique pos_key in DP4A tier.
+    if ctx.tier == crate::vk::VkTier::Dp4aVk13 && pos_len >= 8 && !state.pos_xq_valid {
+        state.pos_xq_valid = ops::quantize_act(
+            ctx,
+            state.pos_emb_gpu.buffer,
+            pos_len,
+            d,
+            &state.pos_xq_qs,
+            &state.pos_xq_sc,
+        )?;
+    }
 
     // 1. Transpose mel [n_mels, n_mel_frames] -> [n_mel_frames, n_mels].
     ops::mel_transpose(ctx, state.mel_in.buffer, state.mel_t.buffer, n_mels, n_mel_frames)?;
@@ -348,18 +378,21 @@ pub fn run_encoder_gpu(
             return Err(RoarError::cancelled());
         }
 
-        // Macaron FF1: x += 0.5 * lin2(silu(lin1(LN(x))))
+        // Macaron FF1: x += 0.5 * lin2(fused silu(lin1(LN(x))))
         ops::layer_norm_rows(ctx, w, state.x.buffer, blk.norm_ff1_w, blk.norm_ff1_b, state.h.buffer, t_enc, d, NORM_EPS)?;
-        ops::linear(ctx, w, &blk.ff1_lin1_w, state.h.buffer, blk.ff1_lin1_b, state.ff_mid.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::silu_inplace(ctx, state.ff_mid.buffer, t_enc * d_ff)?;
+        ops::linear_ex(ctx, w, &blk.ff1_lin1_w, state.h.buffer, blk.ff1_lin1_b, state.ff_mid.buffer, t_enc, false, 1.0, ActKind::Silu, Some(&state.xq_qs), Some(&state.xq_sc), false, true)?;
         ops::linear(ctx, w, &blk.ff1_lin2_w, state.ff_mid.buffer, blk.ff1_lin2_b, state.x.buffer, t_enc, true, 0.5, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // RelPosMHSA: x += Out(RelPosMHSA(Q, K, V, P))
+        // RelPosMHSA: shared quant_act(h) + pre-quantized pos_emb -> 4 concurrent dispatches (Q, K, V, P)
         ops::layer_norm_rows(ctx, w, state.x.buffer, blk.norm_attn_w, blk.norm_attn_b, state.h.buffer, t_enc, d, NORM_EPS)?;
-        ops::linear(ctx, w, &blk.attn_q_w, state.h.buffer, blk.attn_q_b, state.q.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &blk.attn_k_w, state.h.buffer, blk.attn_k_b, state.k.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &blk.attn_v_w, state.h.buffer, blk.attn_v_b, state.v.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &blk.attn_pos_w, state.pos_emb_gpu.buffer, None, state.p_proj.buffer, pos_len, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, t_enc, d, &state.xq_qs, &state.xq_sc)?;
+        let mut qkvp_macs = 0u64;
+        qkvp_macs += ops::linear_ex(ctx, w, &blk.attn_q_w, state.h.buffer, blk.attn_q_b, state.q.buffer, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkvp_macs += ops::linear_ex(ctx, w, &blk.attn_k_w, state.h.buffer, blk.attn_k_b, state.k.buffer, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkvp_macs += ops::linear_ex(ctx, w, &blk.attn_v_w, state.h.buffer, blk.attn_v_b, state.v.buffer, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkvp_macs += ops::linear_ex(ctx, w, &blk.attn_pos_w, state.pos_emb_gpu.buffer, None, state.p_proj.buffer, pos_len, false, 1.0, ActKind::None, Some(&state.pos_xq_qs), Some(&state.pos_xq_sc), state.pos_xq_valid, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(qkvp_macs)?;
         ops::rel_pos_attn(
             ctx,
             w,
@@ -432,10 +465,9 @@ pub fn run_encoder_gpu(
         }
         ops::linear(ctx, w, &blk.conv_pw2_w, state.conv_dw.buffer, blk.conv_pw2_b, state.x.buffer, t_enc, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // Macaron FF2: x += 0.5 * lin2(silu(lin1(LN(x))))
+        // Macaron FF2: x += 0.5 * lin2(fused silu(lin1(LN(x))))
         ops::layer_norm_rows(ctx, w, state.x.buffer, blk.norm_ff2_w, blk.norm_ff2_b, state.h.buffer, t_enc, d, NORM_EPS)?;
-        ops::linear(ctx, w, &blk.ff2_lin1_w, state.h.buffer, blk.ff2_lin1_b, state.ff_mid.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::silu_inplace(ctx, state.ff_mid.buffer, t_enc * d_ff)?;
+        ops::linear_ex(ctx, w, &blk.ff2_lin1_w, state.h.buffer, blk.ff2_lin1_b, state.ff_mid.buffer, t_enc, false, 1.0, ActKind::Silu, Some(&state.xq_qs), Some(&state.xq_sc), false, true)?;
         ops::linear(ctx, w, &blk.ff2_lin2_w, state.ff_mid.buffer, blk.ff2_lin2_b, state.x.buffer, t_enc, true, 0.5, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
         // Final per-block LayerNorm (norm_out) — in-place safe in rk_norm.

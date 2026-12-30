@@ -149,6 +149,8 @@ pub struct DecAttnPush {
     pub head_dim: u32,
     pub is_causal: u32,
     pub scale: f32,
+    pub kv_cap: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -157,6 +159,16 @@ pub struct KvWritePush {
     pub n_elems: u32,
     pub src_off: u32,
     pub dst_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KvWriteF16Push {
+    pub n_tok: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub cap: u32,
+    pub pos0: u32,
 }
 
 #[repr(C)]
@@ -170,6 +182,23 @@ pub struct ArgmaxS1Push {
 #[derive(Clone, Copy, Default)]
 pub struct ArgmaxS2Push {
     pub n_parts: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WhisperPickS1Push {
+    pub n: u32,
+    pub off_logits: u32,
+    pub use_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WhisperPickS2Push {
+    pub n_parts: u32,
+    pub n_vocab: u32,
+    pub off_logits: u32,
+    pub target_id: u32,
 }
 
 #[repr(C)]
@@ -192,10 +221,31 @@ const _: () = {
     assert_push_ok::<RelPosAttnPush>();
     assert_push_ok::<DecAttnPush>();
     assert_push_ok::<KvWritePush>();
+    assert_push_ok::<KvWriteF16Push>();
     assert_push_ok::<ArgmaxS1Push>();
     assert_push_ok::<ArgmaxS2Push>();
+    assert_push_ok::<WhisperPickS1Push>();
+    assert_push_ok::<WhisperPickS2Push>();
     assert_push_ok::<QuantActPush>();
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKind {
+    None,
+    GeluErf,
+    Silu,
+}
+
+impl ActKind {
+    #[inline]
+    pub const fn flag_bits(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::GeluErf => 4,
+            Self::Silu => 8,
+        }
+    }
+}
 
 pub fn as_bytes<T: Copy>(v: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }

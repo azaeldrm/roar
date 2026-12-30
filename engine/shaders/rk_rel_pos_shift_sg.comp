@@ -1,0 +1,278 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Query-tiled subgroup-shuffle FastConformer relative-positional MHSA.
+// Supports both head_dim == 64 (Parakeet 110M) and head_dim == 128 (Parakeet Ultra).
+//   - BR = 8 query rows, BC = 8 key/value rows per tile.
+//   - local_size_x = 128 (r = tid >> 4 in 0..7, lane = tid & 15 in 0..15).
+//   - LDS: s_k[8][32] + s_v[8][32] + s_p[15][32] = 15,872 B (15.5 KiB).
+//   - Only 2 barriers per 8-key tile! Static scalars s0..s7 (zero scratch spill).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer QBuf    { float q_data[];    };
+layout(std430, binding = 1) readonly buffer KBuf    { float k_data[];    };
+layout(std430, binding = 2) readonly buffer VBuf    { float v_data[];    };
+layout(std430, binding = 3) readonly buffer PBuf    { float p_data[];    };
+layout(std430, binding = 4) readonly buffer PosUBuf { float pos_u[];     };
+layout(std430, binding = 5) readonly buffer PosVBuf { float pos_v[];     };
+layout(std430, binding = 6) writeonly buffer OutBuf { float out_data[];  };
+
+layout(push_constant) uniform Push {
+    uint t_enc;
+    uint t_valid;
+    uint pos_len;
+    uint n_heads;
+    uint head_dim; // 64 or 128
+    uint is_local;
+    uint w_left;
+    uint w_right;
+    float scale;
+} pc;
+
+shared vec4 s_k[8][32];
+shared vec4 s_v[8][32];
+shared vec4 s_p[15][32];
+
+float bf16_sum(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+void main() {
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint r = tid >> 4;      // 0..7
+    uint lane = tid & 15u;  // 0..15
+
+    uint n_q_tiles = (pc.t_enc + 7u) >> 3;
+    uint wg_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint total_wgs = n_q_tiles * pc.n_heads;
+    if (wg_idx >= total_wgs) return;
+
+    uint h = wg_idx / n_q_tiles;
+    uint q_tile = wg_idx - h * n_q_tiles;
+    uint q0 = q_tile * 8u;
+    uint qi = q0 + r;
+    bool valid_q = (qi < pc.t_enc);
+
+    uint hd = pc.head_dim;
+    bool is128 = (hd == 128u);
+    uint row_stride = pc.n_heads * hd;
+    uint h_off = h * hd;
+    uint d0 = lane * 4u;
+    uint d1 = (lane + 16u) * 4u;
+
+    uint k_tile_start = 0u;
+    uint k_tile_end = pc.t_valid;
+    uint p_zero = (pc.t_enc > 0u) ? (pc.t_enc - 1u) : 0u;
+    if (pc.is_local != 0u) {
+        k_tile_start = (q0 > pc.w_left) ? (q0 - pc.w_left) : 0u;
+        k_tile_end = min(q0 + 7u + pc.w_right + 1u, pc.t_valid);
+        p_zero = pc.w_left;
+    }
+
+    if (k_tile_start >= k_tile_end) {
+        if (valid_q) {
+            uint ob = qi * row_stride + h_off;
+            out_data[ob + d0 + 0u] = 0.0;
+            out_data[ob + d0 + 1u] = 0.0;
+            out_data[ob + d0 + 2u] = 0.0;
+            out_data[ob + d0 + 3u] = 0.0;
+            if (is128) {
+                out_data[ob + d1 + 0u] = 0.0;
+                out_data[ob + d1 + 1u] = 0.0;
+                out_data[ob + d1 + 2u] = 0.0;
+                out_data[ob + d1 + 3u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    vec4 qu0 = vec4(0.0);
+    vec4 qv0 = vec4(0.0);
+    vec4 qu1 = vec4(0.0);
+    vec4 qv1 = vec4(0.0);
+    if (valid_q) {
+        uint qb = qi * row_stride + h_off;
+        vec4 q0v = vec4(q_data[qb + d0 + 0u], q_data[qb + d0 + 1u], q_data[qb + d0 + 2u], q_data[qb + d0 + 3u]);
+        vec4 pu0 = vec4(pos_u[h_off + d0 + 0u], pos_u[h_off + d0 + 1u], pos_u[h_off + d0 + 2u], pos_u[h_off + d0 + 3u]);
+        vec4 pv0 = vec4(pos_v[h_off + d0 + 0u], pos_v[h_off + d0 + 1u], pos_v[h_off + d0 + 2u], pos_v[h_off + d0 + 3u]);
+        qu0 = (q0v + pu0) * pc.scale;
+        qv0 = (q0v + pv0) * pc.scale;
+        if (is128) {
+            vec4 q1v = vec4(q_data[qb + d1 + 0u], q_data[qb + d1 + 1u], q_data[qb + d1 + 2u], q_data[qb + d1 + 3u]);
+            vec4 pu1 = vec4(pos_u[h_off + d1 + 0u], pos_u[h_off + d1 + 1u], pos_u[h_off + d1 + 2u], pos_u[h_off + d1 + 3u]);
+            vec4 pv1 = vec4(pos_v[h_off + d1 + 0u], pos_v[h_off + d1 + 1u], pos_v[h_off + d1 + 2u], pos_v[h_off + d1 + 3u]);
+            qu1 = (q1v + pu1) * pc.scale;
+            qv1 = (q1v + pv1) * pc.scale;
+        }
+    }
+
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    float row_m = -3.402823466e+38;
+    float row_l = 0.0;
+
+    uint load_j = tid >> 4;   // 0..7
+    uint load_c = tid & 15u;  // 0..15
+    uint ld0 = load_c * 4u;
+    uint ld1 = (load_c + 16u) * 4u;
+
+    for (uint k0 = k_tile_start; k0 < k_tile_end; k0 += 8u) {
+        // 1. Load K and V [8, hd]
+        uint ki_ld = k0 + load_j;
+        if (ki_ld < k_tile_end) {
+            uint kb = ki_ld * row_stride + h_off;
+            s_k[load_j][load_c] = vec4(k_data[kb + ld0 + 0u], k_data[kb + ld0 + 1u], k_data[kb + ld0 + 2u], k_data[kb + ld0 + 3u]);
+            s_v[load_j][load_c] = vec4(v_data[kb + ld0 + 0u], v_data[kb + ld0 + 1u], v_data[kb + ld0 + 2u], v_data[kb + ld0 + 3u]);
+            if (is128) {
+                s_k[load_j][load_c + 16u] = vec4(k_data[kb + ld1 + 0u], k_data[kb + ld1 + 1u], k_data[kb + ld1 + 2u], k_data[kb + ld1 + 3u]);
+                s_v[load_j][load_c + 16u] = vec4(v_data[kb + ld1 + 0u], v_data[kb + ld1 + 1u], v_data[kb + ld1 + 2u], v_data[kb + ld1 + 3u]);
+            }
+        } else {
+            s_k[load_j][load_c] = vec4(0.0);
+            s_v[load_j][load_c] = vec4(0.0);
+            if (is128) {
+                s_k[load_j][load_c + 16u] = vec4(0.0);
+                s_v[load_j][load_c + 16u] = vec4(0.0);
+            }
+        }
+
+        // 2. Load P [15, hd] for relative indices p_zero + k0 - (q0 + 7) + p_slot
+        int p_base_i = int(p_zero) + int(k0) - int(q0 + 7u);
+        for (uint idx = tid; idx < 15u * 16u; idx += 128u) {
+            uint ps = idx >> 4;
+            uint pc4 = idx & 15u;
+            int pi = p_base_i + int(ps);
+            if (pi >= 0 && pi < int(pc.pos_len)) {
+                uint pb = uint(pi) * row_stride + h_off;
+                uint pd0 = pc4 * 4u;
+                s_p[ps][pc4] = vec4(p_data[pb + pd0 + 0u], p_data[pb + pd0 + 1u], p_data[pb + pd0 + 2u], p_data[pb + pd0 + 3u]);
+                if (is128) {
+                    uint pd1 = (pc4 + 16u) * 4u;
+                    s_p[ps][pc4 + 16u] = vec4(p_data[pb + pd1 + 0u], p_data[pb + pd1 + 1u], p_data[pb + pd1 + 2u], p_data[pb + pd1 + 3u]);
+                }
+            } else {
+                s_p[ps][pc4] = vec4(0.0);
+                if (is128) {
+                    s_p[ps][pc4 + 16u] = vec4(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 3. Compute 8 scores into static scalars s0..s7
+        uint p_row_base = 7u - r;
+        float d_0 = dot(qu0, s_k[0u][lane]) + dot(qv0, s_p[p_row_base + 0u][lane]);
+        float d_1 = dot(qu0, s_k[1u][lane]) + dot(qv0, s_p[p_row_base + 1u][lane]);
+        float d_2 = dot(qu0, s_k[2u][lane]) + dot(qv0, s_p[p_row_base + 2u][lane]);
+        float d_3 = dot(qu0, s_k[3u][lane]) + dot(qv0, s_p[p_row_base + 3u][lane]);
+        float d_4 = dot(qu0, s_k[4u][lane]) + dot(qv0, s_p[p_row_base + 4u][lane]);
+        float d_5 = dot(qu0, s_k[5u][lane]) + dot(qv0, s_p[p_row_base + 5u][lane]);
+        float d_6 = dot(qu0, s_k[6u][lane]) + dot(qv0, s_p[p_row_base + 6u][lane]);
+        float d_7 = dot(qu0, s_k[7u][lane]) + dot(qv0, s_p[p_row_base + 7u][lane]);
+        if (is128) {
+            uint l1 = lane + 16u;
+            d_0 += dot(qu1, s_k[0u][l1]) + dot(qv1, s_p[p_row_base + 0u][l1]);
+            d_1 += dot(qu1, s_k[1u][l1]) + dot(qv1, s_p[p_row_base + 1u][l1]);
+            d_2 += dot(qu1, s_k[2u][l1]) + dot(qv1, s_p[p_row_base + 2u][l1]);
+            d_3 += dot(qu1, s_k[3u][l1]) + dot(qv1, s_p[p_row_base + 3u][l1]);
+            d_4 += dot(qu1, s_k[4u][l1]) + dot(qv1, s_p[p_row_base + 4u][l1]);
+            d_5 += dot(qu1, s_k[5u][l1]) + dot(qv1, s_p[p_row_base + 5u][l1]);
+            d_6 += dot(qu1, s_k[6u][l1]) + dot(qv1, s_p[p_row_base + 6u][l1]);
+            d_7 += dot(qu1, s_k[7u][l1]) + dot(qv1, s_p[p_row_base + 7u][l1]);
+        }
+
+        float s0 = bf16_sum(d_0);
+        float s1 = bf16_sum(d_1);
+        float s2 = bf16_sum(d_2);
+        float s3 = bf16_sum(d_3);
+        float s4 = bf16_sum(d_4);
+        float s5 = bf16_sum(d_5);
+        float s6 = bf16_sum(d_6);
+        float s7 = bf16_sum(d_7);
+
+        bool loc = (pc.is_local != 0u);
+        uint k_0 = k0 + 0u, k_1 = k0 + 1u, k_2 = k0 + 2u, k_3 = k0 + 3u;
+        uint k_4 = k0 + 4u, k_5 = k0 + 5u, k_6 = k0 + 6u, k_7 = k0 + 7u;
+        bool ok0 = (k_0 < k_tile_end) && (!loc || (k_0 + pc.w_left >= qi && k_0 <= qi + pc.w_right));
+        bool ok1 = (k_1 < k_tile_end) && (!loc || (k_1 + pc.w_left >= qi && k_1 <= qi + pc.w_right));
+        bool ok2 = (k_2 < k_tile_end) && (!loc || (k_2 + pc.w_left >= qi && k_2 <= qi + pc.w_right));
+        bool ok3 = (k_3 < k_tile_end) && (!loc || (k_3 + pc.w_left >= qi && k_3 <= qi + pc.w_right));
+        bool ok4 = (k_4 < k_tile_end) && (!loc || (k_4 + pc.w_left >= qi && k_4 <= qi + pc.w_right));
+        bool ok5 = (k_5 < k_tile_end) && (!loc || (k_5 + pc.w_left >= qi && k_5 <= qi + pc.w_right));
+        bool ok6 = (k_6 < k_tile_end) && (!loc || (k_6 + pc.w_left >= qi && k_6 <= qi + pc.w_right));
+        bool ok7 = (k_7 < k_tile_end) && (!loc || (k_7 + pc.w_left >= qi && k_7 <= qi + pc.w_right));
+
+        bool any_ok = (ok0 || ok1 || ok2 || ok3 || ok4 || ok5 || ok6 || ok7);
+        if (any_ok) {
+            if (!ok0) s0 = -3.402823466e+38;
+            if (!ok1) s1 = -3.402823466e+38;
+            if (!ok2) s2 = -3.402823466e+38;
+            if (!ok3) s3 = -3.402823466e+38;
+            if (!ok4) s4 = -3.402823466e+38;
+            if (!ok5) s5 = -3.402823466e+38;
+            if (!ok6) s6 = -3.402823466e+38;
+            if (!ok7) s7 = -3.402823466e+38;
+
+            float tm = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7)));
+            float new_m = max(row_m, tm);
+            float corr = (row_l == 0.0) ? 0.0 : exp(row_m - new_m);
+
+            float p0 = ok0 ? exp(s0 - new_m) : 0.0;
+            float p1 = ok1 ? exp(s1 - new_m) : 0.0;
+            float p2 = ok2 ? exp(s2 - new_m) : 0.0;
+            float p3 = ok3 ? exp(s3 - new_m) : 0.0;
+            float p4 = ok4 ? exp(s4 - new_m) : 0.0;
+            float p5 = ok5 ? exp(s5 - new_m) : 0.0;
+            float p6 = ok6 ? exp(s6 - new_m) : 0.0;
+            float p7 = ok7 ? exp(s7 - new_m) : 0.0;
+
+            row_l = row_l * corr + ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+            row_m = new_m;
+
+            o0 *= corr;
+            o0 = fma(vec4(p0), s_v[0u][lane], o0);
+            o0 = fma(vec4(p1), s_v[1u][lane], o0);
+            o0 = fma(vec4(p2), s_v[2u][lane], o0);
+            o0 = fma(vec4(p3), s_v[3u][lane], o0);
+            o0 = fma(vec4(p4), s_v[4u][lane], o0);
+            o0 = fma(vec4(p5), s_v[5u][lane], o0);
+            o0 = fma(vec4(p6), s_v[6u][lane], o0);
+            o0 = fma(vec4(p7), s_v[7u][lane], o0);
+            if (is128) {
+                uint l1 = lane + 16u;
+                o1 *= corr;
+                o1 = fma(vec4(p0), s_v[0u][l1], o1);
+                o1 = fma(vec4(p1), s_v[1u][l1], o1);
+                o1 = fma(vec4(p2), s_v[2u][l1], o1);
+                o1 = fma(vec4(p3), s_v[3u][l1], o1);
+                o1 = fma(vec4(p4), s_v[4u][l1], o1);
+                o1 = fma(vec4(p5), s_v[5u][l1], o1);
+                o1 = fma(vec4(p6), s_v[6u][l1], o1);
+                o1 = fma(vec4(p7), s_v[7u][l1], o1);
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        float inv_l = (row_l > 0.0) ? (1.0 / row_l) : 0.0;
+        uint ob = qi * row_stride + h_off;
+        o0 *= inv_l;
+        out_data[ob + d0 + 0u] = o0.x;
+        out_data[ob + d0 + 1u] = o0.y;
+        out_data[ob + d0 + 2u] = o0.z;
+        out_data[ob + d0 + 3u] = o0.w;
+        if (is128) {
+            o1 *= inv_l;
+            out_data[ob + d1 + 0u] = o1.x;
+            out_data[ob + d1 + 1u] = o1.y;
+            out_data[ob + d1 + 2u] = o1.z;
+            out_data[ob + d1 + 3u] = o1.w;
+        }
+    }
+}

@@ -1,20 +1,33 @@
 pub const RK_CONV2D_SUB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_conv2d_sub.spv"));
+pub const RK_PW_CONV2D: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_pw_conv2d.spv"));
 pub const RK_DW_CONV1D: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_dw_conv1d.spv"));
 pub const RK_NORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_norm.spv"));
+pub const RK_NORM_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_norm_sg.spv"));
 pub const RK_ELEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_elem.spv"));
 pub const RK_ROPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_rope.spv"));
 pub const RK_Q8_GEMM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemm_f32.spv"));
 pub const RK_Q8_GEMM_F32_64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemm_f32_64.spv"));
+pub const RK_Q8_GEMM_SMALLM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemm_smallm.spv"));
 pub const RK_Q8_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemv.spv"));
+pub const RK_Q8_GEMV_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemv_sg.spv"));
+pub const RK_Q8_GEMV_SG_SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemv_sg_small.spv"));
 pub const RK_F32_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_f32_gemm.spv"));
 pub const RK_F16_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_f16_gemm.spv"));
 pub const RK_ENC_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_enc_attn.spv"));
 pub const RK_ENC_ATTN_HD64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_enc_attn_hd64.spv"));
+pub const RK_ENC_ATTN_HD64_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_enc_attn_hd64_sg.spv"));
+pub const RK_ENC_ATTN_HD64_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_enc_attn_hd64_f16.spv"));
+pub const RK_ENC_ATTN_HD128_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_enc_attn_hd128_sg.spv"));
 pub const RK_REL_POS_SHIFT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_rel_pos_shift.spv"));
+pub const RK_REL_POS_SHIFT_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_rel_pos_shift_sg.spv"));
 pub const RK_DEC_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_dec_attn.spv"));
+pub const RK_DEC_ATTN_SG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_dec_attn_sg.spv"));
 pub const RK_KV_WRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_kv_write.spv"));
+pub const RK_KV_WRITE_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_kv_write_f16.spv"));
 pub const RK_ARGMAX_S1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_argmax_s1.spv"));
 pub const RK_ARGMAX_S2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_argmax_s2.spv"));
+pub const RK_WHISPER_PICK_S1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_whisper_pick_s1.spv"));
+pub const RK_WHISPER_PICK_S2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_whisper_pick_s2.spv"));
 pub const RK_Q8_GEMM_MALI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemm_mali.spv"));
 pub const RK_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_quant_act.spv"));
 pub const RK_Q8_GEMM_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rk_q8_gemm_dp4a.spv"));
@@ -22,22 +35,35 @@ pub const RK_Q8_GEMM_DP4A_64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 
 pub const ALL_CORE_SHADERS: &[(&str, &[u8])] = &[
     ("rk_conv2d_sub", RK_CONV2D_SUB),
+    ("rk_pw_conv2d", RK_PW_CONV2D),
     ("rk_dw_conv1d", RK_DW_CONV1D),
     ("rk_norm", RK_NORM),
+    ("rk_norm_sg", RK_NORM_SG),
     ("rk_elem", RK_ELEM),
     ("rk_rope", RK_ROPE),
     ("rk_q8_gemm_f32", RK_Q8_GEMM_F32),
     ("rk_q8_gemm_f32_64", RK_Q8_GEMM_F32_64),
+    ("rk_q8_gemm_smallm", RK_Q8_GEMM_SMALLM),
     ("rk_q8_gemv", RK_Q8_GEMV),
+    ("rk_q8_gemv_sg", RK_Q8_GEMV_SG),
+    ("rk_q8_gemv_sg_small", RK_Q8_GEMV_SG_SMALL),
     ("rk_f32_gemm", RK_F32_GEMM),
     ("rk_f16_gemm", RK_F16_GEMM),
     ("rk_enc_attn", RK_ENC_ATTN),
     ("rk_enc_attn_hd64", RK_ENC_ATTN_HD64),
+    ("rk_enc_attn_hd64_sg", RK_ENC_ATTN_HD64_SG),
+    ("rk_enc_attn_hd64_f16", RK_ENC_ATTN_HD64_F16),
+    ("rk_enc_attn_hd128_sg", RK_ENC_ATTN_HD128_SG),
     ("rk_rel_pos_shift", RK_REL_POS_SHIFT),
+    ("rk_rel_pos_shift_sg", RK_REL_POS_SHIFT_SG),
     ("rk_dec_attn", RK_DEC_ATTN),
+    ("rk_dec_attn_sg", RK_DEC_ATTN_SG),
     ("rk_kv_write", RK_KV_WRITE),
+    ("rk_kv_write_f16", RK_KV_WRITE_F16),
     ("rk_argmax_s1", RK_ARGMAX_S1),
     ("rk_argmax_s2", RK_ARGMAX_S2),
+    ("rk_whisper_pick_s1", RK_WHISPER_PICK_S1),
+    ("rk_whisper_pick_s2", RK_WHISPER_PICK_S2),
     ("rk_q8_gemm_mali", RK_Q8_GEMM_MALI),
     ("rk_quant_act", RK_QUANT_ACT),
 ];

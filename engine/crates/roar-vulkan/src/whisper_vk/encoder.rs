@@ -4,8 +4,9 @@ use roar_cpu::whisper::ops::LAYER_NORM_EPS;
 use roar_cpu::whisper::weights::WhisperHParams;
 
 use crate::vk::buffer::{
-    alloc_buffer_raw, free_buffer, read_device_buffer, upload_device_buffer, BufKind, VkBuf,
+    alloc_buffer_raw, free_buffer, read_device_buffer, upload_into_buf, BufKind, VkBuf,
 };
+use crate::vk::push::ActKind;
 use crate::vk::VkContext;
 
 use super::ops;
@@ -112,10 +113,7 @@ pub fn run_encoder_gpu(
     let mel_bytes = unsafe {
         std::slice::from_raw_parts(mel_cf.as_ptr().cast::<u8>(), n_mels * n_mel_frames * 4)
     };
-    if state.mel_in.is_valid() {
-        free_buffer(ctx, &mut state.mel_in);
-    }
-    state.mel_in = upload_device_buffer(ctx, mel_bytes)?;
+    upload_into_buf(ctx, &mut state.mel_in, mel_bytes)?;
 
     let td = t_enc * d;
     let im2col_elems = (n_mel_frames * n_mels * 3).max(t_enc * d * 3);
@@ -139,23 +137,25 @@ pub fn run_encoder_gpu(
 
     ctx.begin_batch()?;
 
-    // Conv1d stem 0: [n_mels, n_mel_frames] -> [n_mel_frames, d] (k=3, s=1, p=1) + GELU(erf)
+    // Conv1d stem 0: [n_mels, n_mel_frames] -> [n_mel_frames, d] (k=3, s=1, p=1) + fused GELU(erf)
     ops::im2col_1d(ctx, state.mel_in.buffer, state.im2col.buffer, n_mels, n_mel_frames, 3, 1, 1, false)?;
-    ops::linear(ctx, w, &w.conv0_w, state.im2col.buffer, Some(w.conv0_b), state.stem_a.buffer, n_mel_frames, false, 1.0, None, None)?;
-    ops::gelu_erf_inplace(ctx, state.stem_a.buffer, n_mel_frames * d)?;
+    ops::linear_ex(ctx, w, &w.conv0_w, state.im2col.buffer, 0, Some(w.conv0_b), state.stem_a.buffer, 0, n_mel_frames, false, 1.0, ActKind::GeluErf, None, None, false, true)?;
 
     if cancel.is_cancelled() {
         let _ = ctx.submit_and_wait();
         return Err(RoarError::cancelled());
     }
 
-    // Conv1d stem 1: reads time-first stem_a directly (zero transpose!) -> [t_enc, d] (k=3, s=2, p=1) + GELU(erf)
+    // Conv1d stem 1: reads time-first stem_a directly (zero transpose!) -> [t_enc, d] (k=3, s=2, p=1) + fused GELU(erf)
     ops::im2col_1d(ctx, state.stem_a.buffer, state.im2col.buffer, d, n_mel_frames, 3, 2, 1, true)?;
-    ops::linear(ctx, w, &w.conv1_w, state.im2col.buffer, Some(w.conv1_b), state.x.buffer, t_enc, false, 1.0, None, None)?;
-    ops::gelu_erf_inplace(ctx, state.x.buffer, td)?;
+    ops::linear_ex(ctx, w, &w.conv1_w, state.im2col.buffer, 0, Some(w.conv1_b), state.x.buffer, 0, t_enc, false, 1.0, ActKind::GeluErf, None, None, false, true)?;
 
-    // Add learned positional embedding [t_enc, d].
-    ops::add_pos_emb_inplace(ctx, w, state.x.buffer, w.enc_pos_emb, 0, td)?;
+    // When observing encoder_stem, add pos_emb explicitly before reading state.x.
+    // Otherwise fuse pos_emb add into block 0's norm_attn (rk_norm mode 4).
+    let fuse_pos_ln = observer.is_none() && !w.enc_blocks.is_empty();
+    if !fuse_pos_ln {
+        ops::add_pos_emb_inplace(ctx, w, state.x.buffer, w.enc_pos_emb, 0, td)?;
+    }
 
     if let Some(obs) = observer.as_deref_mut() {
         ctx.submit_and_wait()?;
@@ -170,18 +170,26 @@ pub fn run_encoder_gpu(
             return Err(RoarError::cancelled());
         }
 
-        // Pre-LN self-attention
-        ops::layer_norm_rows(ctx, w, state.x.buffer, b.norm_attn_w, b.norm_attn_b, state.h.buffer, t_enc, d, LAYER_NORM_EPS)?;
-        ops::linear(ctx, w, &b.attn_q_w, state.h.buffer, Some(b.attn_q_b), state.q.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.attn_k_w, state.h.buffer, None, state.k.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::linear(ctx, w, &b.attn_v_w, state.h.buffer, Some(b.attn_v_b), state.v.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
+        // Pre-LN self-attention (shared quant_act + concurrent Q/K/V)
+        if li == 0 && fuse_pos_ln {
+            ops::add_layer_norm_rows(ctx, w, state.x.buffer, w.enc_pos_emb, 0, b.norm_attn_w, b.norm_attn_b, state.h.buffer, t_enc, d, LAYER_NORM_EPS)?;
+        } else {
+            ops::layer_norm_rows(ctx, w, state.x.buffer, b.norm_attn_w, b.norm_attn_b, state.h.buffer, t_enc, d, LAYER_NORM_EPS)?;
+        }
+        let h_pq = ops::quantize_act(ctx, state.h.buffer, 0, t_enc, d, &state.xq_qs, &state.xq_sc)?;
+        let mut qkv_macs = 0u64;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_q_w, state.h.buffer, 0, Some(b.attn_q_b), state.q.buffer, 0, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_k_w, state.h.buffer, 0, None, state.k.buffer, 0, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        qkv_macs += ops::linear_ex(ctx, w, &b.attn_v_w, state.h.buffer, 0, Some(b.attn_v_b), state.v.buffer, 0, t_enc, false, 1.0, ActKind::None, Some(&state.xq_qs), Some(&state.xq_sc), h_pq, false)?;
+        ctx.barrier_compute();
+        ctx.maybe_split_submit(qkv_macs)?;
+
         ops::enc_attn(ctx, state.q.buffer, state.k.buffer, state.v.buffer, state.attn_out.buffer, t_enc, t_enc, n_heads, head_dim)?;
         ops::linear(ctx, w, &b.attn_out_w, state.attn_out.buffer, Some(b.attn_out_b), state.x.buffer, t_enc, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
-        // Pre-LN FFN: fc2(GELU_erf(fc1(LN(x))))
+        // Pre-LN FFN: fc2(fused GELU_erf(fc1(LN(x))))
         ops::layer_norm_rows(ctx, w, state.x.buffer, b.norm_ffn_w, b.norm_ffn_b, state.h.buffer, t_enc, d, LAYER_NORM_EPS)?;
-        ops::linear(ctx, w, &b.ffn_fc1_w, state.h.buffer, Some(b.ffn_fc1_b), state.ff.buffer, t_enc, false, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
-        ops::gelu_erf_inplace(ctx, state.ff.buffer, t_enc * d_ff)?;
+        ops::linear_ex(ctx, w, &b.ffn_fc1_w, state.h.buffer, 0, Some(b.ffn_fc1_b), state.ff.buffer, 0, t_enc, false, 1.0, ActKind::GeluErf, Some(&state.xq_qs), Some(&state.xq_sc), false, true)?;
         ops::linear(ctx, w, &b.ffn_fc2_w, state.ff.buffer, Some(b.ffn_fc2_b), state.x.buffer, t_enc, true, 1.0, Some(&state.xq_qs), Some(&state.xq_sc))?;
 
         if let Some(obs) = observer.as_deref_mut() {
