@@ -26,16 +26,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Install CMake, Ninja, unzip, and zip
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build unzip zip
-      - name: Cache core downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            core/build/check/transcribe_src-prefix/src
-            !core/build/check/transcribe_src-prefix/src/transcribe_src
-            !core/build/check/transcribe_src-prefix/src/transcribe_src-stamp
-          key: core-downloads-${{ runner.os }}-${{ hashFiles('core/models.json') }}
+      - name: Install unzip and zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends unzip zip
       - run: npm ci
       - run: npm run check
 
@@ -50,18 +42,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      ROAR_LIB_DIR: ${{ github.workspace }}/core/build/host
+      ROAR_LIB_DIR: ${{ github.workspace }}/engine/target/release
       ROAR_INCLUDE_DIR: ${{ github.workspace }}/core/include
-      LIBRARY_PATH: ${{ github.workspace }}/core/build/host
-      LD_LIBRARY_PATH: ${{ github.workspace }}/core/build/host
+      LIBRARY_PATH: ${{ github.workspace }}/engine/target/release
+      LD_LIBRARY_PATH: ${{ github.workspace }}/engine/target/release
     steps:
       - uses: actions/checkout@v4
-      - name: Install CMake and Ninja
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
       - name: Build libroar.so
-        run: |
-          cmake -S core -B core/build/host -G Ninja -DROAR_BUILD_TESTS=OFF
-          cmake --build core/build/host --target roar
+        run: cargo build --manifest-path engine/Cargo.toml --release -p roar-abi
 
       - if: matrix.language == 'go'
         uses: actions/setup-go@v5
