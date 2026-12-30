@@ -2,6 +2,7 @@ package dev.azaeldrm.roar
 
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.FloatBuffer
@@ -13,6 +14,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -207,6 +211,63 @@ class HexagonWiringTest {
     assertNull(DspAssets.ensureExtracted(dir, "1:1", absent))
     for (name in DSP_SKEL_NAMES) {
       assertFalse(File(dir, name).exists())
+    }
+  }
+
+  @Test fun parseSha256AcceptsBareHexAndSha256sumLinesAndRejectsMalformedOrMismatched() {
+    val skel = "libroar_dsp_skel_v75.so"
+    val hex = "a".repeat(64)
+    val upper = "A".repeat(64)
+    assertEquals(hex, DspAssets.parseSha256(hex, skel))
+    assertEquals(hex, DspAssets.parseSha256("  $upper\n", skel))
+    assertEquals(hex, DspAssets.parseSha256("$hex  $skel\n", skel))
+    assertEquals(hex, DspAssets.parseSha256("$hex *$skel\n", skel))
+    assertEquals(hex, DspAssets.parseSha256("$hex  assets/dsp/$skel\n", skel))
+
+    assertNull(DspAssets.parseSha256(null, skel))
+    assertNull(DspAssets.parseSha256("", skel))
+    assertNull(DspAssets.parseSha256("not-a-sha256", skel))
+    assertNull(DspAssets.parseSha256("$hex  libroar_dsp_skel_v73.so\n", skel))
+    assertNull(DspAssets.parseSha256("$hex  $skel  extra\n", skel))
+  }
+
+  @Test fun loadsPackagedDspAssetsFromAarArchiveInBothBareAndSha256sumFormats() = withTempDir { dir ->
+    val payloads = allSkels("packaged")
+    for (useSha256sumFormat in listOf(false, true)) {
+      val aarFile = File(dir, "test-$useSha256sumFormat.aar")
+      ZipOutputStream(FileOutputStream(aarFile)).use { zos ->
+        for ((name, bytes) in payloads) {
+          zos.putNextEntry(ZipEntry("assets/$DSP_ASSET_DIR/$name"))
+          zos.write(bytes)
+          zos.closeEntry()
+
+          val sidecar = if (useSha256sumFormat) "${sha256(bytes)}  $name\n" else "${sha256(bytes)}\n"
+          zos.putNextEntry(ZipEntry("assets/$DSP_ASSET_DIR/$name.sha256"))
+          zos.write(sidecar.toByteArray(Charsets.UTF_8))
+          zos.closeEntry()
+        }
+      }
+
+      ZipFile(aarFile).use { zip ->
+        // Mirrors Roar.AndroidDspSource reading assets/dsp/<name> and assets/dsp/<name>.sha256.
+        val source = object : DspAssetSource {
+          override fun hasSkel(name: String): Boolean =
+            zip.getEntry("assets/$DSP_ASSET_DIR/$name") != null
+          override fun expectedSha256(name: String): String? =
+            zip.getEntry("assets/$DSP_ASSET_DIR/$name.sha256")?.let { entry ->
+              zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8).trim() }
+            }
+          override fun openSkel(name: String): InputStream? =
+            zip.getEntry("assets/$DSP_ASSET_DIR/$name")?.let { zip.getInputStream(it) }
+        }
+
+        assertTrue("expected isPackaged=true (sha256sum=$useSha256sumFormat)", DspAssets.isPackaged(source))
+        val extractDir = File(dir, "extract-$useSha256sumFormat")
+        assertEquals(extractDir, DspAssets.ensureExtracted(extractDir, "10:100", source))
+        for ((name, bytes) in payloads) {
+          assertArrayEquals(bytes, File(extractDir, name).readBytes())
+        }
+      }
     }
   }
 

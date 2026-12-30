@@ -169,6 +169,6 @@ python3 -I "${SCRIPT_DIR}/check_dsp_elf.py" \
     --export roar_dsp_skel_handle_invoke \
     --arch-flag "${ARCH_FLAG}"
 
-(cd "${OUT_DIR}" && sha256sum "${SONAME}" > "${SONAME}.sha256")
+(cd "${OUT_DIR}" && sha256sum "${SONAME}" | awk '{print tolower($1)}' > "${SONAME}.sha256")
 echo "BUILT: ${OUT_SO}"
 cat "${OUT_SO}.sha256"

@@ -311,15 +311,16 @@ with zf:
             if dsp_ok:
                 dsp_bytes = zf.read(dsp_entry)
                 sha_text = zf.read(sha_entry).decode("utf-8", errors="replace").strip()
-                want_hash = sha_text.split()[0].lower() if sha_text else ""
-                if not re.fullmatch(r"[0-9a-f]{64}", want_hash):
-                    errors.append(f"Invalid SHA-256 checksum format in {sha_entry}: {sha_text!r}")
+                if not re.fullmatch(r"[0-9a-f]{64}", sha_text):
+                    errors.append(
+                        f"Invalid SHA-256 checksum format in {sha_entry}: expected bare 64 lowercase hex chars, got {sha_text!r}"
+                    )
                     dsp_ok = False
                 else:
                     got_hash = hashlib.sha256(dsp_bytes).hexdigest()
-                    if got_hash != want_hash:
+                    if got_hash != sha_text:
                         errors.append(
-                            f"Hexagon DSP SHA-256 mismatch for {dsp_entry}: got {got_hash}, expected {want_hash}"
+                            f"Hexagon DSP SHA-256 mismatch for {dsp_entry}: got {got_hash}, expected {sha_text}"
                         )
                         dsp_ok = False
                 try:

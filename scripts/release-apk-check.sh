@@ -249,9 +249,9 @@ if [ "${HEXAGON}" -eq 1 ]; then
 
     unzip -p "${APK}" "${skel}" > "${WORK}/dsp_${arch}.so"
     unzip -p "${APK}" "${sha}" > "${WORK}/dsp_${arch}.sha256"
-    WANT_HASH="$(awk 'NR==1 {print tolower($1)}' "${WORK}/dsp_${arch}.sha256")"
+    WANT_HASH="$(tr -d '\r\n' < "${WORK}/dsp_${arch}.sha256")"
     if ! [[ "${WANT_HASH}" =~ ^[0-9a-f]{64}$ ]]; then
-      echo "release APK has invalid SHA-256 file ${sha}" >&2
+      echo "release APK has invalid SHA-256 file ${sha} (expected bare 64 lowercase hex chars)" >&2
       exit 1
     fi
     GOT_HASH="$(sha256_file "${WORK}/dsp_${arch}.so")"

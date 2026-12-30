@@ -133,11 +133,12 @@ if not missing_native:
         dsp_bytes = native_files[dsp_rel]
         check_elf32_hex(f"native:{dsp_rel}", dsp_bytes)
         check_no_build_paths(f"native:{dsp_rel}", dsp_bytes)
-        sha_parts = native_files[sha_rel].decode("utf-8", errors="replace").strip().split()
-        want_sha = sha_parts[0].lower() if sha_parts else ""
+        sha_text = native_files[sha_rel].decode("utf-8", errors="replace").strip()
         got_sha = hashlib.sha256(dsp_bytes).hexdigest()
-        if not re.fullmatch(r"[0-9a-f]{64}", want_sha) or got_sha != want_sha:
-            errors.append(f"native tarball DSP SHA-256 mismatch for {dsp_rel}: got {got_sha}, expected {want_sha!r}")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha_text) or got_sha != sha_text:
+            errors.append(
+                f"native tarball DSP SHA-256 mismatch or non-bare format for {dsp_rel}: got {got_sha}, expected {sha_text!r}"
+            )
     check_no_build_paths("native:README-native.txt", native_files["README-native.txt"])
     print(f"  OK: native tarball validated ({len(native_files)} files, 16 KB aligned, DSP hashes verified)")
 

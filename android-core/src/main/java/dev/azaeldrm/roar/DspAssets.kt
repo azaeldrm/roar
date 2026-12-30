@@ -138,9 +138,27 @@ internal object DspAssets {
   private fun packagedEntries(source: DspAssetSource): List<Pair<String, String>> = buildList {
     for (name in DSP_SKEL_NAMES) {
       if (!runCatching { source.hasSkel(name) }.getOrDefault(false)) continue
-      val expected = runCatching { source.expectedSha256(name) }.getOrNull()?.trim()?.lowercase() ?: continue
-      if (isValidSha256(expected)) add(name to expected)
+      val expected = parseSha256(runCatching { source.expectedSha256(name) }.getOrNull(), name) ?: continue
+      add(name to expected)
     }
+  }
+
+  /**
+   * Parses a build-time `.sha256` sidecar string for [skelName]. Accepts canonical bare 64-char hex digests as well
+   * as standard `sha256sum` lines (`<64-hex>  [*]<skelName>`), rejecting malformed digests or mismatched filenames.
+   */
+  internal fun parseSha256(raw: String?, skelName: String): String? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    val parts = trimmed.split(Regex("\\s+"))
+    val hex = parts[0].lowercase()
+    if (!isValidSha256(hex)) return null
+    if (parts.size == 1) return hex
+    if (parts.size == 2) {
+      val fileToken = parts[1].removePrefix("*").substringAfterLast('/')
+      if (fileToken == skelName) return hex
+    }
+    return null
   }
 
   internal fun sha256File(file: File): String? = runCatching {

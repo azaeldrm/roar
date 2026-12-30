@@ -402,6 +402,19 @@ if hexagon_enabled:
             rf"Hexagon DSP SHA-256 mismatch for {re.escape(dsp_entry)}",
         )
 
+    # DSP .sha256 containing sha256sum filename suffix instead of bare 64-char hex
+    def t_dsp_sha_with_filename(e):
+        dsp = e["assets/dsp/libroar_dsp_skel_v75.so"]
+        e["assets/dsp/libroar_dsp_skel_v75.so.sha256"] = (
+            f"{hashlib.sha256(dsp).hexdigest()}  libroar_dsp_skel_v75.so\n"
+        ).encode("utf-8")
+
+    add_case(
+        "dsp_sha_with_filename",
+        t_dsp_sha_with_filename,
+        r"Invalid SHA-256 checksum format in assets/dsp/libroar_dsp_skel_v75\.so\.sha256: expected bare 64 lowercase hex chars",
+    )
+
     # DSP wrong ELF architecture (with matching hash so arch check is tested)
     def t_dsp_wrong_arch(e):
         bad = e["jni/arm64-v8a/libroar.so"]

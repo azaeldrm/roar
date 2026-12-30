@@ -13,7 +13,7 @@ dependencies:
   roar_dart:
     git:
       url: https://github.com/azaeldrm/roar.git
-      ref: v0.1.1
+      ref: v0.1.2
       path: bindings/flutter/roar_dart
 ```
 

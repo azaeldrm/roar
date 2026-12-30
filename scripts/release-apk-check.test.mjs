@@ -88,6 +88,18 @@ test("fails when DSP hash does not match .sha256 for any arch", () => {
   }
 });
 
+test("fails when DSP .sha256 includes a sha256sum filename suffix instead of bare 64-char hex", () => {
+  const entries = defaultEntries();
+  const target = "libroar_dsp_skel_v75.so";
+  const dsp = entries.find((e) => e.name === `assets/dsp/${target}`).data;
+  const tampered = entries.map((e) =>
+    e.name === `assets/dsp/${target}.sha256` ? { ...e, data: `${sha256Hex(dsp)}  ${target}\n` } : e,
+  );
+  const r = runCheck(tampered);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /expected bare 64 lowercase hex chars/i);
+});
+
 test("fails when any DSP asset has wrong ELF e_machine", () => {
   for (const skel of DSP_SKELS) {
     const badDsp = makeHexagonElf(183); // AArch64 instead of 164 (Hexagon)
