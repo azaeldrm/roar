@@ -47,6 +47,9 @@ static float g_hmx_sw_up[8192]                __attribute__((aligned(64)));
 static float g_hmx_inv_sw_up[8192]            __attribute__((aligned(64)));
 /* DDR FP32 staging when K > k_chunk or for fused SwiGLU output scaling */
 #define ROAR_HMX_MAX_M_TILE_ACC (ROAR_HMX_MAX_BATCH * 4096u)
+/* Per-(m, kt) power-of-2 scales for in-place FP16 mid_act inside fused SwiGLU (d_ff <= 4096 -> nk <= 128). */
+#define ROAR_HMX_MAX_MID_NK     128u
+static float g_hmx_mid_sc[ROAR_HMX_MAX_BATCH * ROAR_HMX_MAX_MID_NK] __attribute__((aligned(64)));
 
 static inline void roar_hmx_spin_pause(void) {
 #ifdef __hexagon__
@@ -67,7 +70,7 @@ static inline void roar_hmx_wait_tile(const void *out_tile) {
 #endif
 }
 
-static inline void roar_hmx_matmul_tile_f16(
+static inline void roar_hmx_matmul_tile_f16_nowait(
     const void *bias_tile,
     const void *act_tiles,  /* n_k_tiles contiguous 2048 B FP16 activation croutons */
     const void *wgt_tiles,  /* n_k_tiles contiguous 2048 B FP16 weight tiles */
@@ -94,7 +97,6 @@ static inline void roar_hmx_matmul_tile_f16(
         rem -= chunk;
     }
     __asm__ volatile("mxmem(%0, %1):after.hf = acc" :: "r"(out_tile), "r"(0u) : "memory");
-    roar_hmx_wait_tile(out_tile);
 #elif defined(ROAR_HMX_HOST_SIM)
     (void)bias_tile;
     const uint16_t *a_all = (const uint16_t *)act_tiles;
@@ -132,6 +134,16 @@ static inline void roar_hmx_matmul_tile_f16(
 #else
     (void)bias_tile; (void)act_tiles; (void)wgt_tiles; (void)out_tile; (void)n_k_tiles;
 #endif
+}
+
+static inline void roar_hmx_matmul_tile_f16(
+    const void *bias_tile,
+    const void *act_tiles,
+    const void *wgt_tiles,
+    void       *out_tile,
+    uint32_t    n_k_tiles) {
+    roar_hmx_matmul_tile_f16_nowait(bias_tile, act_tiles, wgt_tiles, out_tile, n_k_tiles);
+    roar_hmx_wait_tile(out_tile);
 }
 
 /* Transpose scatter offsets (HMX PRM Sec 2.2.2, Fig. 7 & 8):
@@ -472,7 +484,10 @@ static void roar_hmx_compute_wgt_scales(
  * HMX weight tile layout [k_tile] ordered as tile[(lk/2)*64 + ln*2 + (lk&1)].
  * 100% Pure-HVX 128-byte-per-iteration (4 Q8_0 blocks per load!), pre-converted
  * exact IEEE FP16->FP32 scales in L1D stack row_sc[128], ZERO scalar VTCM reads! */
-ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile(
+/* Internal helper: pack 1 N-tile (up to 32 rows) of Q8_0 weights for K-slice [k0, k0+k_chunk)
+ * into HMX weight tile layout [k_tile]. When sw_out != NULL (autoscale_wgt=1, k_chunk >= cols),
+ * computes per-row smax -> sw_out[r], inv_sw_r directly from the already-UDMA'd sr (zero extra DDR pass!). */
+ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile_core(
     const uint8_t  *qs_base,
     const uint16_t *sc_base,
     uint32_t        rows,
@@ -483,9 +498,8 @@ ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile(
     uint32_t        k0,
     uint32_t        k_chunk,
     const float    *inv_sw,
-    uint16_t       *wgt_tiles,
-    const float    *lut) {
-    (void)lut;
+    float          *sw_out,
+    uint16_t       *wgt_tiles) {
     uint32_t nk = (k_chunk + 31u) >> 5;
     uint32_t n_end = (n0 + 32u <= rows) ? 32u : (rows - n0);
     if (n_end == 0u || nk == 0u) return;
@@ -498,42 +512,119 @@ ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile(
     const HVX_Vector     v_scat_base = *(const HVX_Vector *)(const void *)roar_hmx_scat_offsets;
     const HVX_VectorPred q_mask64    = Q6_Q_vsetq_R(64);
     const HVX_Vector     v_zero      = Q6_V_vzero();
+    const HVX_Vector     v_absmask   = Q6_Vh_vsplat_R(0x7fff);
     float row_sc[128] __attribute__((aligned(128)));
+    uint16_t max_tmp[64] __attribute__((aligned(128)));
+    uint32_t sc_words_max = sc_stride >> 1;
 
     for (uint32_t ln = 0u; ln < n_end; ln++) {
         uint32_t r = n0 + ln;
         const uint8_t  *qr = qs_base + (size_t)r * row_stride + k0;
         const uint16_t *sr = (const uint16_t *)((const uint8_t *)sc_base + (size_t)r * sc_stride) + (k0 >> 5);
-        HVX_Vector v_inv = roar_hvx_vsplat_f32(inv_sw[r]);
         HVX_Vector v_off = Q6_Vw_vadd_VwVw(v_scat_base, Q6_V_vsplat_R((int32_t)(ln * 4u)));
+
+        float inv_sw_r = 0.0f;
+        int   have_preconv = 0;
+        if (sw_out) {
+            HVX_Vector v_max = v_zero;
+            if (nk <= 128u) {
+                /* Single pass over sr: load, track smax, and pre-convert raw IEEE FP32 into row_sc. */
+                for (uint32_t g = 0u; g < nk; g += 64u) {
+                    uint32_t sc_idx = (k0 >> 5) + g;
+                    uint32_t valid_n = nk - g;
+                    if (valid_n > 64u) valid_n = 64u;
+                    HVX_Vector v_raw;
+                    if (sc_idx + 64u <= sc_words_max) {
+                        v_raw = *(const HVX_UVector *)(const void *)(sr + g);
+                    } else {
+                        uint16_t sc_tmp[64] __attribute__((aligned(128)));
+                        roar_memset_zero(sc_tmp, sizeof(sc_tmp));
+                        uint32_t avail = (sc_idx < sc_words_max) ? (sc_words_max - sc_idx) : 0u;
+                        uint32_t copy_n = (valid_n < avail) ? valid_n : avail;
+                        for (uint32_t i = 0u; i < copy_n; i++) sc_tmp[i] = sr[g + i];
+                        v_raw = *(const HVX_Vector *)(const void *)sc_tmp;
+                    }
+                    HVX_Vector v_masked = (valid_n < 64u)
+                        ? Q6_V_vmux_QVV(Q6_Q_vsetq_R((int32_t)(valid_n * 2u)), v_raw, v_zero)
+                        : v_raw;
+                    v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vand_VV(v_masked, v_absmask));
+                    HVX_VectorPair p_f32 = roar_hvx_f16_to_f32_pair(v_masked);
+                    *((HVX_Vector *)(void *)(row_sc + g +  0u)) = Q6_V_lo_W(p_f32);
+                    *((HVX_Vector *)(void *)(row_sc + g + 32u)) = Q6_V_hi_W(p_f32);
+                }
+                have_preconv = 1;
+            } else {
+                for (uint32_t g = 0u; g < nk; g += 64u) {
+                    uint32_t sc_idx = (k0 >> 5) + g;
+                    uint32_t valid_n = nk - g;
+                    if (valid_n > 64u) valid_n = 64u;
+                    HVX_Vector v_raw;
+                    if (sc_idx + 64u <= sc_words_max) {
+                        v_raw = *(const HVX_UVector *)(const void *)(sr + g);
+                    } else {
+                        uint16_t sc_tmp[64] __attribute__((aligned(128)));
+                        roar_memset_zero(sc_tmp, sizeof(sc_tmp));
+                        uint32_t avail = (sc_idx < sc_words_max) ? (sc_words_max - sc_idx) : 0u;
+                        uint32_t copy_n = (valid_n < avail) ? valid_n : avail;
+                        for (uint32_t i = 0u; i < copy_n; i++) sc_tmp[i] = sr[g + i];
+                        v_raw = *(const HVX_Vector *)(const void *)sc_tmp;
+                    }
+                    HVX_Vector v_masked = (valid_n < 64u)
+                        ? Q6_V_vmux_QVV(Q6_Q_vsetq_R((int32_t)(valid_n * 2u)), v_raw, v_zero)
+                        : v_raw;
+                    v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vand_VV(v_masked, v_absmask));
+                }
+            }
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 64));
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 32));
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 16));
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 8));
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 4));
+            v_max = Q6_Vuh_vmax_VuhVuh(v_max, Q6_V_vror_VR(v_max, 2));
+            *((HVX_Vector *)(void *)max_tmp) = v_max;
+            float smax = roar_f16_to_f32_ieee(max_tmp[0]);
+            float sw_r = 1.0f;
+            roar_pow2_scale_for_max(smax * 128.0f, &sw_r, &inv_sw_r);
+            sw_out[r] = sw_r;
+        } else {
+            inv_sw_r = inv_sw[r];
+        }
+        HVX_Vector v_inv = roar_hvx_vsplat_f32(inv_sw_r);
 
         /* Process in sub-chunks of up to 128 K-tiles (4096 elems) so row_sc[128] stays 512 B in L1D. */
         for (uint32_t k_sub = 0u; k_sub < nk; k_sub += 128u) {
             uint32_t sub_nk = nk - k_sub;
             if (sub_nk > 128u) sub_nk = 128u;
-            uint32_t sc_words_max = sc_stride >> 1;
 
-            /* 1. Pre-convert all uint16 Q8_0 scales for this row chunk via exact IEEE HVX FP16->FP32. */
-            for (uint32_t g = 0u; g < sub_nk; g += 64u) {
-                uint32_t sc_idx = (k0 >> 5) + k_sub + g;
-                HVX_Vector v_raw;
-                if (sc_idx + 64u <= sc_words_max) {
-                    v_raw = *(const HVX_UVector *)(const void *)(sr + k_sub + g);
-                } else {
-                    uint16_t sc_tmp[64] __attribute__((aligned(128)));
-                    roar_memset_zero(sc_tmp, sizeof(sc_tmp));
-                    uint32_t avail = (sc_idx < sc_words_max) ? (sc_words_max - sc_idx) : 0u;
-                    uint32_t copy_n = sub_nk - g;
-                    if (copy_n > 64u) copy_n = 64u;
-                    if (copy_n > avail) copy_n = avail;
-                    for (uint32_t i = 0u; i < copy_n; i++) sc_tmp[i] = sr[k_sub + g + i];
-                    v_raw = *(const HVX_Vector *)(const void *)sc_tmp;
+            /* 1. Pre-convert / scale uint16 Q8_0 scales for this row chunk. */
+            if (have_preconv) {
+                for (uint32_t g = 0u; g < sub_nk; g += 32u) {
+                    HVX_Vector v_f = *(const HVX_Vector *)(const void *)(row_sc + g);
+                    *((HVX_Vector *)(void *)(row_sc + g)) =
+                        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_f, v_inv));
                 }
-                HVX_VectorPair p_f32 = roar_hvx_f16_to_f32_pair(v_raw);
-                *((HVX_Vector *)(void *)(row_sc + g +  0u)) =
-                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(p_f32), v_inv));
-                *((HVX_Vector *)(void *)(row_sc + g + 32u)) =
-                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(p_f32), v_inv));
+            } else {
+                for (uint32_t g = 0u; g < sub_nk; g += 64u) {
+                    uint32_t sc_idx = (k0 >> 5) + k_sub + g;
+                    HVX_Vector v_raw;
+                    if (sc_idx + 64u <= sc_words_max) {
+                        v_raw = *(const HVX_UVector *)(const void *)(sr + k_sub + g);
+                    } else {
+                        uint16_t sc_tmp[64] __attribute__((aligned(128)));
+                        roar_memset_zero(sc_tmp, sizeof(sc_tmp));
+                        uint32_t avail = (sc_idx < sc_words_max) ? (sc_words_max - sc_idx) : 0u;
+                        uint32_t copy_n = sub_nk - g;
+                        if (copy_n > 64u) copy_n = 64u;
+                        if (copy_n > avail) copy_n = avail;
+                        for (uint32_t i = 0u; i < copy_n; i++) sc_tmp[i] = sr[k_sub + g + i];
+                        v_raw = *(const HVX_Vector *)(const void *)sc_tmp;
+                    }
+                    HVX_VectorPair p_f32 = roar_hvx_f16_to_f32_pair(v_raw);
+                    *((HVX_Vector *)(void *)(row_sc + g +  0u)) =
+                        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(p_f32), v_inv));
+                    *((HVX_Vector *)(void *)(row_sc + g + 32u)) =
+                        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(p_f32), v_inv));
+                }
             }
 
             /* 2. Inner loop: 128 weight bytes = 4 Q8_0 blocks per single HVX load! */
@@ -650,8 +741,28 @@ ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile(
     roar_hmx_scatter_sync(wgt_tiles);
 }
 
+/* Public signature preserved for roar_whisper_enc.inc and existing callers. */
+ROAR_NOINLINE static void roar_hmx_pack_q8_wgt_ntile(
+    const uint8_t  *qs_base,
+    const uint16_t *sc_base,
+    uint32_t        rows,
+    uint32_t        cols,
+    uint32_t        row_stride,
+    uint32_t        sc_stride,
+    uint32_t        n0,
+    uint32_t        k0,
+    uint32_t        k_chunk,
+    const float    *inv_sw,
+    uint16_t       *wgt_tiles,
+    const float    *lut) {
+    (void)lut;
+    roar_hmx_pack_q8_wgt_ntile_core(
+        qs_base, sc_base, rows, cols, row_stride, sc_stride,
+        n0, k0, k_chunk, inv_sw, NULL, wgt_tiles);
+}
+
 /* Unpack 1 HMX output tile (32x32 FP16) into FP32 Y[m, n] with scale s_a[m]*s_w[n] (+ bias[n]).
- * HVX-vectorized over row pairs using Q6_Vh_vdeal_Vh + roar_hvx_f16_to_f32_pair. */
+ * HVX-vectorized using 1-instruction roar_hvx_hmx_f16_to_qf32_pair + branchless inner loops. */
 ROAR_NOINLINE static void roar_hmx_unpack_out_tile(
     const uint16_t *out_tile,
     uint32_t        m0,
@@ -672,38 +783,72 @@ ROAR_NOINLINE static void roar_hmx_unpack_out_tile(
 
     if (ln_end == 32u) {
         HVX_Vector v_sw = *(const HVX_UVector *)(const void *)(sw + n0);
-        HVX_Vector v_bias = bias ? *(const HVX_UVector *)(const void *)(bias + n0) : Q6_V_vzero();
+        uint32_t n_pairs = lm_end >> 1;
+        uint32_t odd = lm_end & 1u;
 
-        for (uint32_t lm = 0u; lm < lm_end; lm += 2u) {
-            HVX_Vector v_dealt = Q6_Vh_vdeal_Vh(tile_vecs[lm >> 1]);
-            HVX_VectorPair p_f32 = roar_hvx_f16_to_f32_pair(v_dealt);
-
-            uint32_t m_r0 = m0 + lm;
-            HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
-            HVX_Vector v_r0 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(p_f32), v_s0);
-            float *yr0 = y + (size_t)m_r0 * out_stride + n0;
-            if (accumulate) {
-                HVX_Vector v_prev = *(const HVX_UVector *)(const void *)yr0;
-                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, v_prev));
-            } else if (bias) {
-                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, v_bias));
-            } else {
-                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(v_r0);
-            }
-
-            if (lm + 1u < lm_end) {
+        if (accumulate) {
+            for (uint32_t p = 0u; p < n_pairs; p++) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[p]);
+                uint32_t m_r0 = m0 + p * 2u;
                 uint32_t m_r1 = m_r0 + 1u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
                 HVX_Vector v_s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r1])));
-                HVX_Vector v_r1 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(p_f32), v_s1);
-                float *yr1 = y + (size_t)m_r1 * out_stride + n0;
-                if (accumulate) {
-                    HVX_Vector v_prev = *(const HVX_UVector *)(const void *)yr1;
-                    *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r1, v_prev));
-                } else if (bias) {
-                    *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r1, v_bias));
-                } else {
-                    *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(v_r1);
-                }
+                HVX_Vector v_r0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                HVX_Vector v_r1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), v_s1);
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                float *yr1 = yr0 + out_stride;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, *(const HVX_UVector *)(const void *)yr0));
+                *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r1, *(const HVX_UVector *)(const void *)yr1));
+            }
+            if (odd) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[n_pairs]);
+                uint32_t m_r0 = m0 + n_pairs * 2u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
+                HVX_Vector v_r0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, *(const HVX_UVector *)(const void *)yr0));
+            }
+        } else if (bias) {
+            HVX_Vector v_bias = *(const HVX_UVector *)(const void *)(bias + n0);
+            for (uint32_t p = 0u; p < n_pairs; p++) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[p]);
+                uint32_t m_r0 = m0 + p * 2u;
+                uint32_t m_r1 = m_r0 + 1u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
+                HVX_Vector v_s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r1])));
+                HVX_Vector v_r0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                HVX_Vector v_r1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), v_s1);
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                float *yr1 = yr0 + out_stride;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, v_bias));
+                *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r1, v_bias));
+            }
+            if (odd) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[n_pairs]);
+                uint32_t m_r0 = m0 + n_pairs * 2u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
+                HVX_Vector v_r0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_r0, v_bias));
+            }
+        } else {
+            for (uint32_t p = 0u; p < n_pairs; p++) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[p]);
+                uint32_t m_r0 = m0 + p * 2u;
+                uint32_t m_r1 = m_r0 + 1u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
+                HVX_Vector v_s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r1])));
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                float *yr1 = yr0 + out_stride;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0));
+                *((HVX_UVector *)(void *)yr1) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), v_s1));
+            }
+            if (odd) {
+                HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[n_pairs]);
+                uint32_t m_r0 = m0 + n_pairs * 2u;
+                HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sw, roar_hvx_vsplat_f32(sa[m_r0])));
+                float *yr0 = y + (size_t)m_r0 * out_stride + n0;
+                *((HVX_UVector *)(void *)yr0) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0));
             }
         }
         return;
@@ -713,10 +858,9 @@ ROAR_NOINLINE static void roar_hmx_unpack_out_tile(
     float tmp0[32] __attribute__((aligned(128)));
     float tmp1[32] __attribute__((aligned(128)));
     for (uint32_t lm = 0u; lm < lm_end; lm += 2u) {
-        HVX_Vector v_dealt = Q6_Vh_vdeal_Vh(tile_vecs[lm >> 1]);
-        HVX_VectorPair p_f32 = roar_hvx_f16_to_f32_pair(v_dealt);
-        *((HVX_Vector *)(void *)tmp0) = Q6_V_lo_W(p_f32);
-        *((HVX_Vector *)(void *)tmp1) = Q6_V_hi_W(p_f32);
+        HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[lm >> 1]);
+        *((HVX_Vector *)(void *)tmp0) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf));
+        *((HVX_Vector *)(void *)tmp1) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf));
 
         uint32_t m_r0 = m0 + lm;
         float sm0 = sa[m_r0];
@@ -737,7 +881,7 @@ ROAR_NOINLINE static void roar_hmx_unpack_out_tile(
     }
 }
 
-/* Fused unpack of Gate + Up HMX output tiles into ONE single FP32 mid_buf inside VTCM:
+/* Fused unpack of Gate + Up HMX output tiles into ONE single FP32 mid_buf:
  * mid[m, n] = SiLU(gate[m, n] * sa[m] * sw_g[n] + bias_g[n]) * (up[m, n] * sa[m] * sw_u[n] + bias_u[n]). */
 ROAR_NOINLINE static void roar_hmx_unpack_swiglu_tile(
     const uint16_t *g_tile,
@@ -760,42 +904,66 @@ ROAR_NOINLINE static void roar_hmx_unpack_swiglu_tile(
     const HVX_Vector *u_vecs = (const HVX_Vector *)(const void *)u_tile;
 
     if (ln_end == 32u) {
-        HVX_Vector v_swg = *(const HVX_UVector *)(const void *)(sw_g + n0);
-        HVX_Vector v_swu = *(const HVX_UVector *)(const void *)(sw_u + n0);
-        HVX_Vector v_bg  = bias_g ? *(const HVX_UVector *)(const void *)(bias_g + n0) : Q6_V_vzero();
-        HVX_Vector v_bu  = bias_u ? *(const HVX_UVector *)(const void *)(bias_u + n0) : Q6_V_vzero();
+        const float *swg_p = sw_g + n0;
+        const float *swu_p = sw_u + n0;
+        const float *bg_p  = bias_g ? (bias_g + n0) : NULL;
+        const float *bu_p  = bias_u ? (bias_u + n0) : NULL;
+        const HVX_Vector v_zero = Q6_V_vzero();
+        uint32_t n_pairs = lm_end >> 1;
+        uint32_t odd = lm_end & 1u;
 
-        for (uint32_t lm = 0u; lm < lm_end; lm += 2u) {
-            HVX_VectorPair pg = roar_hvx_f16_to_f32_pair(Q6_Vh_vdeal_Vh(g_vecs[lm >> 1]));
-            HVX_VectorPair pu = roar_hvx_f16_to_f32_pair(Q6_Vh_vdeal_Vh(u_vecs[lm >> 1]));
-
-            uint32_t m_r0 = m0 + lm;
+        for (uint32_t p = 0u; p < n_pairs; p++) {
+            uint32_t m_r0 = m0 + p * 2u;
+            uint32_t m_r1 = m_r0 + 1u;
             HVX_Vector v_sa0 = roar_hvx_vsplat_f32(sa[m_r0]);
-            HVX_Vector v_sg0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa0));
-            HVX_Vector v_su0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa0));
-            HVX_Vector v_g0  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(pg), v_sg0);
-            HVX_Vector v_u0  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(pu), v_su0);
-            HVX_Vector vg0_sf = bias_g ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_g0, v_bg))
-                                       : Q6_Vsf_equals_Vqf32(v_g0);
-            HVX_Vector vu0_sf = bias_u ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_u0, v_bu))
-                                       : Q6_Vsf_equals_Vqf32(v_u0);
-            HVX_Vector v_m0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(vg0_sf), vu0_sf));
-            *((HVX_UVector *)(void *)(mid_buf + (size_t)m_r0 * d_ff + n0)) = v_m0;
+            HVX_Vector v_swg = *(const HVX_UVector *)(const void *)swg_p;
+            HVX_Vector v_swu = *(const HVX_UVector *)(const void *)swu_p;
+            HVX_Vector v_bg  = bg_p ? *(const HVX_UVector *)(const void *)bg_p : v_zero;
+            HVX_Vector v_bu  = bu_p ? *(const HVX_UVector *)(const void *)bu_p : v_zero;
+            HVX_VectorPair pg = roar_hvx_hmx_f16_to_qf32_pair(g_vecs[p]);
+            HVX_VectorPair pu = roar_hvx_hmx_f16_to_qf32_pair(u_vecs[p]);
+            HVX_Vector v_g0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pg)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa0))), v_bg));
+            HVX_Vector v_u0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pu)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa0))), v_bu));
+            *((HVX_UVector *)(void *)(mid_buf + (size_t)m_r0 * d_ff + n0)) =
+                Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(v_g0_sf), v_u0_sf));
 
-            if (lm + 1u < lm_end) {
-                uint32_t m_r1 = m_r0 + 1u;
-                HVX_Vector v_sa1 = roar_hvx_vsplat_f32(sa[m_r1]);
-                HVX_Vector v_sg1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa1));
-                HVX_Vector v_su1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa1));
-                HVX_Vector v_g1  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(pg), v_sg1);
-                HVX_Vector v_u1  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(pu), v_su1);
-                HVX_Vector vg1_sf = bias_g ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_g1, v_bg))
-                                           : Q6_Vsf_equals_Vqf32(v_g1);
-                HVX_Vector vu1_sf = bias_u ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_u1, v_bu))
-                                           : Q6_Vsf_equals_Vqf32(v_u1);
-                HVX_Vector v_m1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(vg1_sf), vu1_sf));
-                *((HVX_UVector *)(void *)(mid_buf + (size_t)m_r1 * d_ff + n0)) = v_m1;
-            }
+            HVX_Vector v_sa1 = roar_hvx_vsplat_f32(sa[m_r1]);
+            v_swg = *(const HVX_UVector *)(const void *)swg_p;
+            v_swu = *(const HVX_UVector *)(const void *)swu_p;
+            v_bg  = bg_p ? *(const HVX_UVector *)(const void *)bg_p : v_zero;
+            v_bu  = bu_p ? *(const HVX_UVector *)(const void *)bu_p : v_zero;
+            pg = roar_hvx_hmx_f16_to_qf32_pair(g_vecs[p]);
+            pu = roar_hvx_hmx_f16_to_qf32_pair(u_vecs[p]);
+            HVX_Vector v_g1_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pg)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa1))), v_bg));
+            HVX_Vector v_u1_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pu)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa1))), v_bu));
+            *((HVX_UVector *)(void *)(mid_buf + (size_t)m_r1 * d_ff + n0)) =
+                Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(v_g1_sf), v_u1_sf));
+        }
+        if (odd) {
+            HVX_Vector v_swg = *(const HVX_UVector *)(const void *)swg_p;
+            HVX_Vector v_swu = *(const HVX_UVector *)(const void *)swu_p;
+            HVX_Vector v_bg  = bg_p ? *(const HVX_UVector *)(const void *)bg_p : v_zero;
+            HVX_Vector v_bu  = bu_p ? *(const HVX_UVector *)(const void *)bu_p : v_zero;
+            HVX_VectorPair pg = roar_hvx_hmx_f16_to_qf32_pair(g_vecs[n_pairs]);
+            HVX_VectorPair pu = roar_hvx_hmx_f16_to_qf32_pair(u_vecs[n_pairs]);
+            uint32_t m_r0 = m0 + n_pairs * 2u;
+            HVX_Vector v_sa0 = roar_hvx_vsplat_f32(sa[m_r0]);
+            HVX_Vector vg0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pg)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa0))), v_bg));
+            HVX_Vector vu0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pu)),
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa0))), v_bu));
+            *((HVX_UVector *)(void *)(mid_buf + (size_t)m_r0 * d_ff + n0)) =
+                Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(vg0_sf), vu0_sf));
         }
         return;
     }
@@ -805,12 +973,12 @@ ROAR_NOINLINE static void roar_hmx_unpack_swiglu_tile(
     float tu0[32] __attribute__((aligned(128)));
     float tu1[32] __attribute__((aligned(128)));
     for (uint32_t lm = 0u; lm < lm_end; lm += 2u) {
-        HVX_VectorPair pg = roar_hvx_f16_to_f32_pair(Q6_Vh_vdeal_Vh(g_vecs[lm >> 1]));
-        HVX_VectorPair pu = roar_hvx_f16_to_f32_pair(Q6_Vh_vdeal_Vh(u_vecs[lm >> 1]));
-        *((HVX_Vector *)(void *)tg0) = Q6_V_lo_W(pg);
-        *((HVX_Vector *)(void *)tg1) = Q6_V_hi_W(pg);
-        *((HVX_Vector *)(void *)tu0) = Q6_V_lo_W(pu);
-        *((HVX_Vector *)(void *)tu1) = Q6_V_hi_W(pu);
+        HVX_VectorPair pg = roar_hvx_hmx_f16_to_qf32_pair(g_vecs[lm >> 1]);
+        HVX_VectorPair pu = roar_hvx_hmx_f16_to_qf32_pair(u_vecs[lm >> 1]);
+        *((HVX_Vector *)(void *)tg0) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pg));
+        *((HVX_Vector *)(void *)tg1) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pg));
+        *((HVX_Vector *)(void *)tu0) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pu));
+        *((HVX_Vector *)(void *)tu1) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pu));
 
         uint32_t m_r0 = m0 + lm;
         float sm0 = sa[m_r0];
@@ -830,6 +998,191 @@ ROAR_NOINLINE static void roar_hmx_unpack_swiglu_tile(
                 mr1[ln] = roar_siluf(gv) * uv;
             }
         }
+    }
+}
+
+static inline float roar_hvx_vec_amax_sf(HVX_Vector v) {
+    HVX_Vector v_max = Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7fffffff));
+    v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vror_VR(v_max, 64));
+    v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vror_VR(v_max, 32));
+    v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vror_VR(v_max, 16));
+    v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vror_VR(v_max, 8));
+    v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vror_VR(v_max, 4));
+    float tmp[32] __attribute__((aligned(128)));
+    *((HVX_Vector *)(void *)tmp) = v_max;
+    return tmp[0];
+}
+
+/* Fused unpack of Gate + Up HMX output tiles DIRECTLY into down_proj HMX FP16 activation tile
+ * layout [mt][kt][r1_half] in VTCM, storing per-(m, kt) power-of-2 scale in DDR g_hmx_mid_sc.
+ * Cuts SwiGLU mid_buf VTCM footprint in HALF (1.06 MiB for Cohere 2B T=138!) so T=1..160 runs
+ * in ONE single weight pass with 8 ring slots for BOTH Gate+Up AND Down! */
+ROAR_NOINLINE static void roar_hmx_unpack_swiglu_tile_f16act(
+    const uint16_t *g_tile,
+    const uint16_t *u_tile,
+    uint32_t        mt,
+    uint32_t        m_valid,
+    uint32_t        nt,
+    uint32_t        nk_ff,
+    uint32_t        d_ff,
+    const float    *sa,
+    const float    *sw_g,
+    const float    *sw_u,
+    const float    *bias_g,
+    const float    *bias_u,
+    uint16_t       *mid_act_vtcm,
+    float          *mid_sc_ddr) {
+    uint32_t m0 = mt * 32u;
+    uint32_t n0 = nt * 32u;
+    uint32_t lm_end = (m0 + 32u <= m_valid) ? 32u : (m_valid - m0);
+    uint32_t ln_end = (n0 + 32u <= d_ff) ? 32u : (d_ff - n0);
+    if (lm_end == 0u || ln_end == 0u) return;
+
+    const HVX_Vector *g_vecs = (const HVX_Vector *)(const void *)g_tile;
+    const HVX_Vector *u_vecs = (const HVX_Vector *)(const void *)u_tile;
+    HVX_Vector *dst_vecs = (HVX_Vector *)(void *)(
+        mid_act_vtcm + ((size_t)mt * nk_ff + nt) * ROAR_HMX_TILE_ELMS);
+    const HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector v_swg, v_swu, v_bg, v_bu;
+    HVX_VectorPred q_n;
+    int full_n = (ln_end == 32u);
+
+    if (full_n) {
+        v_swg = *(const HVX_UVector *)(const void *)(sw_g + n0);
+        v_swu = *(const HVX_UVector *)(const void *)(sw_u + n0);
+        v_bg  = bias_g ? *(const HVX_UVector *)(const void *)(bias_g + n0) : v_zero;
+        v_bu  = bias_u ? *(const HVX_UVector *)(const void *)(bias_u + n0) : v_zero;
+        q_n   = Q6_Q_not_Q(Q6_Q_vsetq_R(0));
+    } else {
+        float tswg[32] __attribute__((aligned(128)));
+        float tswu[32] __attribute__((aligned(128)));
+        float tbg[32]  __attribute__((aligned(128)));
+        float tbu[32]  __attribute__((aligned(128)));
+        roar_memset_zero(tswg, sizeof(tswg));
+        roar_memset_zero(tswu, sizeof(tswu));
+        roar_memset_zero(tbg,  sizeof(tbg));
+        roar_memset_zero(tbu,  sizeof(tbu));
+        for (uint32_t i = 0u; i < ln_end; i++) {
+            tswg[i] = sw_g[n0 + i];
+            tswu[i] = sw_u[n0 + i];
+            if (bias_g) tbg[i] = bias_g[n0 + i];
+            if (bias_u) tbu[i] = bias_u[n0 + i];
+        }
+        v_swg = *(const HVX_Vector *)(const void *)tswg;
+        v_swu = *(const HVX_Vector *)(const void *)tswu;
+        v_bg  = *(const HVX_Vector *)(const void *)tbg;
+        v_bu  = *(const HVX_Vector *)(const void *)tbu;
+        q_n   = Q6_Q_vsetq_R((int32_t)(ln_end * 4u));
+    }
+
+    uint32_t n_pairs = (lm_end + 1u) >> 1;
+    for (uint32_t p = 0u; p < n_pairs; p++) {
+        HVX_VectorPair pg = roar_hvx_hmx_f16_to_qf32_pair(g_vecs[p]);
+        HVX_VectorPair pu = roar_hvx_hmx_f16_to_qf32_pair(u_vecs[p]);
+        uint32_t m_r0 = m0 + p * 2u;
+        uint32_t m_r1 = m_r0 + 1u;
+
+        HVX_Vector v_sa0 = roar_hvx_vsplat_f32(sa[m_r0]);
+        HVX_Vector v_sg0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa0));
+        HVX_Vector v_su0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa0));
+        HVX_Vector vg0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pg)), v_sg0), v_bg));
+        HVX_Vector vu0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pu)), v_su0), v_bu));
+        HVX_Vector vm0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(vg0_sf), vu0_sf));
+        if (!full_n) vm0 = Q6_V_vmux_QVV(q_n, vm0, v_zero);
+
+        float sc0 = 1.0f, inv0 = 0.0f;
+        roar_pow2_scale_for_max(roar_hvx_vec_amax_sf(vm0), &sc0, &inv0);
+        mid_sc_ddr[(size_t)m_r0 * nk_ff + nt] = sc0;
+        HVX_Vector q0 = Q6_Vqf32_vmpy_VsfVsf(vm0, roar_hvx_vsplat_f32(inv0));
+
+        HVX_Vector q1 = v_zero;
+        if (m_r1 < m_valid) {
+            HVX_Vector v_sa1 = roar_hvx_vsplat_f32(sa[m_r1]);
+            HVX_Vector v_sg1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swg, v_sa1));
+            HVX_Vector v_su1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_swu, v_sa1));
+            HVX_Vector vg1_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pg)), v_sg1), v_bg));
+            HVX_Vector vu1_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pu)), v_su1), v_bu));
+            HVX_Vector vm1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(roar_hvx_silu_sf(vg1_sf), vu1_sf));
+            if (!full_n) vm1 = Q6_V_vmux_QVV(q_n, vm1, v_zero);
+
+            float sc1 = 1.0f, inv1 = 0.0f;
+            roar_pow2_scale_for_max(roar_hvx_vec_amax_sf(vm1), &sc1, &inv1);
+            mid_sc_ddr[(size_t)m_r1 * nk_ff + nt] = sc1;
+            q1 = Q6_Vqf32_vmpy_VsfVsf(vm1, roar_hvx_vsplat_f32(inv1));
+        }
+
+        /* Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0)) produces [q0[0], q1[0], q0[1], q1[1], ...]
+         * which IS the exact HMX activation tile layout — zero vdeal, zero vshuff! */
+        dst_vecs[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+    }
+    for (uint32_t p = n_pairs; p < 16u; p++) {
+        dst_vecs[p] = v_zero;
+    }
+}
+
+typedef struct {
+    uint16_t    *mid_act;
+    const float *mid_sc;
+    const float *inv_sa;
+    uint32_t     m_valid;
+    uint32_t     nk_ff;
+} roar_hmx_rescale_mid_job_t;
+
+ROAR_NOINLINE static void roar_hmx_rescale_mid_worker(
+    uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg) {
+    (void)tid; (void)n_threads;
+    const roar_hmx_rescale_mid_job_t *j = (const roar_hmx_rescale_mid_job_t *)arg;
+    const uint32_t nk_ff = j->nk_ff;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t pair_idx = start; pair_idx < end; pair_idx++) {
+        uint32_t mt = pair_idx >> 4;
+        uint32_t p  = pair_idx & 15u;
+        uint32_t m0 = mt * 32u + p * 2u;
+        uint32_t m1 = m0 + 1u;
+        if (m0 >= j->m_valid) {
+            for (uint32_t kt = 0u; kt < nk_ff; kt++) {
+                HVX_Vector *dv = (HVX_Vector *)(void *)(
+                    j->mid_act + ((size_t)mt * nk_ff + kt) * ROAR_HMX_TILE_ELMS);
+                dv[p] = v_zero;
+            }
+            continue;
+        }
+        float inv0 = j->inv_sa[m0];
+        float inv1 = (m1 < j->m_valid) ? j->inv_sa[m1] : 0.0f;
+        const float *sc_r0 = j->mid_sc + (size_t)m0 * nk_ff;
+        const float *sc_r1 = (m1 < j->m_valid) ? (j->mid_sc + (size_t)m1 * nk_ff) : sc_r0;
+        for (uint32_t kt = 0u; kt < nk_ff; kt++) {
+            float r0 = sc_r0[kt] * inv0;
+            float r1 = (m1 < j->m_valid) ? (sc_r1[kt] * inv1) : 0.0f;
+            if (r0 == 1.0f && (m1 >= j->m_valid || r1 == 1.0f)) continue;
+            HVX_Vector *dv = (HVX_Vector *)(void *)(
+                j->mid_act + ((size_t)mt * nk_ff + kt) * ROAR_HMX_TILE_ELMS);
+            HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(dv[p]);
+            HVX_Vector q0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), roar_hvx_vsplat_f32(r0));
+            HVX_Vector q1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), roar_hvx_vsplat_f32(r1));
+            dv[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+        }
+    }
+}
+
+typedef struct {
+    const float *mid_sc;
+    float       *sa;
+    float       *inv_sa;
+    uint32_t     nk_ff;
+} roar_hmx_mid_sc_job_t;
+
+ROAR_NOINLINE static void roar_hmx_mid_sc_worker(
+    uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg) {
+    (void)tid; (void)n_threads;
+    const roar_hmx_mid_sc_job_t *j = (const roar_hmx_mid_sc_job_t *)arg;
+    for (uint32_t m = start; m < end; m++) {
+        float smax = roar_hvx_row_amax_f32(j->mid_sc + (size_t)m * j->nk_ff, j->nk_ff);
+        roar_pow2_scale_for_max(smax * 2.0f, &j->sa[m], &j->inv_sa[m]);
     }
 }
 
@@ -874,6 +1227,8 @@ typedef struct __attribute__((aligned(64))) {
     int             accumulate;
     int             bias_active;
     int             is_swiglu_gu;
+    int             swiglu_f16_mid;
+    int             autoscale_wgt;
     int             can_udma_1d;
     int             can_udma_2d;
 
@@ -882,7 +1237,7 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t        row_stride0;
     uint32_t        sc_stride0;
     const float    *inv_sw0;
-    const float    *sw0;
+    float          *sw0;
     const float    *bias0;
 
     const uint8_t  *qs1;
@@ -890,7 +1245,7 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t        row_stride1;
     uint32_t        sc_stride1;
     const float    *inv_sw1;
-    const float    *sw1;
+    float          *sw1;
     const float    *bias1;
 
     const float    *sa;
@@ -898,6 +1253,8 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t        *ring_base;
     const void     *bias_tile;
     float          *dst_f32;
+    uint16_t       *dst_mid_f16;
+    float          *dst_mid_sc;
 } roar_hmx_ring_t;
 
 static roar_hmx_ring_t g_hmx_ring __attribute__((aligned(64)));
@@ -978,7 +1335,6 @@ static inline void roar_hmx_ring_pack_slot(
     const roar_hmx_ring_t *r, uint32_t tid, uint32_t bank, int udma_ok, uint32_t nt, uint8_t *slot_vtcm) {
     uint32_t n0 = nt * 32u;
     uint32_t n_end = (n0 + 32u <= r->rows) ? 32u : (r->rows - n0);
-    const float *lut = roar_f16_lut();
     uint16_t *wgt0 = (uint16_t *)(void *)slot_vtcm;
 
     if (udma_ok) {
@@ -991,44 +1347,56 @@ static inline void roar_hmx_ring_pack_slot(
             uint32_t u_qs_b = n_end * r->row_stride1;
             uint32_t u_sc_o = (u_qs_o + u_qs_b + 127u) & ~127u;
             uint16_t *wgt1 = (uint16_t *)(void *)(slot_vtcm + r->slot_up_wgt_off);
-            roar_hmx_pack_q8_wgt_ntile(
+            roar_hmx_pack_q8_wgt_ntile_core(
                 udma, (const uint16_t *)(const void *)(udma + g_sc_o),
                 n_end, r->cols, r->row_stride0, r->sc_stride0,
-                0u, 0u, r->k_chunk, r->inv_sw0 + n0, wgt0, lut);
-            roar_hmx_pack_q8_wgt_ntile(
+                0u, 0u, r->k_chunk,
+                r->autoscale_wgt ? NULL : (r->inv_sw0 + n0),
+                r->autoscale_wgt ? (r->sw0 + n0) : NULL, wgt0);
+            roar_hmx_pack_q8_wgt_ntile_core(
                 udma + u_qs_o, (const uint16_t *)(const void *)(udma + u_sc_o),
                 n_end, r->cols, r->row_stride1, r->sc_stride1,
-                0u, 0u, r->k_chunk, r->inv_sw1 + n0, wgt1, lut);
+                0u, 0u, r->k_chunk,
+                r->autoscale_wgt ? NULL : (r->inv_sw1 + n0),
+                r->autoscale_wgt ? (r->sw1 + n0) : NULL, wgt1);
             return;
         }
         if (r->can_udma_1d) {
             uint32_t qs_b = n_end * r->row_stride0;
             uint32_t sc_o = (qs_b + 127u) & ~127u;
-            roar_hmx_pack_q8_wgt_ntile(
+            roar_hmx_pack_q8_wgt_ntile_core(
                 udma, (const uint16_t *)(const void *)(udma + sc_o),
                 n_end, r->cols, r->row_stride0, r->sc_stride0,
-                0u, 0u, r->k_chunk, r->inv_sw0 + n0, wgt0, lut);
+                0u, 0u, r->k_chunk,
+                r->autoscale_wgt ? NULL : (r->inv_sw0 + n0),
+                r->autoscale_wgt ? (r->sw0 + n0) : NULL, wgt0);
             return;
         }
         if (r->can_udma_2d) {
             uint32_t qs_b = n_end * r->k_chunk_al;
             uint32_t sc_o = (qs_b + 127u) & ~127u;
-            roar_hmx_pack_q8_wgt_ntile(
+            roar_hmx_pack_q8_wgt_ntile_core(
                 udma, (const uint16_t *)(const void *)(udma + sc_o),
                 n_end, r->k_chunk, r->k_chunk_al, r->sc_chunk_al,
-                0u, 0u, r->k_chunk, r->inv_sw0 + n0, wgt0, lut);
+                0u, 0u, r->k_chunk,
+                r->autoscale_wgt ? NULL : (r->inv_sw0 + n0),
+                r->autoscale_wgt ? (r->sw0 + n0) : NULL, wgt0);
             return;
         }
     }
 
-    roar_hmx_pack_q8_wgt_ntile(
+    roar_hmx_pack_q8_wgt_ntile_core(
         r->qs0, r->sc0, r->rows, r->cols, r->row_stride0, r->sc_stride0,
-        n0, r->k0, r->k_chunk, r->inv_sw0, wgt0, lut);
+        n0, r->k0, r->k_chunk,
+        r->autoscale_wgt ? NULL : r->inv_sw0,
+        r->autoscale_wgt ? r->sw0 : NULL, wgt0);
     if (r->is_swiglu_gu) {
         uint16_t *wgt1 = (uint16_t *)(void *)(slot_vtcm + r->slot_up_wgt_off);
-        roar_hmx_pack_q8_wgt_ntile(
+        roar_hmx_pack_q8_wgt_ntile_core(
             r->qs1, r->sc1, r->rows, r->cols, r->row_stride1, r->sc_stride1,
-            n0, r->k0, r->k_chunk, r->inv_sw1, wgt1, lut);
+            n0, r->k0, r->k_chunk,
+            r->autoscale_wgt ? NULL : r->inv_sw1,
+            r->autoscale_wgt ? r->sw1 : NULL, wgt1);
     }
 }
 
@@ -1037,10 +1405,12 @@ static inline void roar_hmx_ring_compute_slot(const roar_hmx_ring_t *r, uint8_t 
     uint16_t *out0 = (uint16_t *)(void *)(slot_vtcm + r->slot_out_off);
     uint32_t nk = r->nk;
     uint32_t nm = r->nm;
+    uint16_t *last_out = NULL;
     for (uint32_t mt = 0u; mt < nm; mt++) {
         const uint16_t *act_t = r->act_base + (size_t)mt * nk * ROAR_HMX_TILE_ELMS;
         uint16_t *ot = out0 + (size_t)mt * ROAR_HMX_TILE_ELMS;
-        roar_hmx_matmul_tile_f16(r->bias_tile, act_t, wgt0, ot, nk);
+        roar_hmx_matmul_tile_f16_nowait(r->bias_tile, act_t, wgt0, ot, nk);
+        last_out = ot;
     }
     if (r->is_swiglu_gu) {
         const uint16_t *wgt1 = (const uint16_t *)(const void *)(slot_vtcm + r->slot_up_wgt_off);
@@ -1048,8 +1418,12 @@ static inline void roar_hmx_ring_compute_slot(const roar_hmx_ring_t *r, uint8_t 
         for (uint32_t mt = 0u; mt < nm; mt++) {
             const uint16_t *act_t = r->act_base + (size_t)mt * nk * ROAR_HMX_TILE_ELMS;
             uint16_t *ot = out1 + (size_t)mt * ROAR_HMX_TILE_ELMS;
-            roar_hmx_matmul_tile_f16(r->bias_tile, act_t, wgt1, ot, nk);
+            roar_hmx_matmul_tile_f16_nowait(r->bias_tile, act_t, wgt1, ot, nk);
+            last_out = ot;
         }
+    }
+    if (last_out) {
+        roar_hmx_wait_tile(last_out);
     }
 }
 
@@ -1060,6 +1434,18 @@ static inline void roar_hmx_ring_unpack_slot(const roar_hmx_ring_t *r, uint32_t 
 
     if (r->is_swiglu_gu) {
         const uint16_t *out1 = (const uint16_t *)(const void *)(slot_vtcm + r->slot_up_out_off);
+        if (r->swiglu_f16_mid) {
+            uint32_t nk_ff = r->n_tiles;
+            for (uint32_t mt = 0u; mt < nm; mt++) {
+                roar_hmx_unpack_swiglu_tile_f16act(
+                    out0 + (size_t)mt * ROAR_HMX_TILE_ELMS,
+                    out1 + (size_t)mt * ROAR_HMX_TILE_ELMS,
+                    mt, r->m_valid, nt, nk_ff, r->rows,
+                    r->sa, r->sw0, r->sw1, r->bias0, r->bias1,
+                    r->dst_mid_f16, r->dst_mid_sc);
+            }
+            return;
+        }
         for (uint32_t mt = 0u; mt < nm; mt++) {
             roar_hmx_unpack_swiglu_tile(
                 out0 + (size_t)mt * ROAR_HMX_TILE_ELMS,
@@ -1264,10 +1650,9 @@ static int roar_hmx_q8_gemm_f32_impl(
     const void *bias_tile = pool;
     uint8_t *arena = pool + ROAR_HMX_BIAS_BYTES;
 
-    roar_hmx_compute_wgt_scales(sc_base, rows, cols, sc_stride, g_hmx_sw, g_hmx_inv_sw);
-
     uint32_t n_tiles = (rows + 31u) >> 5;
     int udma_ready = roar_udma_is_ready();
+    int wgt_scales_done = 0;
 
     for (uint32_t b0 = 0u; b0 < batch; b0 += ROAR_HMX_MAX_BATCH) {
         uint32_t m_valid = batch - b0;
@@ -1277,6 +1662,12 @@ static int roar_hmx_q8_gemm_f32_impl(
 
         uint32_t k_chunk = 0u, n_slots = 0u;
         if (roar_hmx_plan_vtcm(nm, cols, &k_chunk, &n_slots) != 0) return -4;
+
+        int single_k = (k_chunk >= cols) ? 1 : 0;
+        if (!single_k && !wgt_scales_done) {
+            roar_hmx_compute_wgt_scales(sc_base, rows, cols, sc_stride, g_hmx_sw, g_hmx_inv_sw);
+            wgt_scales_done = 1;
+        }
 
         const float *xb = x + (size_t)b0 * cols;
         float *yb = y + (size_t)b0 * rows;
@@ -1331,6 +1722,8 @@ static int roar_hmx_q8_gemm_f32_impl(
             r->accumulate      = accumulate;
             r->bias_active     = (k0 == 0u && kc >= cols && bias != NULL) ? 1 : 0;
             r->is_swiglu_gu    = 0;
+            r->swiglu_f16_mid  = 0;
+            r->autoscale_wgt   = single_k;
             r->can_udma_1d     = can_udma_1d;
             r->can_udma_2d     = can_udma_2d;
             r->qs0             = qs_base;
@@ -1352,6 +1745,8 @@ static int roar_hmx_q8_gemm_f32_impl(
             r->ring_base       = ring_base;
             r->bias_tile       = bias_tile;
             r->dst_f32         = yb;
+            r->dst_mid_f16     = NULL;
+            r->dst_mid_sc      = NULL;
             roar_hmx_ring_init_and_run(r);
 
             if (bias && k0 > 0u && k0 + kc >= cols) {
@@ -1372,6 +1767,118 @@ static int roar_hmx_q8_gemm_f32_impl(
     return 0;
 }
 
+/* Shared-activation FP16 HMX multi-GEMM (e.g. Q, K, V or cross_K, cross_V).
+ * Computes act scales + VTCM FP16 activation tile packing ONCE per batch chunk,
+ * then streams each Q8_0 projection through the async HMX ring with autoscale_wgt=1.
+ * Returns 1 if handled via FP16 HMX, 0 if caller should fall back. */
+typedef struct {
+    const RoarMatDesc *w;
+    const float       *bias;
+    float             *dst;
+} roar_f16_q8_proj_t;
+
+ROAR_NOINLINE static int roar_hmx_q8_multi_gemm_f16(
+    const uint64_t           *slab_va,
+    uint32_t                  n_slabs,
+    const float              *x,
+    uint32_t                  cols,
+    uint32_t                  batch,
+    const roar_f16_q8_proj_t *projs,
+    uint32_t                  n_projs) {
+    if (!roar_hmx_is_ready() || batch < ROAR_HMX_MIN_BATCH || cols == 0u || n_projs == 0u) return 0;
+    if (cols > ROAR_HMX_MAX_K_CHUNK) return 0;
+    for (uint32_t p = 0u; p < n_projs; p++) {
+        if (!projs[p].w || !projs[p].dst || projs[p].w->dtype != ROAR_DTYPE_Q8_0 ||
+            projs[p].w->cols != cols || projs[p].w->rows == 0u || projs[p].w->rows > 8192u) {
+            return 0;
+        }
+    }
+
+    uint8_t *pool = roar_vtcm_ptr(VTCM_HMX_POOL_OFF);
+    if (!pool || roar_vtcm_bytes() < VTCM_HMX_POOL_OFF + VTCM_HMX_POOL_BYTES) return 0;
+    const void *bias_tile = pool;
+    uint8_t *arena = pool + ROAR_HMX_BIAS_BYTES;
+    int udma_ready = roar_udma_is_ready();
+
+    for (uint32_t b0 = 0u; b0 < batch; b0 += ROAR_HMX_MAX_BATCH) {
+        uint32_t m_valid = batch - b0;
+        if (m_valid > ROAR_HMX_MAX_BATCH) m_valid = ROAR_HMX_MAX_BATCH;
+        uint32_t m_pad = (m_valid + 31u) & ~31u;
+        uint32_t nm = m_pad >> 5;
+
+        uint32_t k_chunk = 0u, n_slots = 0u;
+        if (roar_hmx_plan_vtcm(nm, cols, &k_chunk, &n_slots) != 0 || k_chunk < cols) return 0;
+
+        uint32_t nk = (cols + 31u) >> 5;
+        uint32_t act_bytes = (nm * nk * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+        uint16_t *act_base = (uint16_t *)(void *)arena;
+        uint8_t  *ring_base = arena + act_bytes;
+        uint32_t slot_wgt_bytes = nk * ROAR_HMX_TILE_BYTES;
+        uint32_t slot_out_bytes = nm * ROAR_HMX_TILE_BYTES;
+        uint32_t slot_stride = (slot_wgt_bytes + slot_out_bytes + 4095u) & ~4095u;
+
+        const float *xb = x + (size_t)b0 * cols;
+        roar_hmx_compute_act_scales(xb, m_valid, cols, g_hmx_sa, g_hmx_inv_sa);
+        roar_hmx_pack_act_f32_to_tiles(xb, m_valid, m_pad, cols, 0u, cols, act_base, g_hmx_inv_sa);
+
+        for (uint32_t p = 0u; p < n_projs; p++) {
+            const RoarMatDesc *w = projs[p].w;
+            const uint8_t  *qs = roar_slab_ptr(slab_va, n_slabs, w->slab_id, w->qs_off);
+            const uint16_t *sc = (const uint16_t *)roar_slab_ptr(slab_va, n_slabs, w->slab_id, w->sc_off);
+            int can_udma_1d = udma_ready &&
+                (roar_hmx_udma_1d_pair_bytes(32u, w->row_stride, w->sc_stride) <= ROAR_UDMA_SLOT_BYTES);
+
+            roar_hmx_ring_t *r = &g_hmx_ring;
+            r->n_tiles         = (w->rows + 31u) >> 5;
+            r->n_slots         = n_slots;
+            r->m_valid         = m_valid;
+            r->nm              = nm;
+            r->rows            = w->rows;
+            r->cols            = cols;
+            r->k0              = 0u;
+            r->k_chunk         = cols;
+            r->nk              = nk;
+            r->slot_stride     = slot_stride;
+            r->slot_out_off    = slot_wgt_bytes;
+            r->slot_up_wgt_off = 0u;
+            r->slot_up_out_off = 0u;
+            r->k_chunk_al      = 0u;
+            r->sc_chunk_bytes  = 0u;
+            r->sc_chunk_al     = 0u;
+            r->accumulate      = 0;
+            r->bias_active     = (projs[p].bias != NULL) ? 1 : 0;
+            r->is_swiglu_gu    = 0;
+            r->swiglu_f16_mid  = 0;
+            r->autoscale_wgt   = 1;
+            r->can_udma_1d     = can_udma_1d;
+            r->can_udma_2d     = 0;
+            r->qs0             = qs;
+            r->sc0             = sc;
+            r->row_stride0     = w->row_stride;
+            r->sc_stride0      = w->sc_stride;
+            r->inv_sw0         = g_hmx_inv_sw;
+            r->sw0             = g_hmx_sw;
+            r->bias0           = projs[p].bias;
+            r->qs1             = NULL;
+            r->sc1             = NULL;
+            r->row_stride1     = 0u;
+            r->sc_stride1      = 0u;
+            r->inv_sw1         = NULL;
+            r->sw1             = NULL;
+            r->bias1           = NULL;
+            r->sa              = g_hmx_sa;
+            r->act_base        = act_base;
+            r->ring_base       = ring_base;
+            r->bias_tile       = bias_tile;
+            r->dst_f32         = projs[p].dst + (size_t)b0 * w->rows;
+            r->dst_mid_f16     = NULL;
+            r->dst_mid_sc      = NULL;
+            roar_hmx_ring_init_and_run(r);
+        }
+    }
+    return 1;
+}
+
 static void roar_q8_gemm_f32(
     const uint8_t *qs_base,
     const uint16_t *sc_base,
@@ -1390,14 +1897,7 @@ static void roar_q8_gemm_f32(
         roar_q8_gemv_f32(qs_base, sc_base, rows, cols, row_stride, sc_stride, x, bias, y, use_udma);
         return;
     }
-    if (batch >= ROAR_HMX_MIN_BATCH && allow_hmx != ROAR_HMX_MODE_OFF && roar_hmx_is_ready()) {
-        if (allow_hmx == ROAR_HMX_MODE_AUTO || allow_hmx == ROAR_HMX_MODE_W8A8_FORCE) {
-            int force_w8a8 = (allow_hmx == ROAR_HMX_MODE_W8A8_FORCE) ? 1 : 0;
-            if (roar_hmx_i8_q8_gemm_f32(qs_base, sc_base, rows, cols, row_stride, sc_stride,
-                                        x, batch, bias, y, use_udma, force_w8a8) != 0) {
-                return;
-            }
-        }
+    if (batch >= ROAR_HMX_MIN_BATCH && allow_hmx && roar_hmx_is_ready()) {
         if (roar_hmx_q8_gemm_f32_impl(qs_base, sc_base, rows, cols, row_stride, sc_stride, x, batch, bias, y) == 0) {
             return;
         }
@@ -1480,20 +1980,7 @@ static void roar_hmx_swiglu_f32(
     uint32_t d_ff    = gate_w->rows;
     uint32_t d_out   = down_w->rows;
 
-    if (batch >= ROAR_HMX_MIN_BATCH &&
-        (allow_hmx == ROAR_HMX_MODE_AUTO || allow_hmx == ROAR_HMX_MODE_W8A8_FORCE) &&
-        roar_hmx_is_ready() &&
-        (gate_w->dtype == ROAR_DTYPE_Q8_0) &&
-        (up_w->dtype == ROAR_DTYPE_Q8_0) &&
-        (down_w->dtype == ROAR_DTYPE_Q8_0)) {
-        int force_w8a8 = (allow_hmx == ROAR_HMX_MODE_W8A8_FORCE) ? 1 : 0;
-        if (roar_hmx_i8_swiglu_f32(gate_w, gate_b, up_w, up_b, down_w, down_b,
-                                   slab_va, n_slabs, x, batch, y, use_udma, force_w8a8) != 0) {
-            return;
-        }
-    }
-
-    int try_fused = (batch >= ROAR_HMX_MIN_BATCH) && (allow_hmx != ROAR_HMX_MODE_OFF) && roar_hmx_is_ready() &&
+    int try_fused = (batch >= ROAR_HMX_MIN_BATCH) && allow_hmx && roar_hmx_is_ready() &&
                     (gate_w->dtype == ROAR_DTYPE_Q8_0) &&
                     (up_w->dtype == ROAR_DTYPE_Q8_0) &&
                     (down_w->dtype == ROAR_DTYPE_Q8_0) &&
@@ -1504,29 +1991,32 @@ static void roar_hmx_swiglu_f32(
         uint32_t avail = VTCM_HMX_POOL_BYTES - ROAR_HMX_BIAS_BYTES;
         uint32_t nk_in  = (d_model + 31u) >> 5;
         uint32_t nk_ff  = (d_ff + 31u) >> 5;
-        uint32_t nk_max = (nk_in > nk_ff) ? nk_in : nk_ff;
         uint32_t up_wgt_off = (nk_in * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
 
-        /* Choose largest chunk B (160, 128, 96, 64, 32) where act + ONE mid(f32) + >=4 slots fit. */
+        /* In-place FP16 mid_act tiles at arena+0 (HALF the VTCM footprint of FP32 mid_buf!):
+         *  - Gate+Up phase: [mid_act][act_gu][ring_gu] -> 8 slots for T=1..160!
+         *  - Down phase:    [mid_act][ring_dn] (act_gu freed!) -> 8 slots for T=1..160!
+         * Cohere 2B T=138 (d=1280, d_ff=3840) runs in ONE single pass with ZERO weight re-reads! */
         uint32_t chosen_b = 0u, n_slots_gu = 0u, n_slots_dn = 0u;
         uint32_t slot_gu_b = 0u, slot_dn_b = 0u;
-        for (uint32_t cb = ROAR_HMX_MAX_BATCH; cb >= 32u; cb -= 32u) {
-            uint32_t nm = cb >> 5;
-            uint32_t act_b = (nm * nk_max * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
-            uint32_t mid_b = (cb * d_ff * 4u + 4095u) & ~4095u; /* single FP32 mid_buf! */
-            uint32_t s_gu  = (2u * up_wgt_off + 2u * nm * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
-            uint32_t s_dn  = ((nk_ff + nm) * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
-            uint32_t s_max = (s_gu > s_dn) ? s_gu : s_dn;
-            if (act_b + mid_b + ROAR_HMX_MIN_SLOTS * s_max <= avail) {
-                uint32_t ring_avail = avail - act_b - mid_b;
-                chosen_b   = cb;
-                slot_gu_b  = s_gu;
-                slot_dn_b  = s_dn;
-                n_slots_gu = ring_avail / s_gu;
-                n_slots_dn = ring_avail / s_dn;
-                if (n_slots_gu > ROAR_HMX_MAX_SLOTS) n_slots_gu = ROAR_HMX_MAX_SLOTS;
-                if (n_slots_dn > ROAR_HMX_MAX_SLOTS) n_slots_dn = ROAR_HMX_MAX_SLOTS;
-                break;
+        if (nk_ff <= ROAR_HMX_MAX_MID_NK) {
+            for (uint32_t cb = ROAR_HMX_MAX_BATCH; cb >= 32u; cb -= 32u) {
+                uint32_t nm = cb >> 5;
+                uint32_t mid_act_b = (nm * nk_ff * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                uint32_t act_gu_b  = (nm * nk_in * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                uint32_t s_gu = (2u * up_wgt_off + 2u * nm * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                uint32_t s_dn = ((nk_ff + nm) * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                if (mid_act_b + act_gu_b + ROAR_HMX_MIN_SLOTS * s_gu <= avail &&
+                    mid_act_b + ROAR_HMX_MIN_SLOTS * s_dn <= avail) {
+                    chosen_b   = cb;
+                    slot_gu_b  = s_gu;
+                    slot_dn_b  = s_dn;
+                    n_slots_gu = (avail - mid_act_b - act_gu_b) / s_gu;
+                    n_slots_dn = (avail - mid_act_b) / s_dn;
+                    if (n_slots_gu > ROAR_HMX_MAX_SLOTS) n_slots_gu = ROAR_HMX_MAX_SLOTS;
+                    if (n_slots_dn > ROAR_HMX_MAX_SLOTS) n_slots_dn = ROAR_HMX_MAX_SLOTS;
+                    break;
+                }
             }
         }
 
@@ -1535,11 +2025,7 @@ static void roar_hmx_swiglu_f32(
             uint8_t *arena = pool + ROAR_HMX_BIAS_BYTES;
             int udma_ready = roar_udma_is_ready();
 
-            /* Precompute per-row weight scales for gate, up, and down once for all batch chunks */
-            roar_hmx_compute_wgt_scales(g_sc, d_ff, d_model, gate_w->sc_stride, g_hmx_sw, g_hmx_inv_sw);
-            roar_hmx_compute_wgt_scales(u_sc, d_ff, d_model, up_w->sc_stride, g_hmx_sw_up, g_hmx_inv_sw_up);
-
-            uint32_t n_tiles_ff  = (d_ff + 31u) >> 5;
+            uint32_t n_tiles_ff  = nk_ff;
             uint32_t n_tiles_out = (d_out + 31u) >> 5;
 
             int gu_udma_1d = udma_ready &&
@@ -1554,20 +2040,21 @@ static void roar_hmx_swiglu_f32(
                 uint32_t m_pad = (m_valid + 31u) & ~31u;
                 uint32_t nm = m_pad >> 5;
 
-                uint32_t act_b = (nm * nk_max * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
-                uint32_t mid_b = (chosen_b * d_ff * 4u + 4095u) & ~4095u;
-                uint16_t *act_base = (uint16_t *)(void *)arena;
-                float    *mid_buf  = (float *)(void *)(arena + act_b);
-                uint8_t  *ring_base = arena + act_b + mid_b;
+                uint32_t mid_act_b = (nm * nk_ff * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                uint32_t act_gu_b  = (nm * nk_in * ROAR_HMX_TILE_BYTES + 4095u) & ~4095u;
+                uint16_t *mid_act    = (uint16_t *)(void *)arena;
+                uint16_t *act_gu     = (uint16_t *)(void *)(arena + mid_act_b);
+                uint8_t  *ring_gu    = arena + mid_act_b + act_gu_b;
+                uint8_t  *ring_dn    = arena + mid_act_b;
 
                 const float *xb = x + (size_t)b0 * d_model;
                 float *yb = y + (size_t)b0 * d_out;
 
                 /* 1. Pack X once into VTCM FP16 activation tiles */
                 roar_hmx_compute_act_scales(xb, m_valid, d_model, g_hmx_sa, g_hmx_inv_sa);
-                roar_hmx_pack_act_f32_to_tiles(xb, m_valid, m_pad, d_model, 0u, d_model, act_base, g_hmx_inv_sa);
+                roar_hmx_pack_act_f32_to_tiles(xb, m_valid, m_pad, d_model, 0u, d_model, act_gu, g_hmx_inv_sa);
 
-                /* 2. Fused Gate + Up async HMX ring -> SiLU(g)*u directly into single VTCM mid_buf */
+                /* 2. Fused Gate + Up async HMX ring (autoscale_wgt=1) -> FP16 mid_act in VTCM */
                 roar_hmx_ring_t *r = &g_hmx_ring;
                 r->n_tiles         = n_tiles_ff;
                 r->n_slots         = n_slots_gu;
@@ -1588,6 +2075,8 @@ static void roar_hmx_swiglu_f32(
                 r->accumulate      = 0;
                 r->bias_active     = 0;
                 r->is_swiglu_gu    = 1;
+                r->swiglu_f16_mid  = 1;
+                r->autoscale_wgt   = 1;
                 r->can_udma_1d     = gu_udma_1d;
                 r->can_udma_2d     = 0;
                 r->qs0             = g_qs;
@@ -1605,23 +2094,30 @@ static void roar_hmx_swiglu_f32(
                 r->sw1             = g_hmx_sw_up;
                 r->bias1           = up_b;
                 r->sa              = g_hmx_sa;
-                r->act_base        = act_base;
-                r->ring_base       = ring_base;
+                r->act_base        = act_gu;
+                r->ring_base       = ring_gu;
                 r->bias_tile       = bias_tile;
-                r->dst_f32         = mid_buf;
+                r->dst_f32         = NULL;
+                r->dst_mid_f16     = mid_act;
+                r->dst_mid_sc      = g_hmx_mid_sc;
                 roar_hmx_ring_init_and_run(r);
 
-                /* 3. Re-pack mid_buf into VTCM FP16 activation tiles (exact per-row scales for Layer 45!) */
-                roar_hmx_compute_act_scales(mid_buf, m_valid, d_ff, g_hmx_sa, g_hmx_inv_sa);
-                roar_hmx_pack_act_f32_to_tiles(mid_buf, m_valid, m_pad, d_ff, 0u, d_ff, act_base, g_hmx_inv_sa);
-
-                /* 4. Down async HMX ring -> DDR y */
-                if (b0 == 0u) {
-                    roar_hmx_compute_wgt_scales(d_sc, d_out, d_ff, down_w->sc_stride, g_hmx_sw, g_hmx_inv_sw);
+                /* 3. Compute exact per-row down_proj scales & rescale mid_act in-place in VTCM! */
+                roar_hmx_mid_sc_job_t sj = { g_hmx_mid_sc, g_hmx_sa, g_hmx_inv_sa, nk_ff };
+                if (m_valid >= 8u) {
+                    roar_parallel_for(m_valid, roar_hmx_mid_sc_worker, &sj);
                 } else {
-                    /* Refresh g_hmx_sw / g_hmx_inv_sw for down_w since next chunk overwrote them with gate_w */
-                    roar_hmx_compute_wgt_scales(d_sc, d_out, d_ff, down_w->sc_stride, g_hmx_sw, g_hmx_inv_sw);
+                    roar_hmx_mid_sc_worker(0u, 1u, 0u, m_valid, &sj);
                 }
+                roar_hmx_rescale_mid_job_t rj = { mid_act, g_hmx_mid_sc, g_hmx_inv_sa, m_valid, nk_ff };
+                uint32_t total_pairs = nm * 16u;
+                if (total_pairs >= 16u) {
+                    roar_parallel_for(total_pairs, roar_hmx_rescale_mid_worker, &rj);
+                } else {
+                    roar_hmx_rescale_mid_worker(0u, 1u, 0u, total_pairs, &rj);
+                }
+
+                /* 4. Down async HMX ring (autoscale_wgt=1, act_base=mid_act, 8 slots!) -> DDR y */
                 r->n_tiles         = n_tiles_out;
                 r->n_slots         = n_slots_dn;
                 r->rows            = d_out;
@@ -1636,6 +2132,8 @@ static void roar_hmx_swiglu_f32(
                 r->accumulate      = 0;
                 r->bias_active     = (down_b != NULL) ? 1 : 0;
                 r->is_swiglu_gu    = 0;
+                r->swiglu_f16_mid  = 0;
+                r->autoscale_wgt   = 1;
                 r->can_udma_1d     = dn_udma_1d;
                 r->can_udma_2d     = 0;
                 r->qs0             = d_qs;
@@ -1652,13 +2150,12 @@ static void roar_hmx_swiglu_f32(
                 r->inv_sw1         = NULL;
                 r->sw1             = NULL;
                 r->bias1           = NULL;
+                r->act_base        = mid_act;
+                r->ring_base       = ring_dn;
                 r->dst_f32         = yb;
+                r->dst_mid_f16     = NULL;
+                r->dst_mid_sc      = NULL;
                 roar_hmx_ring_init_and_run(r);
-
-                /* If another batch chunk follows, restore gate_w scales into g_hmx_sw/g_hmx_inv_sw */
-                if (b0 + chosen_b < batch) {
-                    roar_hmx_compute_wgt_scales(g_sc, d_ff, d_model, gate_w->sc_stride, g_hmx_sw, g_hmx_inv_sw);
-                }
             }
             return;
         }

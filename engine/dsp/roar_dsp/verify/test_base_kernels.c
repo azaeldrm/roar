@@ -311,10 +311,10 @@ static int test_hmx_swiglu(uint32_t B, uint32_t d, uint32_t d_ff) {
     }
     ref_q8_gemm_f64(&wd, rm, B, bd, ry);
 
-    int fin = check_finite_f32(y, (size_t)B * d, "hmx_swiglu");
+    int fin = check_finite_f32(y, (size_t)B * d, "hmx_swiglu_f16");
     double rel = rel_l2_f64(y, ry, (size_t)B * d);
-    int ok = fin && (rel < 5e-3);
-    printf("%s [hmx_swiglu] B=%u d=%u d_ff=%u rel_l2=%.6f\n", ok ? "PASS" : "FAIL", B, d, d_ff, rel);
+    int ok = fin && (rel < 2e-3);
+    printf("%s [hmx_swiglu_f16] B=%u d=%u d_ff=%u rel_l2=%.6f\n", ok ? "PASS" : "FAIL", B, d, d_ff, rel);
 
     free(rg); free(ru); free(rm); free(ry);
     free(slab); free(bg); free(bu); free(bd); free(x); free(y); free(sc);

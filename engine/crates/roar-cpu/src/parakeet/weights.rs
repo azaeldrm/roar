@@ -994,10 +994,117 @@ pub struct ConformerBlockWeights {
     pub norm_out_b: Vec<f32>,
 }
 
+/// Owned linear weight kept in compact `Q8_0` when the GGUF stores it as
+/// `Q8_0` (with `k % 32 == 0`), avoiding F32 expansion and enabling native
+/// quantized GEMV/GEMM kernels.
+#[derive(Debug, Clone)]
+pub enum OwnedLinear {
+    Q8_0 { data: Vec<u8>, k: usize, n: usize },
+    F32 { data: Vec<f32>, k: usize, n: usize },
+}
+
+impl OwnedLinear {
+    pub fn from_f32(data: Vec<f32>, k: usize, n: usize) -> Self {
+        let expected = k
+            .checked_mul(n)
+            .expect("OwnedLinear::from_f32 shape overflow");
+        assert_eq!(data.len(), expected, "OwnedLinear::from_f32 shape mismatch");
+        Self::F32 { data, k, n }
+    }
+
+    pub fn load(
+        file: &GgufFile,
+        name: &str,
+        expected_k: usize,
+        expected_n: usize,
+    ) -> RoarResult<Self> {
+        let info = file
+            .tensor_info(name)
+            .ok_or_else(|| RoarError::bad_file(format!("parakeet: missing tensor '{name}'")))?;
+        let dims = &info.dims;
+        let (k, n) = match dims.as_slice() {
+            [dk, dn] => (*dk as usize, *dn as usize),
+            [1, dk, dn] => (*dk as usize, *dn as usize),
+            _ => {
+                return Err(RoarError::bad_file(format!(
+                    "parakeet: tensor '{name}' unexpected rank/shape {dims:?}"
+                )));
+            }
+        };
+        if k != expected_k || n != expected_n {
+            return Err(RoarError::bad_file(format!(
+                "parakeet: tensor '{name}' shape [{k}, {n}] != expected [{expected_k}, {expected_n}]"
+            )));
+        }
+        let expected_elems = expected_k
+            .checked_mul(expected_n)
+            .ok_or_else(|| RoarError::bad_file(format!("parakeet: size overflow for '{name}'")))?;
+        let elems = info.n_elements();
+        if elems != expected_elems {
+            return Err(RoarError::bad_file(format!(
+                "parakeet: tensor '{name}' has {elems} elems, expected {expected_elems}"
+            )));
+        }
+        if info.dtype == GgmlType::Q8_0 && k.is_multiple_of(Q8_0_BLOCK_ELEMS) {
+            let nb = expected_k / Q8_0_BLOCK_ELEMS;
+            let expected_bytes = expected_n
+                .checked_mul(nb)
+                .and_then(|v| v.checked_mul(Q8_0_BLOCK_BYTES))
+                .ok_or_else(|| {
+                    RoarError::bad_file(format!("parakeet: Q8_0 byte size overflow for '{name}'"))
+                })?;
+            let raw = file.tensor_bytes(name)?;
+            if raw.len() != expected_bytes {
+                return Err(RoarError::bad_file(format!(
+                    "parakeet: bad Q8_0 byte size for '{name}': got {}, expected {expected_bytes}",
+                    raw.len()
+                )));
+            }
+            return Ok(Self::Q8_0 {
+                data: raw.to_vec(),
+                k: expected_k,
+                n: expected_n,
+            });
+        }
+        let data = read_tensor_to_f32(file, name, expected_elems)?;
+        Ok(Self::F32 {
+            data,
+            k: expected_k,
+            n: expected_n,
+        })
+    }
+
+    #[inline]
+    pub fn is_q8_0(&self) -> bool {
+        matches!(self, Self::Q8_0 { .. })
+    }
+
+    #[inline]
+    pub fn linear(
+        &self,
+        pool: &CpuPool,
+        x: &[f32],
+        xq: &mut QuantizedMatrix,
+        bias: Option<&[f32]>,
+        m: usize,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Q8_0 { data, k, n } => {
+                kernels::quantize_matrix_q8_0(pool, x, m, *k, xq);
+                kernels::linear_q8_0_prequant(pool, xq, data, bias, *n, out);
+            }
+            Self::F32 { data, k, n } => {
+                kernels::linear_f32(pool, x, data, bias, m, *k, *n, out);
+            }
+        }
+    }
+}
+
 pub struct LstmLayerWeights {
-    pub wx: Vec<f32>, // [4*H, H] row-major
-    pub wh: Vec<f32>, // [4*H, H] row-major
-    pub b: Vec<f32>,  // [4*H]
+    pub wx: OwnedLinear, // [4*H, H] row-major
+    pub wh: OwnedLinear, // [4*H, H] row-major
+    pub b: Vec<f32>,     // [4*H]
 }
 
 pub struct PredictorWeights {
@@ -1006,12 +1113,12 @@ pub struct PredictorWeights {
 }
 
 pub struct JointWeights {
-    pub enc_w: Vec<f32>,  // [joint_hidden, d_enc]
-    pub enc_b: Vec<f32>,  // [joint_hidden]
-    pub pred_w: Vec<f32>, // [joint_hidden, pred_hidden]
-    pub pred_b: Vec<f32>, // [joint_hidden]
-    pub out_w: Vec<f32>,  // [joint_n_classes, joint_hidden]
-    pub out_b: Vec<f32>,  // [joint_n_classes]
+    pub enc_w: OwnedLinear,  // [joint_hidden, d_enc]
+    pub enc_b: Vec<f32>,     // [joint_hidden]
+    pub pred_w: OwnedLinear, // [joint_hidden, pred_hidden]
+    pub pred_b: Vec<f32>,    // [joint_hidden]
+    pub out_w: OwnedLinear,  // [joint_n_classes, joint_hidden]
+    pub out_b: Vec<f32>,     // [joint_n_classes]
 }
 
 pub struct VadWeights {
@@ -1117,7 +1224,7 @@ impl ParakeetWeights {
             });
         }
 
-        // Predictor + Joint dequantized to F32 at load (matches v0.3.0 decoder.cpp).
+        // Predictor + Joint kept in native Q8_0 when quantized in GGUF (F32 fallback otherwise).
         let ph = hp.pred_hidden;
         let pv = hp.pred_vocab;
         let embed_w = read_tensor_to_f32(file, "pred.embed.weight", pv * ph)?;
@@ -1125,8 +1232,8 @@ impl ParakeetWeights {
         for l in 0..hp.pred_n_layers {
             let p = format!("pred.lstm.{l}");
             lstm.push(LstmLayerWeights {
-                wx: read_tensor_to_f32(file, &format!("{p}.Wx"), 4 * ph * ph)?,
-                wh: read_tensor_to_f32(file, &format!("{p}.Wh"), 4 * ph * ph)?,
+                wx: OwnedLinear::load(file, &format!("{p}.Wx"), ph, 4 * ph)?,
+                wh: OwnedLinear::load(file, &format!("{p}.Wh"), ph, 4 * ph)?,
                 b: read_tensor_to_f32(file, &format!("{p}.bias"), 4 * ph)?,
             });
         }
@@ -1135,11 +1242,11 @@ impl ParakeetWeights {
         let jh = hp.joint_hidden;
         let jn = hp.joint_n_classes();
         let joint = JointWeights {
-            enc_w: read_tensor_to_f32(file, "joint.enc.weight", jh * d)?,
+            enc_w: OwnedLinear::load(file, "joint.enc.weight", d, jh)?,
             enc_b: read_tensor_to_f32(file, "joint.enc.bias", jh)?,
-            pred_w: read_tensor_to_f32(file, "joint.pred.weight", jh * ph)?,
+            pred_w: OwnedLinear::load(file, "joint.pred.weight", ph, jh)?,
             pred_b: read_tensor_to_f32(file, "joint.pred.bias", jh)?,
-            out_w: read_tensor_to_f32(file, "joint.out.weight", jn * jh)?,
+            out_w: OwnedLinear::load(file, "joint.out.weight", jh, jn)?,
             out_b: read_tensor_to_f32(file, "joint.out.bias", jn)?,
         };
 

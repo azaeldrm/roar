@@ -44,6 +44,22 @@ static inline HVX_VectorPair roar_hvx_f16_to_f32_pair(HVX_Vector v_hf) {
     return Q6_W_vcombine_VV(f1, f0);
 }
 
+/* Deinterleave + convert HMX FP16 output vector [r0[0], r1[0], r0[1], r1[1], ...]
+ * directly into qf32 pair (lo = r0[0..31], hi = r1[0..31]) in ONE HVX instruction!
+ * Note: FTZ on FP16 subnormals (<6e-5) — ONLY for HMX FP16 matmul outputs, NEVER Q8_0 scales! */
+static inline HVX_VectorPair roar_hvx_hmx_f16_to_qf32_pair(HVX_Vector v_hf) {
+#if defined(__hexagon__)
+    return Q6_Wqf32_vmpy_VhfVhf(v_hf, Q6_Vh_vsplat_R(0x3c00));
+#else
+    HVX_Vector v_dealt = Q6_Vh_vdeal_Vh(v_hf);
+    HVX_VectorPair p = roar_hvx_f16_to_f32_pair(v_dealt);
+    HVX_Vector z = Q6_V_vzero();
+    return Q6_W_vcombine_VV(
+        Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p), z),
+        Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p), z));
+#endif
+}
+
 /* Convert 2 x 32 qf32 vectors (q0, q1) to 1 x 64 contiguous FP16 vector [q0[0..31], q1[0..31]]. */
 static inline HVX_Vector roar_hvx_qf32_to_f16(HVX_Vector q0, HVX_Vector q1) {
     return Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0)));
@@ -91,12 +107,12 @@ static inline HVX_Vector roar_hvx_load_wsc32_sf(const uint16_t *w_sc_row, uint32
 /* Pure-HVX IEEE FP32 exp(x) for x <= 0 (clamps x < -80 to exp(-80) ~ 1.8e-35 -> 0).
  * < 3e-7 rel error, zero divides, zero branches. */
 static inline HVX_Vector roar_hvx_expf_le0_sf(HVX_Vector v_neg_in) {
-    const HVX_Vector v_zero    = Q6_V_vzero();
-    const HVX_Vector v_one     = roar_hvx_vsplat_f32(1.0f);
-    const HVX_Vector v_inv_ln2 = roar_hvx_vsplat_f32(1.4426950408889634f);
-    const HVX_Vector v_ln2_hi  = roar_hvx_vsplat_f32(0.693145751953125f);
-    const HVX_Vector v_ln2_lo  = roar_hvx_vsplat_f32(1.428606765330187e-6f);
-    const HVX_Vector v_nhalf   = roar_hvx_vsplat_f32(-0.5f);
+    const HVX_Vector v_zero       = Q6_V_vzero();
+    const HVX_Vector v_one        = roar_hvx_vsplat_f32(1.0f);
+    const HVX_Vector v_inv_ln2    = roar_hvx_vsplat_f32(1.4426950408889634f);
+    const HVX_Vector v_neg_ln2_hi = roar_hvx_vsplat_f32(-0.693145751953125f);
+    const HVX_Vector v_neg_ln2_lo = roar_hvx_vsplat_f32(-1.428606765330187e-6f);
+    const HVX_Vector v_nhalf      = roar_hvx_vsplat_f32(-0.5f);
 
     /* Clamp |x| <= 80.0f while forcing sign negative (caller guarantees x <= 0) */
     HVX_Vector v_abs = Q6_V_vand_VV(v_neg_in, Q6_V_vsplat_R(0x7fffffff));
@@ -109,12 +125,10 @@ static inline HVX_Vector roar_hvx_expf_le0_sf(HVX_Vector v_neg_in) {
     HVX_Vector v_k  = Q6_Vw_equals_Vsf(v_z);
     HVX_Vector v_kf = Q6_Vsf_equals_Vw(v_k);
 
-    HVX_Vector v_r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
-        Q6_Vqf32_vadd_VsfVsf(v_neg, v_zero),
-        Q6_Vqf32_vmpy_VsfVsf(v_kf, v_ln2_hi)));
-    v_r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
-        Q6_Vqf32_vadd_VsfVsf(v_r, v_zero),
-        Q6_Vqf32_vmpy_VsfVsf(v_kf, v_ln2_lo)));
+    HVX_Vector v_r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf, v_neg_ln2_hi), v_neg));
+    v_r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf, v_neg_ln2_lo), v_r));
 
     HVX_Vector v_p = roar_hvx_vsplat_f32(0.008333333767950535f);
     v_p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p, v_r), roar_hvx_vsplat_f32(0.0416666679084301f)));
@@ -128,6 +142,80 @@ static inline HVX_Vector roar_hvx_expf_le0_sf(HVX_Vector v_neg_in) {
     return Q6_V_vmux_QVV(q_tiny, v_zero, v_e);
 }
 
+/* Interleaved 2-row pure-HVX IEEE FP32 exp(x) for x <= 0.
+ * Bit-for-bit identical to two calls to roar_hvx_expf_le0_sf, while keeping
+ * both HVX vector pipes busy concurrently across the Horner latency chain. */
+static inline void roar_hvx_expf_le0_sf_pair(
+    HVX_Vector  v_in0,
+    HVX_Vector  v_in1,
+    HVX_Vector *v_out0,
+    HVX_Vector *v_out1) {
+    const HVX_Vector v_zero       = Q6_V_vzero();
+    const HVX_Vector v_one        = roar_hvx_vsplat_f32(1.0f);
+    const HVX_Vector v_inv_ln2    = roar_hvx_vsplat_f32(1.4426950408889634f);
+    const HVX_Vector v_neg_ln2_hi = roar_hvx_vsplat_f32(-0.693145751953125f);
+    const HVX_Vector v_neg_ln2_lo = roar_hvx_vsplat_f32(-1.428606765330187e-6f);
+    const HVX_Vector v_nhalf      = roar_hvx_vsplat_f32(-0.5f);
+    const HVX_Vector v_abs_m      = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_sgn_m      = Q6_V_vsplat_R((int32_t)0x80000000u);
+    const HVX_Vector v_80         = Q6_V_vsplat_R(0x42a00000);
+    const HVX_Vector v_127        = Q6_V_vsplat_R(127);
+    const HVX_Vector v_c5         = roar_hvx_vsplat_f32(0.008333333767950535f);
+    const HVX_Vector v_c4         = roar_hvx_vsplat_f32(0.0416666679084301f);
+    const HVX_Vector v_c3         = roar_hvx_vsplat_f32(0.1666666716337204f);
+    const HVX_Vector v_c2         = roar_hvx_vsplat_f32(0.5f);
+
+    /* Clamp |x| <= 80.0f while forcing sign negative (caller guarantees x <= 0) */
+    HVX_Vector v_abs0     = Q6_V_vand_VV(v_in0, v_abs_m);
+    HVX_Vector v_abs1     = Q6_V_vand_VV(v_in1, v_abs_m);
+    HVX_VectorPred q_t0   = Q6_Q_vcmp_gt_VwVw(v_abs0, v_80);
+    HVX_VectorPred q_t1   = Q6_Q_vcmp_gt_VwVw(v_abs1, v_80);
+    v_abs0                = Q6_Vw_vmin_VwVw(v_abs0, v_80);
+    v_abs1                = Q6_Vw_vmin_VwVw(v_abs1, v_80);
+    HVX_Vector v_neg0     = Q6_V_vor_VV(v_abs0, v_sgn_m);
+    HVX_Vector v_neg1     = Q6_V_vor_VV(v_abs1, v_sgn_m);
+
+    /* Range reduction: k = trunc(x / ln2 - 0.5) */
+    HVX_Vector v_z0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_neg0, v_inv_ln2), v_nhalf));
+    HVX_Vector v_z1  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_neg1, v_inv_ln2), v_nhalf));
+    HVX_Vector v_k0  = Q6_Vw_equals_Vsf(v_z0);
+    HVX_Vector v_k1  = Q6_Vw_equals_Vsf(v_z1);
+    HVX_Vector v_kf0 = Q6_Vsf_equals_Vw(v_k0);
+    HVX_Vector v_kf1 = Q6_Vsf_equals_Vw(v_k1);
+
+    HVX_Vector v_r0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf0, v_neg_ln2_hi), v_neg0));
+    HVX_Vector v_r1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf1, v_neg_ln2_hi), v_neg1));
+    v_r0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf0, v_neg_ln2_lo), v_r0));
+    v_r1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+        Q6_Vqf32_vmpy_VsfVsf(v_kf1, v_neg_ln2_lo), v_r1));
+
+    /* Compute 2^k concurrently with Horner chain */
+    HVX_Vector v_pow2_0 = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(v_k0, v_127), 23);
+    HVX_Vector v_pow2_1 = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(v_k1, v_127), 23);
+
+    /* Interleaved 5th-order Horner evaluation */
+    HVX_Vector v_p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_c5, v_r0), v_c4));
+    HVX_Vector v_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_c5, v_r1), v_c4));
+    v_p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p0, v_r0), v_c3));
+    v_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p1, v_r1), v_c3));
+    v_p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p0, v_r0), v_c2));
+    v_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p1, v_r1), v_c2));
+    v_p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p0, v_r0), v_one));
+    v_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p1, v_r1), v_one));
+    v_p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p0, v_r0), v_one));
+    v_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_p1, v_r1), v_one));
+
+    HVX_Vector v_e0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_p0, v_pow2_0));
+    HVX_Vector v_e1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_p1, v_pow2_1));
+    *v_out0 = Q6_V_vmux_QVV(q_t0, v_zero, v_e0);
+    *v_out1 = Q6_V_vmux_QVV(q_t1, v_zero, v_e1);
+}
+
 /* Pure-HVX IEEE FP32 sigmoid(x) (< 3e-7 rel error across all finite x including +/-30k,
  * zero hardware divides, zero scalar VTCM stalls). */
 static inline HVX_Vector roar_hvx_sigmoid_sf(HVX_Vector v_x) {
@@ -138,11 +226,12 @@ static inline HVX_Vector roar_hvx_sigmoid_sf(HVX_Vector v_x) {
     HVX_Vector v_e = roar_hvx_expf_le0_sf(v_x);
 
     /* d = 1 + e in [1.0, 2.0]; 3 Newton-Raphson steps give exact 24-bit 1/d */
-    HVX_Vector v_d = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_one, v_e));
-    HVX_Vector v_y = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x7ef311c3), v_d);
+    HVX_Vector v_d     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_one, v_e));
+    HVX_Vector v_y     = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x7ef311c3), v_d);
+    HVX_Vector v_neg_d = Q6_V_vor_VV(v_d, Q6_V_vsplat_R((int32_t)0x80000000u));
     for (int it = 0; it < 3; it++) {
-        HVX_Vector v_dy = Q6_Vqf32_vmpy_VsfVsf(v_d, v_y);
-        HVX_Vector v_t  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(v_two, v_zero), v_dy));
+        HVX_Vector v_ndy = Q6_Vqf32_vmpy_VsfVsf(v_neg_d, v_y);
+        HVX_Vector v_t   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(v_ndy, v_two));
         v_y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_y, v_t));
     }
 

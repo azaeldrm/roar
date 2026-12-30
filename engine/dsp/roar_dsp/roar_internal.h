@@ -62,19 +62,10 @@ static inline const float *roar_vec_f32_ptr(
     return (const float *)roar_slab_ptr(m->slab_va, m->n_slabs, v->slab_id, v->off);
 }
 
-/* HMX dispatch mode passed as allow_hmx to roar_q8_gemm_f32 / roar_hmx_swiglu_f32 */
-enum {
-    ROAR_HMX_MODE_OFF        = 0, /* HVX only */
-    ROAR_HMX_MODE_AUTO       = 1, /* W8A8 INT8 HMX with automatic FP16 HMX outlier fallback */
-    ROAR_HMX_MODE_F16_ONLY   = 2, /* FP16 HMX only (skip W8A8 for A/B comparison) */
-    ROAR_HMX_MODE_W8A8_FORCE = 3, /* Force W8A8 INT8 HMX (bypass outlier threshold) */
-};
-
+/* HMX dispatch mode passed as allow_hmx (0 = HVX only, 1 = FP16 HMX) */
 static inline int roar_hmx_mode_from_enc_flags(int hmx_ready, uint32_t enc_flags) {
-    if (!hmx_ready || (enc_flags & ROAR_ENC_FLAG_FORCE_HVX)) return ROAR_HMX_MODE_OFF;
-    if (enc_flags & ROAR_ENC_FLAG_FORCE_F16_HMX)  return ROAR_HMX_MODE_F16_ONLY;
-    if (enc_flags & ROAR_ENC_FLAG_FORCE_W8A8_HMX) return ROAR_HMX_MODE_W8A8_FORCE;
-    return ROAR_HMX_MODE_AUTO;
+    if (!hmx_ready || (enc_flags & ROAR_ENC_FLAG_FORCE_HVX)) return 0;
+    return 1;
 }
 
 /* Forward declarations provided by roar_workers.inc / roar_layout.inc */
@@ -185,39 +176,6 @@ static int32_t roar_udma_copy_test(
     const void *src_ddr,
     void *dst_ddr,
     uint32_t n_bytes);
-
-/* Clean-room W8A8 (INT8 x INT8) HMX encoder kernels (roar_hmx_i8.inc).
- * Return 1 if executed via W8A8 HMX, 0 if caller should fall back to FP16 HMX / HVX
- * (e.g. when per-row activation dynamic range exceeds safe INT8 threshold, protecting
- * extreme outlier layers like Cohere 2B Layer 45 ~29k, or when HMX/VTCM is unavailable). */
-static int roar_hmx_i8_q8_gemm_f32(
-    const uint8_t *qs_base,
-    const uint16_t *sc_base,
-    uint32_t rows,
-    uint32_t cols,
-    uint32_t row_stride,
-    uint32_t sc_stride,
-    const float *x,
-    uint32_t batch,
-    const float *bias,
-    float *y,
-    int use_udma,
-    int force_w8a8);
-
-static int roar_hmx_i8_swiglu_f32(
-    const RoarMatDesc *gate_w,
-    const float *gate_b,
-    const RoarMatDesc *up_w,
-    const float *up_b,
-    const RoarMatDesc *down_w,
-    const float *down_b,
-    const uint64_t *slab_va,
-    uint32_t n_slabs,
-    const float *x,
-    uint32_t batch,
-    float *y,
-    int use_udma,
-    int force_w8a8);
 
 /* General matrix linear dispatch (supports Q8_0, F32, and F16) */
 static inline void roar_mat_linear_raw_f32(

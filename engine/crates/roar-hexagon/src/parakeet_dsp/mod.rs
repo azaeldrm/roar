@@ -21,7 +21,7 @@ mod tests {
     };
     use roar_cpu::parakeet::weights::{
         AttContextStyle, ConvNormType, HParams, HeadKind, JointWeights, LinearRef,
-        LstmLayerWeights, ParakeetWeights, PreEncodeWeights, PredictorWeights,
+        LstmLayerWeights, OwnedLinear, ParakeetWeights, PreEncodeWeights, PredictorWeights,
     };
 
     use crate::fastrpc::{as_bytes, DspSlab, DspTransport};
@@ -266,17 +266,17 @@ mod tests {
             predictor: PredictorWeights {
                 embed_w: vec![0.0; 3 * 8],
                 lstm: vec![LstmLayerWeights {
-                    wx: vec![0.0; 32 * 8],
-                    wh: vec![0.0; 32 * 8],
+                    wx: OwnedLinear::from_f32(vec![0.0; 32 * 8], 8, 32),
+                    wh: OwnedLinear::from_f32(vec![0.0; 32 * 8], 8, 32),
                     b: vec![0.0; 32],
                 }],
             },
             joint: JointWeights {
-                enc_w: vec![0.0; 8 * 32],
+                enc_w: OwnedLinear::from_f32(vec![0.0; 8 * 32], 32, 8),
                 enc_b: vec![0.0; 8],
-                pred_w: vec![0.0; 8 * 8],
+                pred_w: OwnedLinear::from_f32(vec![0.0; 8 * 8], 8, 8),
                 pred_b: vec![0.0; 8],
-                out_w: vec![0.0; 5 * 8],
+                out_w: OwnedLinear::from_f32(vec![0.0; 5 * 8], 8, 5),
                 out_b: vec![0.0, 0.0, 10.0, 0.0, 10.0], // always blank, duration=1
             },
             vad: None,

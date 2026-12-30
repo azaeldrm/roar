@@ -5,7 +5,7 @@ use roar_core::cancel::CancelCheck;
 use roar_core::text::PhraseBoost;
 use roar_core::{LayerObserver, RoarError, RoarResult};
 
-use crate::kernels;
+use crate::kernels::QuantizedMatrix;
 use crate::pool::CpuPool;
 
 use super::weights::{HParams, JointWeights, LstmLayerWeights, PredictorWeights};
@@ -67,6 +67,7 @@ fn apply_activation(buf: &mut [f32], activation: &str) {
 }
 
 /// One LSTM layer cell step with gate order `[i, f, g, o]`.
+#[allow(clippy::too_many_arguments)]
 pub fn lstm_layer_step(
     pool: &CpuPool,
     w: &LstmLayerWeights,
@@ -79,9 +80,28 @@ pub fn lstm_layer_step(
     new_h: &mut [f32],
     new_c: &mut [f32],
 ) {
-    let four_h = 4 * hidden;
-    kernels::linear_f32(pool, x, &w.wx, None, 1, hidden, four_h, gates_x);
-    kernels::linear_f32(pool, prev_h, &w.wh, Some(&w.b), 1, hidden, four_h, gates_h);
+    let mut xq = QuantizedMatrix::new();
+    lstm_layer_step_with_scratch(
+        pool, w, x, prev_h, prev_c, hidden, &mut xq, gates_x, gates_h, new_h, new_c,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lstm_layer_step_with_scratch(
+    pool: &CpuPool,
+    w: &LstmLayerWeights,
+    x: &[f32],
+    prev_h: &[f32],
+    prev_c: &[f32],
+    hidden: usize,
+    xq: &mut QuantizedMatrix,
+    gates_x: &mut [f32],
+    gates_h: &mut [f32],
+    new_h: &mut [f32],
+    new_c: &mut [f32],
+) {
+    w.wx.linear(pool, x, xq, None, 1, gates_x);
+    w.wh.linear(pool, prev_h, xq, Some(&w.b), 1, gates_h);
     for k in 0..hidden {
         let i = sigmoid(gates_x[k] + gates_h[k]);
         let f = sigmoid(gates_x[hidden + k] + gates_h[hidden + k]);
@@ -102,6 +122,7 @@ fn predictor_step(
     hidden: usize,
     prev_state: &LstmState,
     next_state: &mut LstmState,
+    xq: &mut QuantizedMatrix,
     embed_buf: &mut [f32],
     gates_x: &mut [f32],
     gates_h: &mut [f32],
@@ -119,13 +140,14 @@ fn predictor_step(
         } else {
             &prev_layers[l - 1][..hidden]
         };
-        lstm_layer_step(
+        lstm_layer_step_with_scratch(
             pool,
             lw,
             inp,
             &prev_state.h[l],
             &prev_state.c[l],
             hidden,
+            xq,
             gates_x,
             gates_h,
             &mut cur_layers[0],
@@ -240,22 +262,34 @@ pub fn decode_tdt_greedy(
     let n_dur = hp.tdt_durations.len();
     let n_layers = pred.lstm.len();
 
+    let any_q8 = joint.enc_w.is_q8_0()
+        || joint.pred_w.is_q8_0()
+        || joint.out_w.is_q8_0()
+        || pred
+            .lstm
+            .iter()
+            .any(|lw| lw.wx.is_q8_0() || lw.wh.is_q8_0());
+    let mut xq_scratch = if any_q8 {
+        QuantizedMatrix::with_capacity(t_enc.max(1), d_enc.max(ph).max(jh))
+    } else {
+        QuantizedMatrix::new()
+    };
+
     // One-shot encoder projection: enc_proj[t_enc, jh] = enc_out @ enc_w^T + enc_b
     let mut enc_proj_all = vec![0.0f32; t_enc * jh];
-    kernels::linear_f32(
+    joint.enc_w.linear(
         pool,
         enc_out,
-        &joint.enc_w,
+        &mut xq_scratch,
         Some(&joint.enc_b),
         t_enc,
-        d_enc,
-        jh,
         &mut enc_proj_all,
     );
     if let Some(obs) = observer.as_deref_mut() {
         obs.observe("joint_enc_proj", &[t_enc, jh], &enc_proj_all);
     }
 
+    let is_relu = hp.joint_activation == "relu";
     let mut state = LstmState::zeros(n_layers, ph);
     let mut next_state = LstmState::zeros(n_layers, ph);
     let mut embed_buf = vec![0.0f32; ph];
@@ -294,19 +328,18 @@ pub fn decode_tdt_greedy(
                 ph,
                 &state,
                 &mut next_state,
+                &mut xq_scratch,
                 &mut embed_buf,
                 &mut gates_x,
                 &mut gates_h,
             );
             let dec_out = &next_state.h[n_layers - 1];
-            kernels::linear_f32(
+            joint.pred_w.linear(
                 pool,
                 dec_out,
-                &joint.pred_w,
+                &mut xq_scratch,
                 Some(&joint.pred_b),
                 1,
-                ph,
-                jh,
                 &mut pred_proj,
             );
             predictor_dirty = false;
@@ -314,18 +347,23 @@ pub fn decode_tdt_greedy(
 
         // Joint step: z = act(enc_proj[step] + pred_proj), logits = out_w @ z + out_b
         let enc_proj = &enc_proj_all[step * jh..(step + 1) * jh];
-        for i in 0..jh {
-            summed[i] = enc_proj[i] + pred_proj[i];
+        if is_relu {
+            for i in 0..jh {
+                let s = enc_proj[i] + pred_proj[i];
+                summed[i] = if s < 0.0 { 0.0 } else { s };
+            }
+        } else {
+            for i in 0..jh {
+                summed[i] = enc_proj[i] + pred_proj[i];
+            }
+            apply_activation(&mut summed, &hp.joint_activation);
         }
-        apply_activation(&mut summed, &hp.joint_activation);
-        kernels::linear_f32(
+        joint.out_w.linear(
             pool,
             &summed,
-            &joint.out_w,
+            &mut xq_scratch,
             Some(&joint.out_b),
             1,
-            jh,
-            jn,
             &mut logits,
         );
 

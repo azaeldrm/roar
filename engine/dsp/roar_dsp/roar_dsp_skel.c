@@ -9,7 +9,6 @@
 #include "roar_udma.inc"
 #include "roar_workers.inc"
 #include "roar_q8_hvx.inc"
-#include "roar_hmx_i8.inc"
 #include "roar_hmx_f16.inc"
 #include "roar_hmx_attn.inc"
 #include "roar_speech_ops.inc"
@@ -57,38 +56,11 @@ static int32_t roar_op_kernel_selftest(
         const float *x = (const float *)pra[3].buf.pv;
         const float *bias = (const float *)(uintptr_t)in->aux_va;
         float *y = (float *)pra[n_in + 1u].buf.pv;
-        int allow_hmx = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX))
-                            ? ROAR_HMX_MODE_F16_ONLY
-                            : ROAR_HMX_MODE_OFF;
+        int allow_hmx = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX)) ? 1 : 0;
         int use_udma = (roar_udma_is_ready() && !(in->flags & ROAR_DEC_FLAG_FORCE_NO_UDMA)) ? 1 : 0;
         roar_q8_gemm_f32(qs, sc, in->n, in->k, in->row_stride, in->sc_stride,
                          x, in->m, bias, y, allow_hmx, use_udma);
-        out->out_u32 = (allow_hmx != ROAR_HMX_MODE_OFF) ? 1u : 0u;
-        break;
-    }
-
-    case ROAR_SELFTEST_HMX_W8A8_GEMM: {
-        if (n_in < 4u || n_out < 2u) { rc = -1; break; }
-        const uint8_t *qs = (const uint8_t *)pra[1].buf.pv;
-        const uint16_t *sc = (const uint16_t *)pra[2].buf.pv;
-        const float *x = (const float *)pra[3].buf.pv;
-        const float *bias = (const float *)(uintptr_t)in->aux_va;
-        float *y = (float *)pra[n_in + 1u].buf.pv;
-        int use_udma = (roar_udma_is_ready() && !(in->flags & ROAR_DEC_FLAG_FORCE_NO_UDMA)) ? 1 : 0;
-        int force_w8a8 = (in->flags & ROAR_ENC_FLAG_FORCE_W8A8_HMX) ? 1 : 0;
-        int used = 0;
-        if (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX)) {
-            used = roar_hmx_i8_q8_gemm_f32(qs, sc, in->n, in->k, in->row_stride, in->sc_stride,
-                                           x, in->m, bias, y, use_udma, force_w8a8);
-        }
-        if (!used) {
-            int fb_mode = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX))
-                              ? ROAR_HMX_MODE_F16_ONLY
-                              : ROAR_HMX_MODE_OFF;
-            roar_q8_gemm_f32(qs, sc, in->n, in->k, in->row_stride, in->sc_stride,
-                             x, in->m, bias, y, fb_mode, use_udma);
-        }
-        out->out_u32 = (uint32_t)used;
+        out->out_u32 = allow_hmx ? 1u : 0u;
         break;
     }
 
@@ -203,40 +175,11 @@ static int32_t roar_op_kernel_selftest(
         uint32_t n_slabs = in->aux_u32;
         float *y = (float *)pra[n_in + 1u].buf.pv;
         float *scratch = (float *)pra[n_in + 2u].buf.pv;
-        int allow_hmx = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX))
-                            ? ROAR_HMX_MODE_F16_ONLY
-                            : ROAR_HMX_MODE_OFF;
+        int allow_hmx = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX)) ? 1 : 0;
         int use_udma = (roar_udma_is_ready() && !(in->flags & ROAR_DEC_FLAG_FORCE_NO_UDMA)) ? 1 : 0;
         roar_hmx_swiglu_f32(&mats[0], NULL, &mats[1], NULL, &mats[2], NULL,
                             slab_va, n_slabs, x, in->m, y, scratch, allow_hmx, use_udma);
-        out->out_u32 = (allow_hmx != ROAR_HMX_MODE_OFF) ? 1u : 0u;
-        break;
-    }
-
-    case ROAR_SELFTEST_HMX_W8A8_SWIGLU: {
-        if (n_in < 3u || n_out < 3u) { rc = -1; break; }
-        const float *x = (const float *)pra[1].buf.pv;
-        const RoarMatDesc *mats = (const RoarMatDesc *)pra[2].buf.pv;
-        if (pra[2].buf.nLen < 3u * sizeof(RoarMatDesc) || in->aux_va == 0u) { rc = -2; break; }
-        const uint64_t *slab_va = (const uint64_t *)(uintptr_t)in->aux_va;
-        uint32_t n_slabs = in->aux_u32;
-        float *y = (float *)pra[n_in + 1u].buf.pv;
-        float *scratch = (float *)pra[n_in + 2u].buf.pv;
-        int use_udma = (roar_udma_is_ready() && !(in->flags & ROAR_DEC_FLAG_FORCE_NO_UDMA)) ? 1 : 0;
-        int force_w8a8 = (in->flags & ROAR_ENC_FLAG_FORCE_W8A8_HMX) ? 1 : 0;
-        int used = 0;
-        if (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX)) {
-            used = roar_hmx_i8_swiglu_f32(&mats[0], NULL, &mats[1], NULL, &mats[2], NULL,
-                                          slab_va, n_slabs, x, in->m, y, use_udma, force_w8a8);
-        }
-        if (!used) {
-            int fb_mode = (roar_hmx_is_ready() && !(in->flags & ROAR_ENC_FLAG_FORCE_HVX))
-                              ? ROAR_HMX_MODE_F16_ONLY
-                              : ROAR_HMX_MODE_OFF;
-            roar_hmx_swiglu_f32(&mats[0], NULL, &mats[1], NULL, &mats[2], NULL,
-                                slab_va, n_slabs, x, in->m, y, scratch, fb_mode, use_udma);
-        }
-        out->out_u32 = (uint32_t)used;
+        out->out_u32 = allow_hmx ? 1u : 0u;
         break;
     }
 

@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define ROAR_DSP_MAGIC             0x520AD501u
-#define ROAR_DSP_WIRE_VER          1u
+#define ROAR_DSP_WIRE_VER          2u
 
 #define ROAR_DSP_MAX_SLABS         16u
 #define ROAR_DSP_MAX_ENC_LAYERS    64u
@@ -59,8 +59,6 @@ enum {
 enum {
     ROAR_ENC_FLAG_DUMP_LAYERS     = 1u << 0,
     ROAR_ENC_FLAG_FORCE_HVX       = 1u << 1, /* bypass HMX for A/B testing */
-    ROAR_ENC_FLAG_FORCE_F16_HMX   = 1u << 2, /* bypass W8A8 INT8 HMX, use FP16 HMX */
-    ROAR_ENC_FLAG_FORCE_W8A8_HMX  = 1u << 3, /* force W8A8 INT8 HMX (bypass outlier threshold) */
 };
 
 /* Decode flags */
@@ -98,8 +96,6 @@ enum {
     ROAR_SELFTEST_PHRASE_BOOST     = 6u,
     ROAR_SELFTEST_UDMA_COPY        = 7u,
     ROAR_SELFTEST_HMX_SWIGLU       = 8u,
-    ROAR_SELFTEST_HMX_W8A8_GEMM    = 9u,
-    ROAR_SELFTEST_HMX_W8A8_SWIGLU  = 10u,
 };
 
 /* Method 0 output */
@@ -310,8 +306,14 @@ typedef struct {
     uint32_t enc_us;
     uint32_t cross_kv_us;
     uint32_t hmx_used;
+    uint32_t qkv_us;
+    uint32_t attn_us;
+    uint32_t conv_us;
+    uint32_t ffn_us;
+    uint32_t norm_us;
+    uint32_t other_us;
 } RoarCohereEncodeOut;
-_Static_assert(sizeof(RoarCohereEncodeOut) == 32u, "RoarCohereEncodeOut size");
+_Static_assert(sizeof(RoarCohereEncodeOut) == 56u, "RoarCohereEncodeOut size");
 
 /* Compact raw Aho-Corasick PhraseBoost wire structs (~9.6 KB for 200-tok budget) */
 typedef struct {
@@ -512,8 +514,14 @@ typedef struct {
     uint32_t stem_us;
     uint32_t enc_us;
     uint32_t hmx_used;
+    uint32_t qkv_us;
+    uint32_t attn_us;
+    uint32_t conv_us;
+    uint32_t ffn_us;
+    uint32_t norm_us;
+    uint32_t other_us;
 } RoarParakeetEncodeOut;
-_Static_assert(sizeof(RoarParakeetEncodeOut) == 32u, "RoarParakeetEncodeOut size");
+_Static_assert(sizeof(RoarParakeetEncodeOut) == 56u, "RoarParakeetEncodeOut size");
 
 /* ============================================================================
  * Methods 9 & 10: OpenAI Whisper (whisperSmall & whisper Large-v3-Turbo)
@@ -636,8 +644,14 @@ typedef struct {
     uint32_t enc_us;
     uint32_t cross_kv_us;
     uint32_t hmx_used;
+    uint32_t qkv_us;
+    uint32_t attn_us;
+    uint32_t conv_us;
+    uint32_t ffn_us;
+    uint32_t norm_us;
+    uint32_t other_us;
 } RoarWhisperEncodeOut;
-_Static_assert(sizeof(RoarWhisperEncodeOut) == 32u, "RoarWhisperEncodeOut size");
+_Static_assert(sizeof(RoarWhisperEncodeOut) == 56u, "RoarWhisperEncodeOut size");
 
 typedef struct {
     uint64_t logits_dump_va;

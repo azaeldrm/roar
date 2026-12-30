@@ -3,7 +3,7 @@
 use std::mem::{offset_of, size_of};
 
 pub const ROAR_DSP_MAGIC: u32 = 0x520A_D501;
-pub const ROAR_DSP_WIRE_VER: u32 = 1;
+pub const ROAR_DSP_WIRE_VER: u32 = 2;
 
 pub const ROAR_DSP_MAX_SLABS: usize = 16;
 pub const ROAR_DSP_MAX_ENC_LAYERS: usize = 64;
@@ -41,8 +41,6 @@ pub const ROAR_INIT_HMX_DISABLE_ATTN: u32 = 1 << 1;
 
 pub const ROAR_ENC_FLAG_DUMP_LAYERS: u32 = 1 << 0;
 pub const ROAR_ENC_FLAG_FORCE_HVX: u32 = 1 << 1;
-pub const ROAR_ENC_FLAG_FORCE_F16_HMX: u32 = 1 << 2;
-pub const ROAR_ENC_FLAG_FORCE_W8A8_HMX: u32 = 1 << 3;
 
 pub const ROAR_DEC_FLAG_FIRST_CHUNK: u32 = 1 << 0;
 pub const ROAR_DEC_FLAG_UPLOAD_BOOST: u32 = 1 << 1;
@@ -68,8 +66,6 @@ pub const ROAR_SELFTEST_RMS_NORM: u32 = 5;
 pub const ROAR_SELFTEST_PHRASE_BOOST: u32 = 6;
 pub const ROAR_SELFTEST_UDMA_COPY: u32 = 7;
 pub const ROAR_SELFTEST_HMX_SWIGLU: u32 = 8;
-pub const ROAR_SELFTEST_HMX_W8A8_GEMM: u32 = 9;
-pub const ROAR_SELFTEST_HMX_W8A8_SWIGLU: u32 = 10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -328,6 +324,12 @@ pub struct RoarCohereEncodeOut {
     pub enc_us: u32,
     pub cross_kv_us: u32,
     pub hmx_used: u32,
+    pub qkv_us: u32,
+    pub attn_us: u32,
+    pub conv_us: u32,
+    pub ffn_us: u32,
+    pub norm_us: u32,
+    pub other_us: u32,
 }
 
 #[repr(C)]
@@ -588,6 +590,12 @@ pub struct RoarParakeetEncodeOut {
     pub stem_us: u32,
     pub enc_us: u32,
     pub hmx_used: u32,
+    pub qkv_us: u32,
+    pub attn_us: u32,
+    pub conv_us: u32,
+    pub ffn_us: u32,
+    pub norm_us: u32,
+    pub other_us: u32,
 }
 
 /* ============================================================================
@@ -757,6 +765,12 @@ pub struct RoarWhisperEncodeOut {
     pub enc_us: u32,
     pub cross_kv_us: u32,
     pub hmx_used: u32,
+    pub qkv_us: u32,
+    pub attn_us: u32,
+    pub conv_us: u32,
+    pub ffn_us: u32,
+    pub norm_us: u32,
+    pub other_us: u32,
 }
 
 #[repr(C)]
@@ -832,7 +846,7 @@ const _: () = {
     assert!(offset_of!(RoarCohereModelDesc, n_slabs) == 136);
     assert!(size_of::<RoarCohereModelDesc>().is_multiple_of(8));
     assert!(size_of::<RoarCohereEncodeIn>() == 32);
-    assert!(size_of::<RoarCohereEncodeOut>() == 32);
+    assert!(size_of::<RoarCohereEncodeOut>() == 56);
     assert!(size_of::<RoarPhraseBoostHeaderWire>() == 16);
     assert!(size_of::<RoarPhraseBoostNodeWire>() == 16);
     assert!(size_of::<RoarPhraseBoostEdgeWire>() == 8);
@@ -845,14 +859,14 @@ const _: () = {
     assert!(offset_of!(RoarParakeetModelDesc, n_slabs) == 136);
     assert!(size_of::<RoarParakeetModelDesc>().is_multiple_of(8));
     assert!(size_of::<RoarParakeetEncodeIn>() == 48);
-    assert!(size_of::<RoarParakeetEncodeOut>() == 32);
+    assert!(size_of::<RoarParakeetEncodeOut>() == 56);
     assert!(size_of::<RoarWhisperEncLayerDesc>() == 6 * 32 + 9 * 16);
     assert!(size_of::<RoarWhisperDecLayerDesc>() == 10 * 32 + 14 * 16);
     assert!(offset_of!(RoarWhisperModelDesc, session_slab_va) == 128);
     assert!(offset_of!(RoarWhisperModelDesc, n_slabs) == 136);
     assert!(size_of::<RoarWhisperModelDesc>().is_multiple_of(8));
     assert!(size_of::<RoarWhisperEncodeIn>() == 32);
-    assert!(size_of::<RoarWhisperEncodeOut>() == 32);
+    assert!(size_of::<RoarWhisperEncodeOut>() == 56);
     assert!(size_of::<RoarWhisperDecodeIn>() == 2176);
     assert!(size_of::<RoarWhisperDecodeOut>() == 160);
 };

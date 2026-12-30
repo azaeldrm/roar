@@ -105,10 +105,14 @@ pub fn run_whisper_encode(
     let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
         eprintln!(
-            "roar-hexagon whisper enc: t_enc={} stem={:.1}ms enc={:.1}ms cross_kv={:.1}ms hmx_used={} wall={:.1}ms",
+            "roar-hexagon whisper enc: t_enc={} stem={:.1}ms enc={:.1}ms (qkv={:.1} attn={:.1} ffn={:.1} norm={:.1}) cross_kv={:.1}ms hmx_used={} wall={:.1}ms",
             enc_out.t_enc,
             enc_out.stem_us as f64 / 1000.0,
             enc_out.enc_us as f64 / 1000.0,
+            enc_out.qkv_us as f64 / 1000.0,
+            enc_out.attn_us as f64 / 1000.0,
+            enc_out.ffn_us as f64 / 1000.0,
+            enc_out.norm_us as f64 / 1000.0,
             enc_out.cross_kv_us as f64 / 1000.0,
             enc_out.hmx_used,
             encode_ms

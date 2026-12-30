@@ -209,20 +209,15 @@ pub fn read_hmx_flags_env() -> u32 {
 }
 
 /// Resolves encoder HMX mode flags from `ROAR_HEXAGON_HMX_MODE`.
-/// Defaults to FP16 HMX (`ROAR_ENC_FLAG_FORCE_F16_HMX`), which runs ~10x faster than W8A8 on
-/// current Hexagon silicon. Set `ROAR_HEXAGON_HMX_MODE=i8` (or `w8a8`) to opt into W8A8 INT8 HMX
-/// with automatic FP16 outlier fallback, `w8a8_force` to bypass the outlier threshold, or `hvx` /
-/// `off` to run HVX-only.
+/// Defaults to `0` (pure FP16 HMX). Set `ROAR_HEXAGON_HMX_MODE=hvx` (or `off`) to run HVX-only.
 pub fn read_enc_hmx_mode_flag() -> u32 {
     match std::env::var("ROAR_HEXAGON_HMX_MODE")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("i8" | "int8" | "w8a8" | "w8a8_auto") => 0,
-        Some("i8_force" | "w8a8_force") => crate::wire::ROAR_ENC_FLAG_FORCE_W8A8_HMX,
         Some("hvx" | "off") => crate::wire::ROAR_ENC_FLAG_FORCE_HVX,
-        _ => crate::wire::ROAR_ENC_FLAG_FORCE_F16_HMX,
+        _ => 0,
     }
 }
 

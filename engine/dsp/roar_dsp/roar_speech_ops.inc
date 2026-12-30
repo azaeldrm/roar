@@ -1291,6 +1291,303 @@ static void roar_stem_flatten_worker(
     }
 }
 
+#if defined(ROAR_HVX_HELPERS_DEFINED) && defined(ROAR_DSP_HMX_F16_INC)
+/* ============================================================================
+ * FP16 HMX Cohere Stem Pointwise Conv (256x256, zero-transpose via Y = W @ X)
+ *   A (act_tiles) = W[256, 256] pre-packed ONCE per encode (8x8 = 128 KiB each)
+ *   B (wgt_tiles) = X = in_nchw[256, hw] packed contiguously (ZERO vscatter!)
+ *   O (out_tiles) = Y = out_nchw[256, hw] unpacked contiguously with SiLU!
+ * ============================================================================ */
+#define ROAR_CO_PW_HMX_SC      256u
+#define ROAR_CO_PW_HMX_NM      8u
+#define ROAR_CO_PW_HMX_NK      8u
+#define ROAR_CO_PW_HMX_RESERVE (1024u * 1024u) /* 1 MiB at VTCM_HMX_POOL + 0 */
+#define ROAR_CO_PW_HMX_W0_OFF  4096u
+#define ROAR_CO_PW_HMX_W1_OFF  (4096u + 64u * ROAR_HMX_TILE_BYTES)
+#define ROAR_CO_PW_HMX_X_OFF   (264u * 1024u)
+#define ROAR_CO_PW_HMX_MAX_NT  23u
+#define ROAR_CO_PW_HMX_O_OFF   (ROAR_CO_PW_HMX_X_OFF + ROAR_CO_PW_HMX_MAX_NT * ROAR_CO_PW_HMX_NK * ROAR_HMX_TILE_BYTES)
+
+_Static_assert((ROAR_CO_PW_HMX_W0_OFF % 4096u) == 0u, "CO PW HMX W0 4K align");
+_Static_assert((ROAR_CO_PW_HMX_W1_OFF % 4096u) == 0u, "CO PW HMX W1 4K align");
+_Static_assert((ROAR_CO_PW_HMX_X_OFF  % 4096u) == 0u, "CO PW HMX X 4K align");
+_Static_assert((ROAR_CO_PW_HMX_O_OFF  % 4096u) == 0u, "CO PW HMX O 4K align");
+_Static_assert(ROAR_CO_PW_HMX_O_OFF + ROAR_CO_PW_HMX_MAX_NT * ROAR_CO_PW_HMX_NM * ROAR_HMX_TILE_BYTES <= ROAR_CO_PW_HMX_RESERVE,
+               "CO PW HMX reserve overflow");
+
+static float g_co_pw_sw[2][ROAR_CO_PW_HMX_SC]     __attribute__((aligned(64)));
+static float g_co_pw_inv_sw[2][ROAR_CO_PW_HMX_SC] __attribute__((aligned(64)));
+static float g_co_pw_sx[1024]                     __attribute__((aligned(64)));
+static float g_co_pw_inv_sx[1024]                 __attribute__((aligned(64)));
+
+typedef struct {
+    const float *in_nchw;
+    float       *out_nchw;
+    const float *pw_b;
+    const float *sw;
+    float       *sx;
+    float       *inv_sx;
+    uint16_t    *x_tiles;
+    uint16_t    *o_tiles;
+    uint32_t     hw;
+    uint32_t     valid_hw;
+    uint32_t     nt0;
+    uint32_t     nn_chunk;
+} roar_co_pw_hmx_job_t;
+
+static void roar_co_pw_hmx_scale_x_worker(
+    uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg) {
+    (void)tid; (void)n_threads;
+    const roar_co_pw_hmx_job_t *j = (const roar_co_pw_hmx_job_t *)arg;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_absmask = Q6_V_vsplat_R(0x7fffffff);
+    uint32_t max_bits[32] __attribute__((aligned(128)));
+    uint32_t hw = j->hw;
+    uint32_t valid_hw = j->valid_hw;
+
+    for (uint32_t nt_l = start; nt_l < end; nt_l++) {
+        uint32_t p0 = (j->nt0 + nt_l) * 32u;
+        uint32_t rem = (p0 < valid_hw) ? (valid_hw - p0) : 0u;
+        if (rem > 32u) rem = 32u;
+        if (rem == 0u) {
+            roar_zero_f32(j->sx + nt_l * 32u, 32u);
+            roar_zero_f32(j->inv_sx + nt_l * 32u, 32u);
+            continue;
+        }
+        HVX_Vector v_max = v_zero;
+        if (rem == 32u) {
+            for (uint32_t ic = 0u; ic < ROAR_CO_PW_HMX_SC; ic++) {
+                HVX_Vector vx = *(const HVX_UVector *)(const void *)(j->in_nchw + (size_t)ic * hw + p0);
+                v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vand_VV(vx, v_absmask));
+            }
+        } else {
+            HVX_VectorPred q_v = Q6_Q_vsetq_R((int32_t)(rem * 4u));
+            for (uint32_t ic = 0u; ic < ROAR_CO_PW_HMX_SC; ic++) {
+                HVX_Vector vx = Q6_V_vmux_QVV(
+                    q_v, *(const HVX_UVector *)(const void *)(j->in_nchw + (size_t)ic * hw + p0), v_zero);
+                v_max = Q6_Vw_vmax_VwVw(v_max, Q6_V_vand_VV(vx, v_absmask));
+            }
+        }
+        *((HVX_Vector *)(void *)max_bits) = v_max;
+        for (uint32_t l = 0u; l < rem; l++) {
+            float amax;
+            uint32_t b = max_bits[l];
+            __builtin_memcpy(&amax, &b, sizeof(amax));
+            roar_pow2_scale_for_max(amax, &j->sx[nt_l * 32u + l], &j->inv_sx[nt_l * 32u + l]);
+        }
+        for (uint32_t l = rem; l < 32u; l++) {
+            j->sx[nt_l * 32u + l] = 0.0f;
+            j->inv_sx[nt_l * 32u + l] = 0.0f;
+        }
+    }
+}
+
+static void roar_co_pw_hmx_pack_x_worker(
+    uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg) {
+    (void)tid; (void)n_threads;
+    const roar_co_pw_hmx_job_t *j = (const roar_co_pw_hmx_job_t *)arg;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t hw = j->hw;
+    uint32_t valid_hw = j->valid_hw;
+    const uint32_t nk = ROAR_CO_PW_HMX_NK;
+
+    for (uint32_t pair = start; pair < end; pair++) {
+        uint32_t nt_l = pair * 2u;
+        uint32_t p0 = (j->nt0 + nt_l) * 32u;
+        int has_t1 = (nt_l + 1u < j->nn_chunk);
+        uint32_t p1 = p0 + 32u;
+        HVX_Vector v_inv0 = *(const HVX_UVector *)(const void *)(j->inv_sx + nt_l * 32u);
+        HVX_Vector v_inv1 = has_t1 ? *(const HVX_UVector *)(const void *)(j->inv_sx + (nt_l + 1u) * 32u) : v_zero;
+        uint16_t *wgt0_base = j->x_tiles + (size_t)nt_l * nk * ROAR_HMX_TILE_ELMS;
+        uint16_t *wgt1_base = has_t1 ? (wgt0_base + (size_t)nk * ROAR_HMX_TILE_ELMS) : NULL;
+
+        if (has_t1 && p1 + 32u <= valid_hw) {
+            for (uint32_t kt = 0u; kt < nk; kt++) {
+                uint32_t k_base = kt * 32u;
+                HVX_Vector *dst0 = (HVX_Vector *)(void *)(wgt0_base + (size_t)kt * ROAR_HMX_TILE_ELMS);
+                HVX_Vector *dst1 = (HVX_Vector *)(void *)(wgt1_base + (size_t)kt * ROAR_HMX_TILE_ELMS);
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    const float *r0 = j->in_nchw + (size_t)(k_base + 2u * r) * hw + p0;
+                    const float *r1 = r0 + hw;
+                    HVX_Vector v0_hf = roar_hvx_qf32_to_f16(
+                        Q6_Vqf32_vmpy_VsfVsf(*(const HVX_UVector *)(const void *)(r0 +  0u), v_inv0),
+                        Q6_Vqf32_vmpy_VsfVsf(*(const HVX_UVector *)(const void *)(r0 + 32u), v_inv1));
+                    HVX_Vector v1_hf = roar_hvx_qf32_to_f16(
+                        Q6_Vqf32_vmpy_VsfVsf(*(const HVX_UVector *)(const void *)(r1 +  0u), v_inv0),
+                        Q6_Vqf32_vmpy_VsfVsf(*(const HVX_UVector *)(const void *)(r1 + 32u), v_inv1));
+                    HVX_VectorPair vp = Q6_W_vshuff_VVR(v1_hf, v0_hf, -2);
+                    dst0[r] = Q6_V_lo_W(vp);
+                    dst1[r] = Q6_V_hi_W(vp);
+                }
+            }
+        } else {
+            /* Caller guarantees (hw & 31u) == 0u so every HVX load stays inside VTCM row. */
+            HVX_VectorPred q0 = (p0 >= valid_hw) ? Q6_Q_vsetq_R(0)
+                : ((p0 + 32u <= valid_hw) ? Q6_Q_not_Q(Q6_Q_vsetq_R(0)) : Q6_Q_vsetq_R((int32_t)((valid_hw - p0) * 4u)));
+            HVX_VectorPred q1 = (!has_t1 || p1 >= valid_hw) ? Q6_Q_vsetq_R(0)
+                : ((p1 + 32u <= valid_hw) ? Q6_Q_not_Q(Q6_Q_vsetq_R(0)) : Q6_Q_vsetq_R((int32_t)((valid_hw - p1) * 4u)));
+            for (uint32_t kt = 0u; kt < nk; kt++) {
+                uint32_t k_base = kt * 32u;
+                HVX_Vector *dst0 = (HVX_Vector *)(void *)(wgt0_base + (size_t)kt * ROAR_HMX_TILE_ELMS);
+                HVX_Vector *dst1 = has_t1 ? (HVX_Vector *)(void *)(wgt1_base + (size_t)kt * ROAR_HMX_TILE_ELMS) : NULL;
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    const float *r0 = j->in_nchw + (size_t)(k_base + 2u * r) * hw;
+                    const float *r1 = r0 + hw;
+                    HVX_Vector x0_a = (p0 < valid_hw) ? Q6_V_vmux_QVV(q0, *(const HVX_UVector *)(const void *)(r0 + p0), v_zero) : v_zero;
+                    HVX_Vector x1_a = (p0 < valid_hw) ? Q6_V_vmux_QVV(q0, *(const HVX_UVector *)(const void *)(r1 + p0), v_zero) : v_zero;
+                    HVX_Vector x0_b = (has_t1 && p1 < valid_hw) ? Q6_V_vmux_QVV(q1, *(const HVX_UVector *)(const void *)(r0 + p1), v_zero) : v_zero;
+                    HVX_Vector x1_b = (has_t1 && p1 < valid_hw) ? Q6_V_vmux_QVV(q1, *(const HVX_UVector *)(const void *)(r1 + p1), v_zero) : v_zero;
+                    HVX_Vector v0_hf = roar_hvx_qf32_to_f16(
+                        Q6_Vqf32_vmpy_VsfVsf(x0_a, v_inv0),
+                        Q6_Vqf32_vmpy_VsfVsf(x0_b, v_inv1));
+                    HVX_Vector v1_hf = roar_hvx_qf32_to_f16(
+                        Q6_Vqf32_vmpy_VsfVsf(x1_a, v_inv0),
+                        Q6_Vqf32_vmpy_VsfVsf(x1_b, v_inv1));
+                    HVX_VectorPair vp = Q6_W_vshuff_VVR(v1_hf, v0_hf, -2);
+                    dst0[r] = Q6_V_lo_W(vp);
+                    if (dst1) dst1[r] = Q6_V_hi_W(vp);
+                }
+            }
+        }
+    }
+}
+
+static void roar_co_pw_hmx_unpack_worker(
+    uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg) {
+    (void)tid; (void)n_threads;
+    const roar_co_pw_hmx_job_t *j = (const roar_co_pw_hmx_job_t *)arg;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t hw = j->hw;
+    uint32_t valid_hw = j->valid_hw;
+    uint32_t nn_chunk = j->nn_chunk;
+
+    for (uint32_t mt = start; mt < end; mt++) {
+        uint32_t oc0 = mt * 32u;
+        const float *sw_mt = j->sw + oc0;
+        const float *b_mt = j->pw_b ? (j->pw_b + oc0) : NULL;
+        for (uint32_t nt_l = 0u; nt_l < nn_chunk; nt_l++) {
+            uint32_t p0 = (j->nt0 + nt_l) * 32u;
+            if (p0 >= hw) break;
+            const HVX_Vector *tile_vecs = (const HVX_Vector *)(const void *)(
+                j->o_tiles + ((size_t)mt * nn_chunk + nt_l) * ROAR_HMX_TILE_ELMS);
+            HVX_Vector v_sx = *(const HVX_UVector *)(const void *)(j->sx + nt_l * 32u);
+
+            if (p0 + 32u <= valid_hw) {
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[r]);
+                    uint32_t c0 = oc0 + 2u * r;
+                    uint32_t c1 = c0 + 1u;
+                    HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sx, roar_hvx_vsplat_f32(sw_mt[2u * r])));
+                    HVX_Vector v_s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sx, roar_hvx_vsplat_f32(sw_mt[2u * r + 1u])));
+                    HVX_Vector y0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                    HVX_Vector y1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), v_s1);
+                    if (b_mt) {
+                        y0 = Q6_Vqf32_vadd_Vqf32Vsf(y0, roar_hvx_vsplat_f32(b_mt[2u * r]));
+                        y1 = Q6_Vqf32_vadd_Vqf32Vsf(y1, roar_hvx_vsplat_f32(b_mt[2u * r + 1u]));
+                    }
+                    *((HVX_UVector *)(void *)(j->out_nchw + (size_t)c0 * hw + p0)) = roar_hvx_silu_sf(Q6_Vsf_equals_Vqf32(y0));
+                    *((HVX_UVector *)(void *)(j->out_nchw + (size_t)c1 * hw + p0)) = roar_hvx_silu_sf(Q6_Vsf_equals_Vqf32(y1));
+                }
+            } else if (p0 >= valid_hw) {
+                for (uint32_t c = oc0; c < oc0 + 32u; c++) {
+                    *((HVX_UVector *)(void *)(j->out_nchw + (size_t)c * hw + p0)) = v_zero;
+                }
+            } else {
+                HVX_VectorPred q_v = Q6_Q_vsetq_R((int32_t)((valid_hw - p0) * 4u));
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    HVX_VectorPair p_qf = roar_hvx_hmx_f16_to_qf32_pair(tile_vecs[r]);
+                    uint32_t c0 = oc0 + 2u * r;
+                    uint32_t c1 = c0 + 1u;
+                    HVX_Vector v_s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sx, roar_hvx_vsplat_f32(sw_mt[2u * r])));
+                    HVX_Vector v_s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sx, roar_hvx_vsplat_f32(sw_mt[2u * r + 1u])));
+                    HVX_Vector y0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p_qf)), v_s0);
+                    HVX_Vector y1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p_qf)), v_s1);
+                    if (b_mt) {
+                        y0 = Q6_Vqf32_vadd_Vqf32Vsf(y0, roar_hvx_vsplat_f32(b_mt[2u * r]));
+                        y1 = Q6_Vqf32_vadd_Vqf32Vsf(y1, roar_hvx_vsplat_f32(b_mt[2u * r + 1u]));
+                    }
+                    *((HVX_UVector *)(void *)(j->out_nchw + (size_t)c0 * hw + p0)) =
+                        Q6_V_vmux_QVV(q_v, roar_hvx_silu_sf(Q6_Vsf_equals_Vqf32(y0)), v_zero);
+                    *((HVX_UVector *)(void *)(j->out_nchw + (size_t)c1 * hw + p0)) =
+                        Q6_V_vmux_QVV(q_v, roar_hvx_silu_sf(Q6_Vsf_equals_Vqf32(y1)), v_zero);
+                }
+            }
+        }
+    }
+}
+
+static ROAR_NOINLINE void roar_co_pw_hmx_run(
+    const void     *bias_tile,
+    const uint16_t *w_tiles,
+    const float    *sw,
+    const float    *pw_b,
+    const float    *in_nchw,
+    float          *out_nchw,
+    uint16_t       *x_tiles,
+    uint16_t       *o_tiles,
+    uint32_t        t_lo,
+    uint32_t        t_len,
+    uint32_t        t_valid_out,
+    uint32_t        f_dim) {
+    uint32_t hw = t_len * f_dim;
+    if (hw == 0u) return;
+    uint32_t vr = (t_lo < t_valid_out) ? (t_valid_out - t_lo) : 0u;
+    if (vr > t_len) vr = t_len;
+    uint32_t valid_hw = vr * f_dim;
+    uint32_t nn_total = hw >> 5;
+    uint32_t nn_valid = (valid_hw + 31u) >> 5;
+
+    for (uint32_t nt0 = 0u; nt0 < nn_total; nt0 += ROAR_CO_PW_HMX_MAX_NT) {
+        uint32_t nn_chunk = nn_total - nt0;
+        if (nn_chunk > ROAR_CO_PW_HMX_MAX_NT) nn_chunk = ROAR_CO_PW_HMX_MAX_NT;
+
+        roar_co_pw_hmx_job_t j;
+        j.in_nchw  = in_nchw;
+        j.out_nchw = out_nchw;
+        j.pw_b     = pw_b;
+        j.sw       = sw;
+        j.sx       = g_co_pw_sx;
+        j.inv_sx   = g_co_pw_inv_sx;
+        j.x_tiles  = x_tiles;
+        j.o_tiles  = o_tiles;
+        j.hw       = hw;
+        j.valid_hw = valid_hw;
+        j.nt0      = nt0;
+        j.nn_chunk = nn_chunk;
+
+        if (nt0 < nn_valid) {
+            uint32_t valid_nt = nn_valid - nt0;
+            if (valid_nt > nn_chunk) valid_nt = nn_chunk;
+            if (valid_nt >= 2u) {
+                roar_parallel_for(valid_nt, roar_co_pw_hmx_scale_x_worker, &j);
+            } else {
+                roar_co_pw_hmx_scale_x_worker(0u, 1u, 0u, valid_nt, &j);
+            }
+            uint32_t n_pairs = (valid_nt + 1u) >> 1;
+            if (n_pairs >= 2u) {
+                roar_parallel_for(n_pairs, roar_co_pw_hmx_pack_x_worker, &j);
+            } else {
+                roar_co_pw_hmx_pack_x_worker(0u, 1u, 0u, n_pairs, &j);
+            }
+            uint16_t *last_out = NULL;
+            for (uint32_t mt = 0u; mt < ROAR_CO_PW_HMX_NM; mt++) {
+                const uint16_t *act_mt = w_tiles + (size_t)mt * ROAR_CO_PW_HMX_NK * ROAR_HMX_TILE_ELMS;
+                for (uint32_t nt_l = 0u; nt_l < valid_nt; nt_l++) {
+                    const uint16_t *wgt_nt = x_tiles + (size_t)nt_l * ROAR_CO_PW_HMX_NK * ROAR_HMX_TILE_ELMS;
+                    uint16_t *out_mn = o_tiles + ((size_t)mt * nn_chunk + nt_l) * ROAR_HMX_TILE_ELMS;
+                    roar_hmx_matmul_tile_f16_nowait(bias_tile, act_mt, wgt_nt, out_mn, ROAR_CO_PW_HMX_NK);
+                    last_out = out_mn;
+                }
+            }
+            if (last_out) {
+                roar_hmx_wait_tile(last_out);
+            }
+        }
+        roar_parallel_for(ROAR_CO_PW_HMX_NM, roar_co_pw_hmx_unpack_worker, &j);
+    }
+}
+#endif /* ROAR_HVX_HELPERS_DEFINED && ROAR_DSP_HMX_F16_INC */
+
 static ROAR_NOINLINE int32_t roar_cohere_stem_f32(
     const RoarCohereModelDesc *m,
     const float *mel,
@@ -1333,9 +1630,40 @@ static ROAR_NOINLINE int32_t roar_cohere_stem_f32(
     uint32_t flat_dim = sc * f_final;
     if (tv_final > m->max_enc_frames) return -3;
 
-    /* Determine VTCM_HMX_POOL scratch base (reserve first 4096 B for HMX bias tile + vscatter alignment!) */
+    /* Enable batched FP16 HMX pointwise conv (256x256, zero-transpose) when supported. */
+    int use_hmx_pw = 0;
     uint32_t vtcm_total = roar_vtcm_bytes();
-    uint32_t stem_off = ROAR_HMX_POOL_OFFSET + 4096u;
+#if defined(ROAR_HVX_HELPERS_DEFINED) && defined(ROAR_DSP_HMX_F16_INC)
+    const void *pw_bias_tile = NULL;
+    uint16_t *pw_w_tiles[2] = { NULL, NULL };
+    uint16_t *pw_x_tiles = NULL;
+    uint16_t *pw_o_tiles = NULL;
+    if (allow_hmx && roar_hmx_is_ready() &&
+        sc == ROAR_CO_PW_HMX_SC && n_st == 3u &&
+        vtcm_total >= ROAR_HMX_POOL_OFFSET + ROAR_CO_PW_HMX_RESERVE) {
+        uint8_t *hmx_pool = roar_vtcm_ptr(ROAR_HMX_POOL_OFFSET);
+        if (hmx_pool) {
+            pw_bias_tile = hmx_pool;
+            pw_w_tiles[0] = (uint16_t *)(void *)(hmx_pool + ROAR_CO_PW_HMX_W0_OFF);
+            pw_w_tiles[1] = (uint16_t *)(void *)(hmx_pool + ROAR_CO_PW_HMX_W1_OFF);
+            pw_x_tiles = (uint16_t *)(void *)(hmx_pool + ROAR_CO_PW_HMX_X_OFF);
+            pw_o_tiles = (uint16_t *)(void *)(hmx_pool + ROAR_CO_PW_HMX_O_OFF);
+            for (uint32_t i = 0u; i < 2u; i++) {
+                const float *pww = roar_vec_f32_ptr(m, &m->pw_w[i]);
+                if (!pww) return -6;
+                roar_hmx_compute_act_scales(
+                    pww, ROAR_CO_PW_HMX_SC, ROAR_CO_PW_HMX_SC, g_co_pw_sw[i], g_co_pw_inv_sw[i]);
+                roar_hmx_pack_act_f32_to_tiles(
+                    pww, ROAR_CO_PW_HMX_SC, ROAR_CO_PW_HMX_SC, ROAR_CO_PW_HMX_SC,
+                    0u, ROAR_CO_PW_HMX_SC, pw_w_tiles[i], g_co_pw_inv_sw[i]);
+            }
+            use_hmx_pw = 1;
+        }
+    }
+#endif
+
+    /* Determine VTCM_HMX_POOL scratch base (reserve bias tile or 1 MiB PW HMX arena!) */
+    uint32_t stem_off = ROAR_HMX_POOL_OFFSET + (use_hmx_pw ? (1024u * 1024u) : 4096u);
     uint32_t pool_off = (vtcm_total > stem_off) ? stem_off : 0u;
     uint32_t pool_bytes = (vtcm_total > pool_off) ? (vtcm_total - pool_off) : 0u;
     uint8_t *pool_base = pool_bytes ? roar_vtcm_ptr(pool_off) : NULL;
@@ -1474,6 +1802,15 @@ static ROAR_NOINLINE int32_t roar_cohere_stem_f32(
             dw.pad = pad;
             roar_parallel_for(sc, roar_stem_dw_worker, &dw);
 
+#if defined(ROAR_HVX_HELPERS_DEFINED) && defined(ROAR_DSP_HMX_F16_INC)
+            if (use_hmx_pw && ((out_len * f_dim[s]) & 31u) == 0u) {
+                roar_co_pw_hmx_run(
+                    pw_bias_tile, pw_w_tiles[st], g_co_pw_sw[st], pw_b,
+                    sub_b, sub_a, pw_x_tiles, pw_o_tiles,
+                    lo[s], out_len, t_valid[s], f_dim[s]);
+                continue;
+            }
+#endif
             roar_stem_pw_arg_t pw;
             pw.in_nchw = sub_b;
             pw.pw_w = pw_w;

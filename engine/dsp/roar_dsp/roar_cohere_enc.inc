@@ -98,7 +98,7 @@ static int32_t roar_op_cohere_encode(
 
     int hmx_ready = roar_hmx_is_ready();
     int allow_hmx = roar_hmx_mode_from_enc_flags(hmx_ready, in->flags);
-    int allow_hmx_attn = (allow_hmx != ROAR_HMX_MODE_OFF && roar_hmx_attn_enabled()) ? 1 : 0;
+    int allow_hmx_attn = (allow_hmx && roar_hmx_attn_enabled()) ? 1 : 0;
     int use_udma = roar_udma_is_ready() ? 1 : 0;
 
     uint32_t d_enc = m->enc_d_model;
@@ -126,28 +126,57 @@ static int32_t roar_op_cohere_encode(
     roar_enc_maybe_dump_f32(in, out, s.enc_x, t_valid * d_enc);
 
     /* 2. Precompute encoder NeoX RoPE tables once for all blocks */
+    uint64_t tk_qkv = 0u, tk_attn = 0u, tk_conv = 0u, tk_ffn = 0u, tk_norm = 0u, tk_other = 0u;
+    uint64_t ts0 = roar_qtimer_now();
     roar_fill_rope_tables_f32(m->enc_rope_theta, hd_enc, 0u, t_valid, s.rope_cos, s.rope_sin);
+    tk_other += roar_qtimer_now() - ts0;
 
     /* 3. Conformer blocks */
     for (uint32_t il = 0u; il < m->enc_n_layers; il++) {
         const RoarCohereEncLayerDesc *b = &m->enc_layers[il];
 
         /* 3a. Half-step SwiGLU FF1 */
+        uint64_t ta = roar_qtimer_now();
         roar_rms_norm_rows_f32(s.enc_x, roar_vec_f32_ptr(m, &b->norm_ff1),
                                eps_enc, t_valid, d_enc, s.enc_h);
+        uint64_t tb = roar_qtimer_now();
+        tk_norm += tb - ta;
         roar_enc_swiglu_chunked_f32(
             m, &b->ff1_gate_w, &b->ff1_gate_b,
             &b->ff1_up_w, &b->ff1_up_b,
             &b->ff1_down_w, &b->ff1_down_b,
             s.enc_h, t_valid, s.enc_proj, s.enc_ff_scratch, allow_hmx, use_udma);
         roar_add_scaled_inplace_f32(s.enc_x, s.enc_proj, m->enc_ffn_scale, t_valid * d_enc);
+        uint64_t tc = roar_qtimer_now();
+        tk_ffn += tc - tb;
 
         /* 3b. Bidirectional RoPE + QK-Norm MHSA */
         roar_rms_norm_rows_f32(s.enc_x, roar_vec_f32_ptr(m, &b->norm_attn),
                                eps_enc, t_valid, d_enc, s.enc_h);
-        roar_mat_linear_f32(m, &b->attn_q_w, NULL, s.enc_h, t_valid, s.enc_q, allow_hmx, use_udma);
-        roar_mat_linear_f32(m, &b->attn_k_w, NULL, s.enc_h, t_valid, s.enc_k, allow_hmx, use_udma);
-        roar_mat_linear_f32(m, &b->attn_v_w, NULL, s.enc_h, t_valid, s.enc_v, allow_hmx, use_udma);
+        ta = roar_qtimer_now();
+        tk_norm += ta - tc;
+        int f16_qkv_ok = 0;
+#ifdef ROAR_DSP_HMX_F16_INC
+        if (allow_hmx &&
+            b->attn_q_w.dtype == ROAR_DTYPE_Q8_0 &&
+            b->attn_k_w.dtype == ROAR_DTYPE_Q8_0 &&
+            b->attn_v_w.dtype == ROAR_DTYPE_Q8_0) {
+            roar_f16_q8_proj_t qkv_f16[3] = {
+                { &b->attn_q_w, NULL, s.enc_q },
+                { &b->attn_k_w, NULL, s.enc_k },
+                { &b->attn_v_w, NULL, s.enc_v },
+            };
+            f16_qkv_ok = roar_hmx_q8_multi_gemm_f16(
+                m->slab_va, m->n_slabs, s.enc_h, d_enc, t_valid, qkv_f16, 3u);
+        }
+#endif
+        if (!f16_qkv_ok) {
+            roar_mat_linear_f32(m, &b->attn_q_w, NULL, s.enc_h, t_valid, s.enc_q, allow_hmx, use_udma);
+            roar_mat_linear_f32(m, &b->attn_k_w, NULL, s.enc_h, t_valid, s.enc_k, allow_hmx, use_udma);
+            roar_mat_linear_f32(m, &b->attn_v_w, NULL, s.enc_h, t_valid, s.enc_v, allow_hmx, use_udma);
+        }
+        tb = roar_qtimer_now();
+        tk_qkv += tb - ta;
 
         roar_rms_norm_heads_inplace_f32(s.enc_q, roar_vec_f32_ptr(m, &b->attn_q_norm),
                                         eps_enc, t_valid, nh_enc, hd_enc);
@@ -160,13 +189,19 @@ static int32_t roar_op_cohere_encode(
 
         roar_enc_bidir_attn_f32(s.enc_q, s.enc_k, s.enc_v,
                                 t_valid, nh_enc, hd_enc, s.enc_attn_out, allow_hmx_attn);
+        tc = roar_qtimer_now();
+        tk_attn += tc - tb;
         roar_mat_linear_f32(m, &b->attn_out_w, &b->attn_out_b,
                             s.enc_attn_out, t_valid, s.enc_proj, allow_hmx, use_udma);
         roar_add_scaled_inplace_f32(s.enc_x, s.enc_proj, 1.0f, t_valid * d_enc);
+        ta = roar_qtimer_now();
+        tk_qkv += ta - tc;
 
         /* 3c. Conformer Conv Module: PW1 -> GLU -> DW Conv1d + folded BN + SiLU -> PW2 */
         roar_rms_norm_rows_f32(s.enc_x, roar_vec_f32_ptr(m, &b->norm_conv),
                                eps_enc, t_valid, d_enc, s.enc_h);
+        tb = roar_qtimer_now();
+        tk_norm += tb - ta;
         roar_mat_linear_f32(m, &b->conv_pw1_w, &b->conv_pw1_b,
                             s.enc_h, t_valid, s.enc_conv_pw1, allow_hmx, use_udma);
         roar_glu_rows_f32(s.enc_conv_pw1, t_valid, d_enc, s.enc_conv_glu);
@@ -180,26 +215,42 @@ static int32_t roar_op_cohere_encode(
         roar_mat_linear_f32(m, &b->conv_pw2_w, &b->conv_pw2_b,
                             s.enc_conv_dw, t_valid, s.enc_proj, allow_hmx, use_udma);
         roar_add_scaled_inplace_f32(s.enc_x, s.enc_proj, 1.0f, t_valid * d_enc);
+        tc = roar_qtimer_now();
+        tk_conv += tc - tb;
 
         /* 3d. Half-step SwiGLU FF2 */
         roar_rms_norm_rows_f32(s.enc_x, roar_vec_f32_ptr(m, &b->norm_ff2),
                                eps_enc, t_valid, d_enc, s.enc_h);
+        ta = roar_qtimer_now();
+        tk_norm += ta - tc;
         roar_enc_swiglu_chunked_f32(
             m, &b->ff2_gate_w, &b->ff2_gate_b,
             &b->ff2_up_w, &b->ff2_up_b,
             &b->ff2_down_w, &b->ff2_down_b,
             s.enc_h, t_valid, s.enc_proj, s.enc_ff_scratch, allow_hmx, use_udma);
         roar_add_scaled_inplace_f32(s.enc_x, s.enc_proj, m->enc_ffn_scale, t_valid * d_enc);
+        tb = roar_qtimer_now();
+        tk_ffn += tb - ta;
 
         roar_enc_maybe_dump_f32(in, out, s.enc_x, t_valid * d_enc);
     }
 
     /* 4. Final norm + encoder->decoder projection (no bias) */
+    uint64_t tf0 = roar_qtimer_now();
     roar_rms_norm_rows_f32(s.enc_x, roar_vec_f32_ptr(m, &m->enc_final_norm),
                            eps_enc, t_valid, d_enc, s.enc_h);
+    uint64_t tf1 = roar_qtimer_now();
+    tk_norm += tf1 - tf0;
     roar_mat_linear_f32(m, &m->enc_dec_proj, NULL, s.enc_h, t_valid, s.enc_dec, allow_hmx, use_udma);
     uint64_t t2 = roar_qtimer_now();
+    tk_other += t2 - tf1;
     out->enc_us = roar_qtimer_us(t2 - t1);
+    out->qkv_us = roar_qtimer_us(tk_qkv);
+    out->attn_us = roar_qtimer_us(tk_attn);
+    out->conv_us = roar_qtimer_us(tk_conv);
+    out->ffn_us = roar_qtimer_us(tk_ffn);
+    out->norm_us = roar_qtimer_us(tk_norm);
+    out->other_us = roar_qtimer_us(tk_other);
 
     roar_enc_maybe_dump_f32(in, out, s.enc_dec, t_valid * d_dec);
 
@@ -210,12 +261,26 @@ static int32_t roar_op_cohere_encode(
         uint16_t *ck_l = s.cross_k + (size_t)l * cross_layer_elems;
         uint16_t *cv_l = s.cross_v + (size_t)l * cross_layer_elems;
 
-        roar_mat_linear_f32(m, &db->cross_k_w, NULL, s.enc_dec, t_valid, s.enc_k, allow_hmx, use_udma);
+        int f16_kv_ok = 0;
+#ifdef ROAR_DSP_HMX_F16_INC
+        if (allow_hmx &&
+            db->cross_k_w.dtype == ROAR_DTYPE_Q8_0 &&
+            db->cross_v_w.dtype == ROAR_DTYPE_Q8_0) {
+            roar_f16_q8_proj_t kv_f16[2] = {
+                { &db->cross_k_w, NULL, s.enc_k },
+                { &db->cross_v_w, NULL, s.enc_v },
+            };
+            f16_kv_ok = roar_hmx_q8_multi_gemm_f16(
+                m->slab_va, m->n_slabs, s.enc_dec, d_dec, t_valid, kv_f16, 2u);
+        }
+#endif
+        if (!f16_kv_ok) {
+            roar_mat_linear_f32(m, &db->cross_k_w, NULL, s.enc_dec, t_valid, s.enc_k, allow_hmx, use_udma);
+            roar_mat_linear_f32(m, &db->cross_v_w, NULL, s.enc_dec, t_valid, s.enc_v, allow_hmx, use_udma);
+        }
         roar_rms_norm_heads_inplace_f32(s.enc_k, roar_vec_f32_ptr(m, &db->cross_k_norm),
                                         eps_dec, t_valid, nh_dec, hd_dec);
         roar_dec_kv_store_f16(s.enc_k, ck_l, nh_dec, hd_dec, m->max_enc_frames, 0u, t_valid);
-
-        roar_mat_linear_f32(m, &db->cross_v_w, NULL, s.enc_dec, t_valid, s.enc_v, allow_hmx, use_udma);
         roar_dec_kv_store_f16(s.enc_v, cv_l, nh_dec, hd_dec, m->max_enc_frames, 0u, t_valid);
     }
     uint64_t t3 = roar_qtimer_now();

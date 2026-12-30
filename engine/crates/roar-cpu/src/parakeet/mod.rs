@@ -300,7 +300,7 @@ mod tests {
     use super::decoder::{lstm_layer_step, tdt_advance};
     use super::encoder::{fill_rel_pos_emb, layer_norm_rows, rel_shift_2d};
     use super::longform::{next_cut, pauses_from_speech, speech_regions, LongformParams};
-    use super::weights::{fold_batch_norm, linear_f16_fast, LstmLayerWeights};
+    use super::weights::{fold_batch_norm, linear_f16_fast, LstmLayerWeights, OwnedLinear};
     use super::{is_lang_tag_piece, normalize_transcript_whitespace};
     use crate::pool::CpuPool;
     use roar_core::gguf::quant::{f16_to_f32, f32_to_f16};
@@ -396,9 +396,11 @@ mod tests {
     fn lstm_cell_step_matches_formula() {
         let pool = CpuPool::new(1);
         let h = 2usize;
+        let wx = vec![0.1f32; 4 * h * h];
+        let wh = vec![-0.05f32; 4 * h * h];
         let lw = LstmLayerWeights {
-            wx: vec![0.1f32; 4 * h * h],
-            wh: vec![-0.05f32; 4 * h * h],
+            wx: OwnedLinear::from_f32(wx.clone(), h, 4 * h),
+            wh: OwnedLinear::from_f32(wh.clone(), h, 4 * h),
             b: vec![0.2, -0.1, 0.3, 0.0, 0.4, 0.5, -0.2, 0.1],
         };
         let x = [0.5f32, -0.3];
@@ -416,7 +418,7 @@ mod tests {
                 let r = g * h + k;
                 let mut s = lw.b[r];
                 for j in 0..h {
-                    s += lw.wx[r * h + j] * x[j] + lw.wh[r * h + j] * ph[j];
+                    s += wx[r * h + j] * x[j] + wh[r * h + j] * ph[j];
                 }
                 s
             };
