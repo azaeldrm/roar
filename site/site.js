@@ -1,12 +1,37 @@
-// Theme, motion, demo, tabs and copy buttons.
+// Theme, motion, tabs and copy buttons on every page, then the homepage demo.
 (() => {
-  const d = document.documentElement.dataset, $ = (s) => [...document.querySelectorAll(s)], put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const d = document.documentElement.dataset, $ = (s, e = document) => [...e.querySelectorAll(s)], put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
   const tb = $("[data-theme-btn]")[0], mb = $("button[data-motion]")[0];
   const paint = () => { const dark = d.theme !== "vellum"; tb.setAttribute("aria-label", dark ? "Use the light theme" : "Use the dark theme"); mb.setAttribute("aria-label", d.motion === "on" ? "Turn motion off" : "Turn motion on"); mb.title = mb.getAttribute("aria-label"); mb.style.opacity = d.motion === "on" ? 1 : .6; };
   tb.onclick = () => { RoarArt.turn(document.documentElement, d.theme === "vellum" ? "hearth" : "vellum"); put("roar-theme", d.theme); paint(); };
   mb.onclick = () => { d.motion = d.motion === "on" ? "off" : "on"; put("roar-motion", d.motion); paint(); };
   paint();
-  addEventListener("click", (e) => { const t = e.target.closest(".seg button"); if (!t) return; t.closest(".bench").classList.toggle("show-acc", t.dataset.v === "accuracy"); t.parentNode.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === t)); });
+  // tabs: each tablist drives only its own panels
+  const pick = (t) => $("[role=tab]", t.closest("[role=tablist]")).forEach((x) => { const on = x === t; x.classList.toggle("on", on); x.setAttribute("aria-selected", on); x.tabIndex = on ? 0 : -1; document.getElementById(x.getAttribute("aria-controls")).hidden = !on; });
+  // on setup.html the address follows the tab, so #kotlin opens the Kotlin guide
+  const guide = document.getElementById("setup"), choose = (t) => { pick(t); if (guide) history.replaceState(null, "", "#" + t.id.slice(4)); };
+  $("[role=tablist]").forEach((l) => { const all = $("[role=tab]", l); all.forEach((t, i) => { t.onclick = () => choose(t); t.onkeydown = (e) => { const n = { ArrowRight: (i + 1) % all.length, ArrowLeft: (i - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key]; if (n !== undefined) { e.preventDefault(); choose(all[n]); all[n].focus(); } }; }); });
+  if (guide) { const open = () => { const t = document.getElementById("tab-" + location.hash.slice(1)); if (t) pick(t); }; addEventListener("hashchange", open); open(); }
+  const copy = async (s) => { try { await navigator.clipboard.writeText(s); return true; } catch { const t = document.createElement("textarea"); t.value = s; t.style.cssText = "position:fixed;top:0;opacity:0"; document.body.append(t); t.select(); const ok = document.execCommand("copy"); t.remove(); return ok; } };
+  $("[data-copy]").forEach((b) => (b.onclick = async () => { b.textContent = (await copy(b.previousElementSibling.textContent)) ? "Copied" : "Select it"; setTimeout(() => (b.textContent = "Copy"), 1600); }));
+  if (!$(".stage")[0]) return; // the rest is the homepage
+  // speed chart: the switch scales each bar to its own model or to the slowest of all
+  const bench = $(".bench")[0], strips = $(".strip", bench);
+  // each label ends under its tick, then moves just enough to stay in the strip and clear of its neighbour
+  const place = () => strips.forEach((s) => {
+    const W = s.clientWidth, k = bench.classList.contains("shared") ? +getComputedStyle(s.firstElementChild).getPropertyValue("--s") : 1, t = [...s.lastElementChild.children].map((el) => ({ el, w: el.offsetWidth, x: el.dataset.at * k * W, flow: el.offsetLeft - s.lastElementChild.offsetLeft }));
+    t.forEach((o, i) => (o.l = Math.max(0, o.x - o.w, i ? t[i - 1].l + t[i - 1].w + 12 : 0)));
+    let end = W; for (const o of [...t].reverse()) { o.l = Math.max(0, Math.min(o.l, end - o.w)); end = o.l - 12; }
+    t.forEach((o) => (o.el.style.transform = `translateX(${Math.round(o.l - o.flow)}px)`));
+  });
+  const scale = $(".seg button", bench); scale.forEach((t) => (t.onclick = () => { bench.classList.toggle("shared", t.dataset.v === "shared"); scale.forEach((x) => x.setAttribute("aria-pressed", x === t)); place(); }));
+  new ResizeObserver(place).observe(bench); document.fonts.ready.then(place);
+  // bars fill in steps, fastest model first, the first time they come into view
+  if (d.motion === "on" && !matchMedia("(prefers-reduced-motion: reduce)").matches && bench.getBoundingClientRect().top > innerHeight) {
+    $("li.row", bench).forEach((r, i) => r.style.setProperty("--i", i)); bench.classList.add("armed");
+    const fill = () => { bench.classList.replace("armed", "filled"); io.disconnect(); }, io = new IntersectionObserver(([e]) => e.isIntersecting && fill(), { rootMargin: "0px 0px -30% 0px" });
+    io.observe(bench); mb.addEventListener("click", () => { bench.classList.remove("armed", "filled"); io.disconnect(); });
+  }
   // demo: four connected steps driven on a crisp 100 ms stepped clock
   const bt = $("[data-step]"), pn = $(".stage > div");
   const TICKS = 45, reduced = () => d.motion !== "on" || matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -14,7 +39,11 @@
   // Step 0: scrolling speech envelope (phrase 1 -> natural pause -> phrase 2), continuous monotonic scroll
   const ENV = [22, 54, 78, 66, 38, 62, 88, 94, 72, 48, 30, 58, 84, 76, 44, 68, 90, 74, 52, 34, 12, 9, 8, 8, 9, 11, 28, 64, 82, 58, 42, 76, 92, 86, 62, 46, 70, 88, 78, 56, 38, 60, 72, 48, 24, 12, 9, 8];
   const lbars = $(".lwave i"), lroar = $(".lroar")[0], lsegs = $(".lvlseg i"), llvl = $("[data-lvl]")[0], lfr = $("[data-frame]")[0];
+  // live text: words two back from the newest are locked, the rest may still change
+  const LIVE = "Check the Traefik route on my-host, then open the logs".split(" "), ltext = $("[data-ltext]")[0];
   const draw0 = (k, still) => {
+    const n = still ? 6 : Math.min(LIVE.length, Math.max(0, Math.floor((k - 3) / 3.6))), lock = !still && k > 41 ? n : Math.max(0, n - 2);
+    if (ltext) { ltext.textContent = LIVE.slice(0, lock).join(" ") + (lock ? " " : ""); const g = document.createElement("i"); g.textContent = LIVE.slice(lock, n).join(" "); if (n > lock) ltext.append(g); }
     const off = still ? 0 : ltick;
     let last = 74;
     lbars.forEach((b, i) => { const h = ENV[(i + off) % ENV.length]; b.style.setProperty("--h", h); b.classList.toggle("quiet", h < 16); if (i === lbars.length - 1) last = h; });
@@ -45,27 +74,26 @@
       p2.className = "hcard live"; p2s.textContent = "Recording"; p2t.textContent = "Still capturing live audio…"; p2b.style.width = Math.min(100, Math.round(((t - 21) / 21) * 100)) + "%";
     }
   };
-  // Step 2: piece 1 flows through prep -> Hexagon NPU encode -> Vulkan GPU decode (one active chip at a time)
+  // Step 2: piece 1 runs wholly on Hexagon NPU (encode -> decode), Vulkan/CPU standby fallback
   const rnpu = $('[data-rt="npu"]')[0], rgpu = $('[data-rt="gpu"]')[0], rsn = $('[data-rts="npu"]')[0], rsg = $('[data-rts="gpu"]')[0];
   const ptot = $("[data-ptot]")[0], pphase = $("[data-pphase]")[0];
-  const sprep = $(".ps.prep i")[0], snpu = $(".ps.npu i")[0], sgpu = $(".ps.gpu i")[0];
+  const sprep = $(".ps.prep i")[0], [senc, sdec] = $(".ps.npu i");
   const draw2 = (k, still) => {
     const t = still ? 40 : k;
-    const p = Math.max(0, Math.min(1, t / 5));
-    const n = Math.max(0, Math.min(1, (t - 5) / 13));
-    const g = Math.max(0, Math.min(1, (t - 18) / 16));
+    const p = Math.max(0, Math.min(1, t / 4));
+    const e = Math.max(0, Math.min(1, (t - 4) / 18));
+    const d = Math.max(0, Math.min(1, (t - 22) / 12));
     sprep.style.width = Math.round(p * 100) + "%";
-    snpu.style.width = Math.round(n * 100) + "%";
-    sgpu.style.width = Math.round(g * 100) + "%";
-    ptot.textContent = Math.round(p * 43 + n * 134 + g * 185) + " ms";
-    const inNpu = !still && t >= 5 && t < 18, doneNpu = still || t >= 18;
-    const inGpu = !still && t >= 18 && t < 34, doneGpu = still || t >= 34;
-    rnpu.className = "rcard npu" + (inNpu ? " hot" : doneNpu ? " done" : "");
-    rgpu.className = "rcard gpu" + (inGpu ? " hot" : doneGpu ? " done" : "");
-    rsn.textContent = inNpu ? "Encoding…" : doneNpu ? "Encoded · 134 ms" : "Up next";
-    rsg.textContent = inGpu ? "Decoding…" : doneGpu ? "Decoded · 185 ms" : "Up next";
-    pphase.className = "pphase" + (doneGpu ? " done" : "");
-    pphase.textContent = doneGpu ? "Done" : inGpu ? "Decoding on Vulkan" : inNpu ? "Encoding on NPU" : "Preparing audio";
+    senc.style.width = Math.round(e * 100) + "%";
+    sdec.style.width = Math.round(d * 100) + "%";
+    ptot.textContent = Math.round(p * 10 + e * 120 + d * 122) + " ms";
+    const enc = !still && t >= 4 && t < 22, dec = !still && t >= 22 && t < 34, done = still || t >= 34;
+    rnpu.className = "rcard npu" + (done ? " done" : enc || dec ? " hot" : "");
+    rgpu.className = "rcard gpu";
+    rsn.textContent = enc ? "Encoding…" : dec ? "Decoding…" : done ? "100% on NPU" : "Up next";
+    rsg.textContent = "Fallback";
+    pphase.className = "pphase" + (done ? " done" : "");
+    pphase.textContent = done ? "Done" : dec ? "Decoding on NPU" : enc ? "Encoding on NPU" : "Preparing audio";
   };
   // Step 3: hints morph the single sentence in place, with struck-through raw words above each fix
   const hchips = $(".hchip"), toks = $(".tok"), spstat = $("[data-spstat]")[0];
@@ -109,8 +137,4 @@
     if (tick >= TICKS) { if (!mine && !hover) show((at + 1) % 4); else { tick = 0; paintStep(); } return; }
     paintStep();
   }, 100);
-  const tabs = $("[role=tab]"), pick = (t) => tabs.forEach((x) => { const on = x === t; x.classList.toggle("on", on); x.setAttribute("aria-selected", on); x.tabIndex = on ? 0 : -1; document.getElementById(x.getAttribute("aria-controls")).hidden = !on; });
-  tabs.forEach((t, i) => { t.onclick = () => pick(t); t.onkeydown = (e) => { const idx = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i - 1 + tabs.length) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key]; if (idx !== undefined) { e.preventDefault(); const n = tabs[idx]; pick(n); n.focus(); } }; });
-  const copy = async (s) => { try { await navigator.clipboard.writeText(s); return true; } catch { const t = document.createElement("textarea"); t.value = s; t.style.cssText = "position:fixed;top:0;opacity:0"; document.body.append(t); t.select(); const ok = document.execCommand("copy"); t.remove(); return ok; } };
-  $("[data-copy]").forEach((b) => (b.onclick = async () => { b.textContent = (await copy(b.previousElementSibling.textContent)) ? "Copied" : "Select it"; setTimeout(() => (b.textContent = "Copy"), 1600); }));
 })();

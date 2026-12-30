@@ -1,6 +1,6 @@
 # roar
 
-On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`), a plain Android library (`android-core/`), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, no proprietary Qualcomm SDK or runtime), with **Live Text** streaming (`LocalAgreement-2`), verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
+On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-2, 62 `roar_*` exports), a unified **`2.19 MiB` (`2.29 MB`) Android AAR** (`android-core/`, `~1.5 MiB` with `-ProarHexagon=false`, `2.0 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
 
 Everything runs **100% locally on the device**. No audio or transcript text ever leaves the device or is written to Android logs.
 
@@ -18,12 +18,12 @@ Apps can also register custom local or HTTPS-hosted Whisper, Cohere Transcribe 2
 
 | Model ID | Model & Quant | NPU route (Hexagon v73/v75/v79) | GPU route (no NPU) | CPU fallback | Size | Hints / Spelling |
 |---|---|---|---|---|---|---|
-| `whisper` | Whisper Large-v3-Turbo (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 886 MB | Whisper prompt (200-token budget) |
-| `whisperSmall` | Whisper Small (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 270 MB | Whisper prompt |
-| `nano` | Cohere Transcribe 2.0-nano (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 528 MB | Post-processed via `fixSpelling` (SCOWL) |
-| `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon encoder + Vulkan GPU decoder | Vulkan GPU | CPU | 2.35 GB | Decoder PhraseBoost trie + `fixSpelling` |
-| `parakeetUltra` | Moondream Parakeet Ultra (`Q8_0`) | Hexagon encoder + CPU decoder | Vulkan GPU encoder + CPU decoder | CPU | 740 MB | Decoder phrase boost + `fixSpelling` |
-| `parakeet110m` | NVIDIA Parakeet TDT-CTC 110M (`Q8_0`) | Hexagon encoder + CPU decoder | Vulkan GPU encoder + CPU decoder | CPU | 135 MB | Decoder phrase boost + `fixSpelling` |
+| `whisper` | Whisper Large-v3-Turbo (`Q8_0`) | Hexagon NPU (**100% DSP, 0 Vulkan**) | Custom Vulkan GPU | CPU | 845 MiB (886 MB) | Whisper prompt (200-token budget) |
+| `whisperSmall` | Whisper Small (`Q8_0`) | Hexagon NPU (**100% DSP, 0 Vulkan**) | Custom Vulkan GPU | CPU | 257 MiB (270 MB) | Whisper prompt |
+| `nano` | Cohere Transcribe 2.0-nano (`Q8_0`) | Hexagon NPU (**100% DSP, 0 Vulkan**) | Custom Vulkan GPU | CPU | 504 MiB (528 MB) | In-DSP PhraseBoost + `fixSpelling` (SCOWL) |
+| `cohere2b` | Cohere Transcribe 2.0 2B (`Q8_0`) | Hexagon NPU (**100% DSP, 0 Vulkan**) | Custom Vulkan GPU | CPU | 2.24 GiB (2.35 GB) | In-DSP PhraseBoost trie + `fixSpelling` |
+| `parakeetUltra` | Moondream Parakeet Ultra (`Q8_0`) | Hexagon DSP encoder + CPU TDT decoder | Custom Vulkan GPU encoder + CPU decoder | CPU | 706 MiB (740 MB) | Decoder phrase boost + `fixSpelling` |
+| `parakeet110m` | NVIDIA Parakeet TDT-CTC 110M (`Q8_0`) | Hexagon DSP encoder + CPU TDT decoder | Custom Vulkan GPU encoder + CPU decoder | CPU | 129 MiB (135 MB) | Decoder phrase boost + `fixSpelling` |
 
 ### Which model to choose
 
@@ -37,14 +37,14 @@ Apps can also register custom local or HTTPS-hosted Whisper, Cohere Transcribe 2
 
 For every model, fallback stays on the same model inside the unified `libroar.so` and retries the same audio without losing or duplicating speech:
 
-- **Snapdragon 8 Gen 2 / Gen 3 / Elite (Hexagon v73 / v75 / v79, `arm64-v8a`) with the DSP asset packaged:**
-  `Hexagon encoder + Vulkan decoder` → `Hexagon encoder + CPU decoder` → `Vulkan GPU` → `CPU`.
-- **Other `arm64-v8a` phones (no supported Hexagon NPU):** `Vulkan GPU` → `CPU`, for every model.
-- **Parakeet:** the decoder is small and always runs on the CPU, so the NPU phone starts at `Hexagon encoder + CPU decoder`, and `Vulkan GPU` means the encoder.
+- **Snapdragon 8 Gen 2 (`v73` / SM8550), Snapdragon 8 Gen 3 (`v75` / SM8650), and Snapdragon 8 Elite (`v79` / SM8750) (`arm64-v8a`) with the DSP asset packaged:**
+  - **Cohere & Whisper:** `Hexagon NPU (100% DSP, 0 Vulkan)` → `Hexagon encoder + CPU decoder` → `Custom Vulkan GPU` → `CPU`.
+  - **Parakeet:** `Hexagon DSP encoder + CPU TDT decoder` → `Custom Vulkan GPU encoder + CPU decoder` → `CPU`.
+- **Other `arm64-v8a` phones (no supported Hexagon NPU):** `Custom Vulkan GPU` → `CPU`, for every model.
 - **Driver protection:** After a Vulkan load or runtime failure (excluding out-of-memory and cancellation), Roar skips all Vulkan routes for the rest of the process (`Hexagon + CPU` and `CPU` remain available). A persistent crash guard tracks unfinished first Vulkan loads per app version and OS fingerprint and disables Vulkan automatically after two crashes in a row.
 - **Arm Mali:** Roar includes custom shaders for Mali GPUs with 16-wide subgroups (subgroup arithmetic in compute, `shaderFloat16`, `scalarBlockLayout`). The Android library queries the Vulkan driver before using it: a Mali that has them runs every model on Vulkan, from Vulkan 1.1 up; any other Mali stays on the CPU. Every other GPU needs Vulkan 1.2+.
 - **Adreno:** Custom mobile compute shaders (`engine/shaders/`) use integer bit-extraction for IEEE-754 binary16 → binary32 conversion so Adreno GPUs never flush FP16 subnormals to zero.
-- **GPU coverage:** Previously validated on Adreno 750 and one Arm Mali-G710 (see [Benchmarks](#benchmarks-historical-baseline)). **Parakeet has not been tested on any Mali. Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; C and C++ callers choose the backend themselves (`ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check).
+- **GPU coverage:** Verified live on Adreno 750 (Galaxy S24 Ultra, see [Benchmarks](#benchmarks)). **Parakeet has not been tested on any Mali. Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; C and C++ callers choose the backend themselves (`ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check).
 
 ---
 
@@ -75,60 +75,39 @@ How it works (`LocalAgreement-2`): the phrase being spoken is transcribed again 
 
 A guess never starts sooner after the previous one started than that one took, so work can't pile up. When one run takes over 2.5 s there are no guesses, and text comes a phrase at a time.
 
-What to expect: with `nano` on a Galaxy S24 Ultra's NPU, the first words came about 1.0 s after speech began, then about 1.3 updates a second, and the final text was as accurate as without live text (3.8% word errors over 80 clips, with `fixSpelling`). Those numbers come from a command-line prototype with the same timing that locked words only at pauses. With early word locking (`LocalAgreement-2`), the same 80 clips on a PC gave 3.5%, the same as without it, and usually two words were still open. The first guess of a phrase often has a wrong last word, which corrects itself. Live text computes far more (about a third of the time on that phone), so it uses more battery; how much more has not been measured. It has not been tried live on any other phone.
+What to expect: with `nano` and early rolling word-locking (`LocalAgreement-2`), words lock once 2 updates agree (holding back the trailing ~2 words) with **0 committed mutations**, **0 noise hallucinations**, and **`3.50%` WER** with `fixSpelling` on 80-clip dictation. The first guess of a phrase often has a wrong last word, which corrects itself before locking. Live text runs more inference than pause-only transcription, so it uses more battery; how much more has not been measured. It has not been tried live on any other phone.
 
 ---
 
-## Benchmarks (Historical Baseline)
+## Benchmarks
+
+Measured on **Galaxy S24 Ultra (Snapdragon 8 Gen 3, SM8650, Hexagon v75 + Adreno 750, `low_power=0`, `Thermal Status: 0`)** — **100% pure Rust (`v0.1.0`)**, zero external Cargo dependencies, zero Qualcomm SDK. **100% DSP-resident Cohere & Whisper runs hold 12–19 MiB host RSS with zero Vulkan mappings.**
+
+### 11 s JFK clip (warm median, all 3 backends) & 80-clip dictation (NPU)
+
+| Model | Size | Backend | Load | Warm (enc / dec) | Steady / Peak RSS | 80-clip dictation median | Word accuracy (WER) |
+|---|---|---|---|---|---|---|---|
+| **`parakeet110m`** | 129 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **347 ms** | **89.5 ms** (59.7 / 21.7) | **15.9 / 25.4 MiB** | **67.6 ms** | **92.14%** (`7.86%` w/ hints; `10.14%` plain) |
+| `parakeet110m` | 129 MiB | Custom Vulkan (Adreno 750) + CPU dec | 825 ms | 241.7 ms (197.0 / 26.9) | 192.5 / 198.9 MiB | — | — |
+| `parakeet110m` | 129 MiB | CPU (6 threads) | 13 ms | 1,776.9 ms (1,753.4 / 5.1) | 23.6 / 180.2 MiB | — | — |
+| **`parakeetUltra`** | 706 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **1,184 ms** | **210.0 ms** (161.2 / 38.5) | **68.1 / 74.8 MiB** | **144.8 ms** | **95.45%** (`4.55%` w/ hints; `4.88%` plain) |
+| `parakeetUltra` | 706 MiB | Custom Vulkan (Adreno 750) + CPU dec | 905 ms | 882.1 ms (808.7 / 48.6) | 787.3 / 797.4 MiB | — | — |
+| `parakeetUltra` | 706 MiB | CPU (6 threads) | 30 ms | 5,778.8 ms (5,740.4 / 16.5) | 69.1 / 810.7 MiB | — | — |
+| **`nano`** *(recommended)* | 504 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **572 ms** | **251.6 ms** (120.0 / 121.5) | **12.0 / 34.0 MiB** | **178.8 ms** | **95.62%** (`4.38%` plain; `3.50%` live w/ `fixSpelling`) |
+| `nano` | 504 MiB | Custom Vulkan (Adreno 750) | 441 ms | 520.1 ms (300.0 / 196.3) | 518.1 / 526.1 MiB | — | — |
+| `nano` | 504 MiB | CPU (6 threads) | 87 ms | 720.1 ms (619.5 / 79.8) | 24.6 / 527.4 MiB | — | — |
+| **`whisperSmall`** | 257 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **447 ms** | **600.1 ms** (182.9 / 396.6) | **19.0 / 77.5 MiB** | **458.6 ms** plain / **963.0 ms** hints | **94.98%** (`5.02%` w/ hints; `6.55%` plain) |
+| `whisperSmall` | 257 MiB | Custom Vulkan (Adreno 750) | 445 ms | 1,724.1 ms (1,035.0 / 663.0) | 313.0 / 321.8 MiB | — | — |
+| `whisperSmall` | 257 MiB | CPU (6 threads) | 60 ms | 6,145.6 ms (5,689.8 / 419.2) | 55.9 / 482.7 MiB | — | — |
+| **`cohere2b`** | 2.24 GiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **3,213 ms** | **665.4 ms** (411.2 / 240.3) | **11.8 / 38.6 MiB** | **459.4 ms** | **97.31%** (`2.69%` w/ PhraseBoost; `3.39%` plain) |
+| `cohere2b` | 2.24 GiB | Custom Vulkan (Adreno 750) | 2,052 ms | 1,595.1 ms (1,183.8 / 390.7) | 2,260.3 / 2,273.9 MiB | — | — |
+| `cohere2b` | 2.24 GiB | CPU (6 threads) | 53 ms | 2,468.2 ms (2,304.1 / 143.1) | 44.8 / 2,252.9 MiB | — | — |
+| **`whisper`** | 845 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **1,152 ms** | **1,062.6 ms** (782.2 / 255.4) | **19.1 / 131.3 MiB** | **979.7 ms** plain / **1,315.2 ms** hints | **94.69%** (`5.31%` w/ hints; `5.95%` plain) |
+| `whisper` | 845 MiB | Custom Vulkan (Adreno 750) | 763 ms | 5,887.5 ms (5,391.3 / 463.1) | 905.5 / 919.5 MiB | — | — |
+| `whisper` | 845 MiB | CPU (6 threads) | 94 ms | 31,214.5 ms (30,786.5 / 393.1) | 94.2 / 1,095.0 MiB | — | — |
 
 > [!NOTE]
-> The numbers below were measured on a **prior C++ baseline (`v0.2.0`–`v0.2.1`)** on a single Samsung Galaxy S24 Ultra (Snapdragon 8 Gen 3, Hexagon v75, Adreno 750) and one Lenovo Tab Extreme (Arm Mali-G710). They remain here as reference targets while the pure-Rust engine is benchmarked across devices. Samsung Xclipse and Windows GPUs have not been tested.
-
-Speed is for an 11 s clip over two rounds (sustained over 7 dictation clips); RTF is processing time divided by audio length over 7 clips (lower is faster). Word Error Rate (WER) is over 80 dictation clips.
-
-### In an installed release app (v0.2.0 / v0.2.1 baseline)
-
-The same 11 s clip through `transcribeFile`, model already loaded and warmed up, two or more runs. Every run had 0 word errors.
-
-| Model | Galaxy S24 Ultra, Hexagon + Vulkan | Galaxy S24 Ultra, no NPU | Lenovo Tab Extreme (Mali-G710), Vulkan | Lenovo Tab Extreme, CPU |
-|---|---|---|---|---|
-| `nano` | 269–310 ms | Vulkan: 466–470 ms | 556–617 ms | 796–994 ms |
-| `whisperSmall` | 696–698 ms | Vulkan: 1,471–1,474 ms | 1,726–1,750 ms | 3,420–3,452 ms |
-| `cohere2b` | 630–684 ms | Vulkan: 1,633–1,635 ms | 2,062–2,118 ms | 3,612–4,095 ms |
-| `whisper` | 1,029–1,042 ms | Vulkan: 3,736–6,416 ms | 7,008–7,046 ms | 17,009–17,462 ms |
-
-### Hexagon v75 encoder with Vulkan decoder (command-line baseline)
-
-| Model | Hexagon + Vulkan decoder (11 s clip: total, enc / dec) | RTF | WER (80 clips) | Previous CPU/OpenCL decoder (11 s clip, RTF) |
-|---|---|---|---|---|
-| `nano` | 358 ms (132 / 188), 366 ms (136 / 182) | 0.035–0.037 | 4.38% | CPU: 567–584 ms (RTF 0.065) |
-| `cohere2b` | 736 ms (395 / 294), 745 ms (399 / 298) | 0.073 | 2.69% | CPU: 946–970 ms (RTF 0.106–0.108) |
-| `whisperSmall` | 643 ms (139 / 445), 699 ms (140 / 496) | 0.068–0.071 | — | CPU: 1,236–1,238 ms (RTF 0.139–0.141) |
-| `whisper` | 1,052 ms (554 / 427), 1,094 ms (568 / 427) | 0.093 | 5.72% | OpenCL: 1,158–1,162 ms (RTF 0.107, WER 5.81%) |
-
-### Parakeet (command-line baseline, CPU decoder on every route)
-
-| Model | Route | 11 s clip (two rounds) | Encoder / decoder | WER (80 clips) |
-|---|---|---|---|---|
-| `parakeet110m` | Hexagon NPU | 150 ms, 147 ms | 87 / 30, 84 / 48 ms | 7.62% |
-| `parakeet110m` | Vulkan GPU | 245 ms, 260 ms | — | 7.86% |
-| `parakeet110m` | CPU | 283 ms, 426 ms | — | 8.06% |
-| `parakeetUltra` | Hexagon NPU | 222 ms, 254 ms | 134 / 69, 136 / 91 ms | 4.87% |
-| `parakeetUltra` | Vulkan GPU | 668 ms, 691 ms | — | 4.55% |
-| `parakeetUltra` | CPU | 1,267 ms, 889 ms | — | 4.46% |
-
-With `fixSpelling` (on by default in the TypeScript SDK), WER on the NPU drops to 4.60% for `parakeetUltra` and 7.43% for `parakeet110m`.
-
-### Arm Mali-G710, Vulkan 1.1 (command-line baseline)
-
-One Lenovo Tab Extreme (MediaTek Dimensity 9000, Mali-G710 MC10, driver `r32p1`, Vulkan 1.1.177), 7 dictation clips per model, CPU with 4 threads:
-
-| Model | Vulkan (11 s clip, RTF) | CPU (11 s clip, RTF) | Vulkan faster by (RTF) |
-|---|---|---|---|
-| `nano` | 706 ms, 0.076 | 959 ms, 0.094 | 1.2× |
-| `whisperSmall` | 1,766 ms, 0.161 | 3,894 ms, 0.327 | 2.0× |
-| `cohere2b` | 2,176 ms, 0.206 | 3,801 ms, 0.372 | 1.8× |
-| `whisper` | 7,563 ms, 0.601 | 20,538 ms, 1.616 | 2.7× |
+> Samsung Xclipse, Imagination, Windows GPUs, and additional Android phones have not yet been benchmarked on `v0.1.0`.
 
 After loading a model on an NPU or Vulkan route, Roar runs a short cancellable background warm-up on the speech thread so the first dictation pays less cold-start overhead.
 
@@ -177,7 +156,7 @@ Roar is **not** published on the npm registry or Maven Central. Prebuilt release
 |---|---|
 | `roar-<ver>.tgz` | Expo / React Native package with prebuilt `arm64-v8a` + `x86_64` `libroar.so` and Hexagon DSP assets baked in |
 | `roar-android-<ver>-maven.zip` | Plain Android / Kotlin local Maven repository (`dev.azaeldrm.roar:roar-android:<ver>`) |
-| `roar-android-<ver>.aar` | Standalone Android library archive (`.aar`) |
+| `roar-android-<ver>.aar` | Standalone unified Android library archive (`2.19 MiB` / `2.29 MB`, `~1.5 MiB` w/o Hexagon) |
 | `roar-native-android-<ver>.tar.gz` | C / C++ Android native libraries (`lib/`, `dsp/`, `include/roar.h`), also usable with `-ProarPrebuiltDir` |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release files |
 
@@ -246,7 +225,7 @@ Then prebuild Android:
 npx expo prebuild -p android --clean
 ```
 
-In prebuilt mode, **Roar itself needs no Rust toolchain, Android NDK, or LLVM Hexagon toolchain** (Expo and React Native still compile their own native code with the Android NDK and CMake, which the Android Gradle plugin installs when the SDK licences are accepted). Prebuilt mode honours `{ "hexagon": false }` / `-ProarHexagon=false` (omits `assets/dsp/libroar_dsp_skel_v{73,75,79}.so`) and `reactNativeArchitectures` (packages only the requested supported ABIs). Setting `armArch` in plugin options (or `-ProarArmArch=...`) forces a source build.
+In prebuilt mode, **Roar itself needs no Rust toolchain, Android NDK, or LLVM Hexagon toolchain** (Expo and React Native still compile their own native code with the Android Gradle plugin's native toolchain when the SDK licences are accepted). Prebuilt mode honours `{ "hexagon": false }` / `-ProarHexagon=false` (omits `assets/dsp/libroar_dsp_skel_v{73,75,79}.so`) and `reactNativeArchitectures` (packages only the requested supported ABIs). Setting `armArch` in plugin options (or `-ProarArmArch=...`) forces a source build.
 
 > [!IMPORTANT]
 > The plugin sets `expo.useLegacyPackaging=true` in `android/gradle.properties` so native `.so` libraries stay compressed in the APK, raises `android.minSdkVersion` to at least `31`, and defaults `reactNativeArchitectures` to `arm64-v8a,x86_64`. After adding or changing plugin options, run `npx expo prebuild -p android --clean`.

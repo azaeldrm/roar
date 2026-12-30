@@ -312,6 +312,16 @@
   const near = (x, y, ax, ay, bx, by) => { const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2))); return Math.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay)); };
   const PEB = { S: "#EADFC6", s: "#FFF6E0", t: "#BFAE88", O: "#DD7350", o: "#F29A74", q: "#A84C30", V: "#A886A4", v: "#C6A8C0", w: "#785A76", B: "#D4A34A", b: "#F0CF86", d: "#8A5E22" };
   const pill = (g, [a, b, c], ax, ay, bx, by, r) => { const at = (x, y) => (ax === bx ? Math.hypot(x - ax, y - ay) : near(x, y, ax, ay, bx, by)) <= r, t = new Grid(g.w, g.h); fill(t, a, at); fill(t, b, (x, y) => at(x, y) && !at(x, y - 1)); fill(t, c, (x, y) => at(x, y) && !at(x, y + 1.6)); return g.stamp(t.outline("K"), 0, 0); };
+  const disc = (x, y, cx, cy, r) => Math.hypot(x - cx, y - cy) <= r;
+  // lit(g, [body, lit, shade], test): fill a shape with a lit upper edge and a shaded foot, outline it, stamp it
+  const lit = (g, [a, b, c], at, line = true) => { const t = new Grid(g.w, g.h); fill(t, a, at); fill(t, b, (x, y) => at(x, y) && !at(x, y - 1)); fill(t, c, (x, y) => at(x, y) && !at(x, y + 1.6)); return g.stamp(line ? t.outline("K") : t, 0, 0); };
+  const inside = (pts) => (x, y) => { let n = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const [a, b] = pts[i], [c, d] = pts[j]; if (b > y !== d > y && x < ((c - a) * (y - b)) / (d - b) + a) n = !n; } return n; };
+  const CORAL = ["O", "o", "q"], CREAM = ["S", "s", "t"];
+  const CANARY = { R: "#5E4470", r: "#412E50" }, NEMO = { R: "#1F3D2E", r: "#122619" }, OMNI = { R: "#96702A", r: "#6A4D1A" };
+  const FUN = { R: "#7A3550", r: "#552338" }, QWEN = { R: "#94502F", r: "#69351D" }, MOON = { R: "#292A52", r: "#1A1B38" }, FIRE = { R: "#C4B490", r: "#9A8762" };
+  const GOLD = { ...PEB, Y: "#EDBE4A", y: "#FBE08E", z: "#B27A24", E: "#1F2830" };
+  const IRIS = { ...PEB, V: "#B3A5E8", v: "#DDD5F8", w: "#6A58AE" };
+  const LIME = { ...PEB, A: "#A3CC52", a: "#D6EE94", e: "#6A9430" };
   const SAGE = { R: "#6A7A5E", r: "#47553F" };
   const FLAG = {
     // coral cluster: separate pills and dots in two staggered rows, with cloth showing between them
@@ -339,6 +349,42 @@
     "whisper-b": { field: { R: "#3E4A50", r: "#28323A" }, pal: { H: "#D4A34A", h: "#8A5E22", N: "#1F2830", S: "#EADFC6", s: "#FFF6E0", O: "#DD7350", o: "#F29A74" }, charge() {
       const g = new Grid(34, 34), hexa = (k, m) => g.poly(k, [[17, m], [32 - m * 0.87, 8.5 + m * 0.5], [32 - m * 0.87, 25.5 - m * 0.5], [17, 34 - m], [2 + m * 0.87, 25.5 - m * 0.5], [2 + m * 0.87, 8.5 + m * 0.5]]); hexa("K", 0); hexa("H", 1.2); hexa("h", 3); hexa("N", 4);
       [[7, 3], [10, 7], [13, 4], [16, 10], [19, 6], [22, 8], [25, 3]].forEach(([x, h], i) => { const k = i === 3 ? "O" : "S"; g.rect(k, x, 17 - h, 2, h * 2).rect(k.toLowerCase(), x, 17 - h, 2, 1); }); return g; } },
+    // sound running forward: three chevrons, each louder than the last
+    "nemotron-a": { field: NEMO, pal: LIME, charge() {
+      const g = new Grid(34, 34); [[2, 6], [11, 10], [20, 14]].forEach(([x, h], i) => { const d = h * 0.5; lit(g, i ? ["A", "a", "e"] : CREAM, inside([[x, 17 - h], [x + 5, 17 - h], [x + 5 + d, 17], [x + 5, 17 + h], [x, 17 + h], [x + d, 17]])); }); return g; } },
+    // a canary at full song: slim, upright, head thrown back, facing the pole (Parakeet looks away from it)
+    "canary-a": { field: CANARY, pal: GOLD, charge() {
+      const g = new Grid(34, 34), Y = ["Y", "y", "z"];
+      lit(g, Y, inside([[20, 21], [25, 18], [33, 28], [30.6, 28.4], [30, 31.4], [27.6, 30]]));
+      stone(g, Y, 18.4, 18, 8.8, 6.4, 0.78); stone(g, Y, 12.6, 9.6, 5, 4.9); fill(g, "Y", (x, y) => disc(x, y, 14.6, 13.4, 3.6)); fill(g, "y", (x, y) => disc(x, y, 12.6, 16.5, 2));
+      stone(g, CREAM, 22, 18.6, 6.6, 3.1, 0.9); g.rect("t", 21, 18, 2, 1).rect("t", 22, 20, 2, 1).rect("t", 23, 22, 2, 1);
+      g.poly("O", [[9, 6.6], [3.4, 1.6], [6, 8.6]]).poly("q", [[8.4, 9], [2.4, 8.6], [7.6, 11.6]]);
+      g.rect("E", 11, 7, 2, 2); g.rect("B", 15, 25, 2, 4).rect("B", 19, 25, 2, 4); g.rect("B", 7, 29, 20, 2).rect("d", 7, 30, 20, 1); return g.outline("K"); } },
+    // a desk globe on a brass arm: every line of longitude is a language
+    "omnilingual-a": { field: OMNI, pal: { ...PEB, T: "#2C6C80", U: "#1D4A5E", H: "#EFC766", h: "#A87A30" }, charge() {
+      const g = new Grid(34, 34), c = 15.5, m = 13.5, R = 11.4, at = (x, y) => disc(x, y, c, m, R), t = fill(new Grid(34, 34), "T", at);
+      const arm = (x, y) => { const d = Math.hypot(x - c, y - m); return (d > 13.6 && d < 16.4 && x - c > 1 - (y - m) * 0.55 && y > 4) || (x > 13 && x < 18 && y > 27 && y < 31) || (x > 7 && x < 24 && y > 30 && y < 33); };
+      lit(g, ["H", "s", "h"], arm); fill(t, "U", (x, y) => at(x, y) && !disc(x, y, c - 2.2, m - 2, R));
+      fill(t, "s", (x, y) => at(x, y) && (Math.abs(y - m) < 1 || Math.abs(x - c) < 1 || Math.abs(Math.hypot((x - c) / 6.9, (y - m) / R) - 1) < 0.1)); fill(t, "O", (x, y) => Math.abs(x - c) < 2 && Math.abs(y - m) < 2); return g.stamp(t.outline("K"), 0, 0); } },
+    // two voices braided into one wave, over and under
+    "funasr-b": { field: FUN, pal: GOLD, charge() {
+      const g = new Grid(34, 34), w = (s) => (x, y) => { const t = ((x - 1) / 32) * Math.PI * 3, m = 17 + s * Math.sin(t) * 9; return x > 0.6 && x < 33.4 && Math.abs(y - m) / Math.hypot(1, Math.cos(t) * 2.65) < 2.3; }, a = w(1), b = w(-1);
+      lit(g, CORAL, a); lit(g, ["Y", "y", "z"], b); const over = new Grid(34, 34); lit(over, CORAL, a); for (let y = 0; y < 34; y++) for (let x = 0; x < 34; x++) if ((x > 6 && x < 17 || x > 28) && over.get(x, y) !== ".") g.set(x, y, over.get(x, y)); return g; } },
+    // an open six-point star, laid on its side: six cut arms turning round an empty hexagon
+    "qwen3-a": { field: QWEN, pal: IRIS, charge() {
+      const g = new Grid(34, 34), c = 17, H = Math.PI / 6, at = (a, r) => [c + Math.cos(a) * r, c + Math.sin(a) * r];
+      for (let i = 0; i < 6; i++) { const a = i * 2 * H; g.poly(i % 2 ? "V" : "v", [at(a - H, 4), at(a - H, 10.8), at(a, 17), at(a + H, 4)]).poly("w", [at(a, 17), at(a + H, 10.8), at(a + H, 4)]); }
+      g.poly(".", Array.from({ length: 6 }, (_, i) => at(i * 2 * H + H, 6))); return g.outline("K"); } },
+    // a crescent moon laying its light on still water
+    "moonshine-a": { field: MOON, pal: { ...GOLD, A: "#7C8CC0", a: "#C3CCE8", e: "#4D5992" }, charge() {
+      const g = new Grid(34, 34); lit(g, ["Y", "y", "z"], (x, y) => disc(x, y, 15.4, 11.4, 10.8) && !disc(x, y, 20.4, 8, 8.8));
+      lit(g, ["A", "a", "e"], (x, y) => (y > 24 && y < 27 && x > 2 && x < 32) || (y > 29 && y < 32 && x > 8 && x < 26)); for (const [x, y, w] of [[10, 24, 12], [13, 29, 8]]) g.rect("y", x, y, w, 1).rect("Y", x, y + 1, w, 2);
+      return lit(g, CREAM, inside([[24, 5], [25.4, 8.6], [29, 10], [25.4, 11.4], [24, 15], [22.6, 11.4], [19, 10], [22.6, 8.6]])); } },
+    // a living ember: one plume, three tongues, a white heart
+    "firered-a": { field: FIRE, pal: { ...GOLD, F: "#B3261B", f: "#D8452C", h: "#7A1512" }, charge() {
+      const g = new Grid(34, 34); g.path("F", "M24 47 Q8 46 6 33 Q5 24 11 17 Q12 23 16 25 Q14 12 27 1 Q27 11 34 17 Q36 19 36 22 Q39 20 39 14 Q46 25 42 35 Q38 46 24 47 Z");
+      const at = g.d.slice(), s = (x, y) => y >= 0 && y < 34 && at[y * 34 + x] === "F"; for (let y = 0; y < 34; y++) for (let x = 0; x < 34; x++) if (s(x, y)) { if (!s(x - 1, y)) g.set(x, y, "f"); else if (!s(x + 1, y) || !s(x, y + 1)) g.set(x, y, "h"); }
+      g.path("O", "M24 45 Q13 44 12 34 Q12 29 15 27 Q19 29 21 27 Q20 19 27 13 Q28 21 33 25 Q36 28 36 33 Q35 44 24 45 Z"); g.path("Y", "M24 45 Q17 44 17 37 Q18 31 25 24 Q26 31 30 34 Q32 37 31 40 Q29 45 24 45 Z"); g.path("s", "M24 45 Q20 43 21 39 Q22 36 25 33 Q28 38 28 41 Q27 45 24 45 Z"); return g.outline("K"); } },
   };
   const standard = (n) => {
     const id = "cloth" + n; if (cache.has(id)) return cache.get(id);
