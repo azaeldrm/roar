@@ -5,24 +5,220 @@ use roar_core::{RoarError, RoarResult};
 use crate::kernels::{self, QuantizedMatrix};
 use crate::pool::CpuPool;
 
-use super::ops::{add_inplace, gelu_erf_inplace, layer_norm_rows, LAYER_NORM_EPS};
+use super::ops::{
+    add_inplace, add_layer_norm_rows, gelu_erf_inplace, layer_norm_rows, LAYER_NORM_EPS,
+};
 use super::weights::{WhisperHParams, WhisperWeights};
+
+/// Toggle head-major KV cache precision (`true` = FP16, `false` = FP32).
+pub const USE_F16_KV: bool = true;
+
+/// Head-major contiguous KV cache storage: `[layer][head * cap * head_dim]`.
+enum KvCache {
+    F16 { k: Vec<Vec<u16>>, v: Vec<Vec<u16>> },
+    F32 { k: Vec<Vec<f32>>, v: Vec<Vec<f32>> },
+}
+
+impl KvCache {
+    fn new(n_layers: usize, cap_elems: usize, use_f16: bool) -> Self {
+        if use_f16 {
+            Self::F16 {
+                k: (0..n_layers).map(|_| vec![0u16; cap_elems]).collect(),
+                v: (0..n_layers).map(|_| vec![0u16; cap_elems]).collect(),
+            }
+        } else {
+            Self::F32 {
+                k: (0..n_layers).map(|_| vec![0.0f32; cap_elems]).collect(),
+                v: (0..n_layers).map(|_| vec![0.0f32; cap_elems]).collect(),
+            }
+        }
+    }
+
+    fn ensure_cap(&mut self, min_elems: usize) {
+        match self {
+            Self::F16 { k, v } => {
+                for buf in k.iter_mut().chain(v.iter_mut()) {
+                    if buf.len() < min_elems {
+                        buf.resize(min_elems, 0);
+                    }
+                }
+            }
+            Self::F32 { k, v } => {
+                for buf in k.iter_mut().chain(v.iter_mut()) {
+                    if buf.len() < min_elems {
+                        buf.resize(min_elems, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_side(
+        &mut self,
+        pool: &CpuPool,
+        layer: usize,
+        is_v: bool,
+        src: &[f32],
+        n_tok: usize,
+        pos_start: usize,
+        head_cap: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        let row_stride = n_heads * head_dim;
+        let head_mat = head_cap * head_dim;
+        assert!(src.len() >= n_tok * row_stride);
+        assert!(pos_start + n_tok <= head_cap);
+        if n_tok == 0 || n_heads == 0 || head_dim == 0 {
+            return;
+        }
+        match self {
+            Self::F16 { k, v } => {
+                let dst = if is_v { &mut v[layer] } else { &mut k[layer] };
+                assert!(dst.len() >= n_heads * head_mat);
+                if n_tok <= 8 {
+                    for h in 0..n_heads {
+                        let h_src = h * head_dim;
+                        let h_dst = h * head_mat;
+                        for t in 0..n_tok {
+                            let s = &src[t * row_stride + h_src..t * row_stride + h_src + head_dim];
+                            let d_off = h_dst + (pos_start + t) * head_dim;
+                            kernels::f32_to_f16_slice(s, &mut dst[d_off..d_off + head_dim]);
+                        }
+                    }
+                } else {
+                    let src_ptr = src.as_ptr() as usize;
+                    let dst_ptr = dst.as_mut_ptr() as usize;
+                    pool.parallel_for(n_heads, 1, |h0, h1| {
+                        for h in h0..h1 {
+                            let h_src = h * head_dim;
+                            let h_dst = h * head_mat;
+                            for t in 0..n_tok {
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (src_ptr as *const f32).add(t * row_stride + h_src),
+                                        head_dim,
+                                    )
+                                };
+                                let d_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut u16).add(h_dst + (pos_start + t) * head_dim),
+                                        head_dim,
+                                    )
+                                };
+                                kernels::f32_to_f16_slice(s, d_slice);
+                            }
+                        }
+                    });
+                }
+            }
+            Self::F32 { k, v } => {
+                let dst = if is_v { &mut v[layer] } else { &mut k[layer] };
+                assert!(dst.len() >= n_heads * head_mat);
+                if n_tok <= 8 {
+                    for h in 0..n_heads {
+                        let h_src = h * head_dim;
+                        let h_dst = h * head_mat;
+                        for t in 0..n_tok {
+                            let s = &src[t * row_stride + h_src..t * row_stride + h_src + head_dim];
+                            let d_off = h_dst + (pos_start + t) * head_dim;
+                            dst[d_off..d_off + head_dim].copy_from_slice(s);
+                        }
+                    }
+                } else {
+                    let src_ptr = src.as_ptr() as usize;
+                    let dst_ptr = dst.as_mut_ptr() as usize;
+                    pool.parallel_for(n_heads, 1, |h0, h1| {
+                        for h in h0..h1 {
+                            let h_src = h * head_dim;
+                            let h_dst = h * head_mat;
+                            for t in 0..n_tok {
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (src_ptr as *const f32).add(t * row_stride + h_src),
+                                        head_dim,
+                                    )
+                                };
+                                let d_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut f32).add(h_dst + (pos_start + t) * head_dim),
+                                        head_dim,
+                                    )
+                                };
+                                d_slice.copy_from_slice(s);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn self_attn(
+        &self,
+        pool: &CpuPool,
+        layer: usize,
+        q: &[f32],
+        head_cap: usize,
+        n_q: usize,
+        past_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::F16 { k, v } => kernels::decoder_self_attn_head_major_f16(
+                pool, q, &k[layer], &v[layer], head_cap, n_q, past_len, n_heads, n_heads, head_dim,
+                out,
+            ),
+            Self::F32 { k, v } => kernels::decoder_self_attn_head_major_f32(
+                pool, q, &k[layer], &v[layer], head_cap, n_q, past_len, n_heads, n_heads, head_dim,
+                out,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cross_attn(
+        &self,
+        pool: &CpuPool,
+        layer: usize,
+        q: &[f32],
+        head_cap: usize,
+        n_q: usize,
+        t_valid: usize,
+        n_heads: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::F16 { k, v } => kernels::decoder_cross_attn_head_major_f16(
+                pool, q, &k[layer], &v[layer], head_cap, n_q, t_valid, n_heads, head_dim, out,
+            ),
+            Self::F32 { k, v } => kernels::decoder_cross_attn_head_major_f32(
+                pool, q, &k[layer], &v[layer], head_cap, n_q, t_valid, n_heads, head_dim, out,
+            ),
+        }
+    }
+}
 
 /// Reusable KV caches and scratch buffers for the Whisper decoder.
 pub struct DecoderState {
     pub dm: usize,
     pub max_ctx: usize,
+    pub cross_cap: usize,
     pub vocab_size: usize,
 
-    // Per-layer caches:
-    // self_k/v[l]: [max_ctx, d_model]
-    // cross_k/v[l]: [t_enc, d_model]
-    self_k: Vec<Vec<f32>>,
-    self_v: Vec<Vec<f32>>,
-    cross_k: Vec<Vec<f32>>,
-    cross_v: Vec<Vec<f32>>,
+    // Per-layer head-major contiguous caches:
+    // self_kv[l]:  [n_heads, max_ctx, head_dim]
+    // cross_kv[l]: [n_heads, cross_cap, head_dim]
+    self_kv: KvCache,
+    cross_kv: KvCache,
 
     // Scratch buffers
+    cross_tmp: Vec<f32>,
     x: Vec<f32>,
     h: Vec<f32>,
     q: Vec<f32>,
@@ -43,29 +239,19 @@ impl DecoderState {
         let dm = hp.dec_d_model;
         let max_ctx = hp.dec_max_target_positions;
         let n_layers = hp.dec_n_layers;
-        let max_cross = hp.enc_max_source_positions;
+        let cross_cap = hp.enc_max_source_positions;
 
-        let self_k = (0..n_layers)
-            .map(|_| vec![0.0f32; max_ctx * dm])
-            .collect();
-        let self_v = (0..n_layers)
-            .map(|_| vec![0.0f32; max_ctx * dm])
-            .collect();
-        let cross_k = (0..n_layers)
-            .map(|_| vec![0.0f32; max_cross * dm])
-            .collect();
-        let cross_v = (0..n_layers)
-            .map(|_| vec![0.0f32; max_cross * dm])
-            .collect();
+        let self_kv = KvCache::new(n_layers, max_ctx * dm, USE_F16_KV);
+        let cross_kv = KvCache::new(n_layers, cross_cap * dm, USE_F16_KV);
 
         Self {
             dm,
             max_ctx,
+            cross_cap,
             vocab_size: hp.dec_vocab_size,
-            self_k,
-            self_v,
-            cross_k,
-            cross_v,
+            self_kv,
+            cross_kv,
+            cross_tmp: Vec::new(),
             x: Vec::new(),
             h: Vec::new(),
             q: Vec::new(),
@@ -83,16 +269,9 @@ impl DecoderState {
     }
 
     fn ensure_cross_cap(&mut self, t_enc: usize) {
-        let need = t_enc * self.dm;
-        for ck in &mut self.cross_k {
-            if ck.len() < need {
-                ck.resize(need, 0.0);
-            }
-        }
-        for cv in &mut self.cross_v {
-            if cv.len() < need {
-                cv.resize(need, 0.0);
-            }
+        if t_enc > self.cross_cap {
+            self.cross_cap = t_enc;
+            self.cross_kv.ensure_cap(self.cross_cap * self.dm);
         }
     }
 
@@ -121,8 +300,11 @@ impl DecoderState {
         cancel: CancelCheck<'_>,
     ) -> RoarResult<()> {
         let d = hp.dec_d_model;
+        let n_heads = hp.dec_n_heads;
+        let head_dim = hp.dec_head_dim;
         let td = t_enc * d;
         self.ensure_cross_cap(t_enc);
+        self.cross_tmp.resize(td, 0.0);
 
         let needs_q8 = w
             .dec_blocks
@@ -143,7 +325,18 @@ impl DecoderState {
                 &self.xq,
                 None, // Whisper cross K has no bias
                 t_enc,
-                &mut self.cross_k[li][..td],
+                &mut self.cross_tmp[..td],
+            );
+            self.cross_kv.write_side(
+                pool,
+                li,
+                false,
+                &self.cross_tmp[..td],
+                t_enc,
+                0,
+                self.cross_cap,
+                n_heads,
+                head_dim,
             );
             block.cross_v_w.linear(
                 file,
@@ -152,7 +345,18 @@ impl DecoderState {
                 &self.xq,
                 Some(&block.cross_v_b),
                 t_enc,
-                &mut self.cross_v[li][..td],
+                &mut self.cross_tmp[..td],
+            );
+            self.cross_kv.write_side(
+                pool,
+                li,
+                true,
+                &self.cross_tmp[..td],
+                t_enc,
+                0,
+                self.cross_cap,
+                n_heads,
+                head_dim,
             );
         }
         Ok(())
@@ -190,7 +394,6 @@ impl DecoderState {
         let n_heads = hp.dec_n_heads;
         let head_dim = hp.dec_head_dim;
         let td = n_tok * d;
-        let cross_len = t_enc * d;
 
         self.ensure_tok_scratch(n_tok, hp);
 
@@ -208,18 +411,34 @@ impl DecoderState {
             add_inplace(row, &w.dec_pos_emb[pos * d..(pos + 1) * d]);
         }
 
-        for (li, block) in w.dec_blocks.iter().enumerate() {
-            // 1. Causal self-attention
+        // Initial LayerNorm into self.h (block 0 norm_self, or final norm when no blocks).
+        if let Some(first) = w.dec_blocks.first() {
             layer_norm_rows(
                 pool,
                 &self.x[..td],
-                &block.norm_self_w,
-                &block.norm_self_b,
+                &first.norm_self_w,
+                &first.norm_self_b,
                 LAYER_NORM_EPS,
                 n_tok,
                 d,
                 &mut self.h[..td],
             );
+        } else {
+            layer_norm_rows(
+                pool,
+                &self.x[..td],
+                &w.dec_final_norm_w,
+                &w.dec_final_norm_b,
+                LAYER_NORM_EPS,
+                n_tok,
+                d,
+                &mut self.h[..td],
+            );
+        }
+
+        let n_layers = w.dec_blocks.len();
+        for (li, block) in w.dec_blocks.iter().enumerate() {
+            // 1. Causal self-attention (self.h already contains LN_self(self.x))
             if block.self_q_w.needs_q8_activation()
                 || block.self_k_w.needs_q8_activation()
                 || block.self_v_w.needs_q8_activation()
@@ -254,18 +473,36 @@ impl DecoderState {
                 &mut self.v[..td],
             );
 
-            let kv_off = past_len * d;
-            self.self_k[li][kv_off..kv_off + td].copy_from_slice(&self.k[..td]);
-            self.self_v[li][kv_off..kv_off + td].copy_from_slice(&self.v[..td]);
-
-            kernels::decoder_self_attn_gqa(
+            self.self_kv.write_side(
                 pool,
-                &self.q[..td],
-                &self.self_k[li][..kv_off + td],
-                &self.self_v[li][..kv_off + td],
+                li,
+                false,
+                &self.k[..td],
                 n_tok,
                 past_len,
+                self.max_ctx,
                 n_heads,
+                head_dim,
+            );
+            self.self_kv.write_side(
+                pool,
+                li,
+                true,
+                &self.v[..td],
+                n_tok,
+                past_len,
+                self.max_ctx,
+                n_heads,
+                head_dim,
+            );
+
+            self.self_kv.self_attn(
+                pool,
+                li,
+                &self.q[..td],
+                self.max_ctx,
+                n_tok,
+                past_len,
                 n_heads,
                 head_dim,
                 &mut self.attn_out[..td],
@@ -283,12 +520,12 @@ impl DecoderState {
                 n_tok,
                 &mut self.proj_out[..td],
             );
-            add_inplace(&mut self.x[..td], &self.proj_out[..td]);
 
-            // 2. Cross-attention against precomputed cross KV
-            layer_norm_rows(
+            // Fuse self-attn residual add + cross-attn LayerNorm.
+            add_layer_norm_rows(
                 pool,
-                &self.x[..td],
+                &mut self.x[..td],
+                &self.proj_out[..td],
                 &block.norm_cross_w,
                 &block.norm_cross_b,
                 LAYER_NORM_EPS,
@@ -296,6 +533,8 @@ impl DecoderState {
                 d,
                 &mut self.h[..td],
             );
+
+            // 2. Cross-attention against precomputed head-major cross KV
             if block.cross_q_w.needs_q8_activation() {
                 kernels::quantize_matrix_q8_0(pool, &self.h[..td], n_tok, d, &mut self.xq);
             }
@@ -308,11 +547,11 @@ impl DecoderState {
                 n_tok,
                 &mut self.q[..td],
             );
-            kernels::decoder_cross_attn(
+            self.cross_kv.cross_attn(
                 pool,
+                li,
                 &self.q[..td],
-                &self.cross_k[li][..cross_len],
-                &self.cross_v[li][..cross_len],
+                self.cross_cap,
                 n_tok,
                 t_enc,
                 n_heads,
@@ -331,12 +570,12 @@ impl DecoderState {
                 n_tok,
                 &mut self.proj_out[..td],
             );
-            add_inplace(&mut self.x[..td], &self.proj_out[..td]);
 
-            // 3. FFN: fc2(GELU_erf(fc1(LN(x))))
-            layer_norm_rows(
+            // Fuse cross-attn residual add + FFN LayerNorm.
+            add_layer_norm_rows(
                 pool,
-                &self.x[..td],
+                &mut self.x[..td],
+                &self.proj_out[..td],
                 &block.norm_ffn_w,
                 &block.norm_ffn_b,
                 LAYER_NORM_EPS,
@@ -344,6 +583,8 @@ impl DecoderState {
                 d,
                 &mut self.h[..td],
             );
+
+            // 3. FFN: fc2(GELU_erf(fc1(LN(x))))
             if block.ffn_fc1_w.needs_q8_activation() {
                 kernels::quantize_matrix_q8_0(pool, &self.h[..td], n_tok, d, &mut self.xq);
             }
@@ -375,20 +616,27 @@ impl DecoderState {
                 n_tok,
                 &mut self.proj_out[..td],
             );
-            add_inplace(&mut self.x[..td], &self.proj_out[..td]);
+
+            // Fuse post-FFN residual add + next block's norm_self (or dec_final_norm).
+            let (next_w, next_b) = if li + 1 < n_layers {
+                (&w.dec_blocks[li + 1].norm_self_w, &w.dec_blocks[li + 1].norm_self_b)
+            } else {
+                (&w.dec_final_norm_w, &w.dec_final_norm_b)
+            };
+            add_layer_norm_rows(
+                pool,
+                &mut self.x[..td],
+                &self.proj_out[..td],
+                next_w,
+                next_b,
+                LAYER_NORM_EPS,
+                n_tok,
+                d,
+                &mut self.h[..td],
+            );
         }
 
-        // Final LayerNorm + tied token_embd LM head on last row (and SOT row if requested)
-        layer_norm_rows(
-            pool,
-            &self.x[..td],
-            &w.dec_final_norm_w,
-            &w.dec_final_norm_b,
-            LAYER_NORM_EPS,
-            n_tok,
-            d,
-            &mut self.h[..td],
-        );
+        // self.h already contains LN_final(self.x); run tied token_embd LM head on last row (and SOT row if requested).
 
         let last_off = (n_tok - 1) * d;
         let last_row = &self.h[last_off..last_off + d];
@@ -452,5 +700,93 @@ impl DecoderState {
             RoarError::failed("whisper: could not resolve a decoder language token")
         })?;
         Ok((lang_token_ids[idx], lang_codes[idx].clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_major_kv_cache_matches_flat_attention_f32_and_f16() {
+        let pool = CpuPool::new(2);
+        let n_heads = 4usize;
+        let head_dim = 16usize;
+        let dm = n_heads * head_dim;
+        let max_ctx = 32usize;
+        let past_len = 5usize;
+        let n_q = 3usize;
+        let total = past_len + n_q;
+        let t_enc = 12usize;
+        let cross_cap = 20usize;
+
+        let mk = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 31 + seed) % 101) as f32 - 50.0) * 0.04)
+                .collect()
+        };
+
+        let q = mk(n_q * dm, 3);
+        let k_past = mk(past_len * dm, 7);
+        let v_past = mk(past_len * dm, 13);
+        let k_new = mk(n_q * dm, 17);
+        let v_new = mk(n_q * dm, 23);
+
+        let mut k_flat = Vec::with_capacity(total * dm);
+        k_flat.extend_from_slice(&k_past);
+        k_flat.extend_from_slice(&k_new);
+        let mut v_flat = Vec::with_capacity(total * dm);
+        v_flat.extend_from_slice(&v_past);
+        v_flat.extend_from_slice(&v_new);
+
+        let mut ref_self = vec![0.0f32; n_q * dm];
+        kernels::decoder_self_attn_gqa(
+            &pool, &q, &k_flat, &v_flat, n_q, past_len, n_heads, n_heads, head_dim, &mut ref_self,
+        );
+
+        let ek = mk(t_enc * dm, 29);
+        let ev = mk(t_enc * dm, 37);
+        let mut ref_cross = vec![0.0f32; n_q * dm];
+        kernels::decoder_cross_attn(
+            &pool, &q, &ek, &ev, n_q, t_enc, n_heads, head_dim, &mut ref_cross,
+        );
+
+        for (use_f16, tol) in [(false, 1e-5f32), (true, 5e-3f32)] {
+            let mut self_kv = KvCache::new(1, max_ctx * dm, use_f16);
+            self_kv.write_side(&pool, 0, false, &k_past, past_len, 0, max_ctx, n_heads, head_dim);
+            self_kv.write_side(&pool, 0, true, &v_past, past_len, 0, max_ctx, n_heads, head_dim);
+            self_kv.write_side(&pool, 0, false, &k_new, n_q, past_len, max_ctx, n_heads, head_dim);
+            self_kv.write_side(&pool, 0, true, &v_new, n_q, past_len, max_ctx, n_heads, head_dim);
+            let mut got_self = vec![0.0f32; n_q * dm];
+            self_kv.self_attn(
+                &pool, 0, &q, max_ctx, n_q, past_len, n_heads, head_dim, &mut got_self,
+            );
+            let self_diff = ref_self
+                .iter()
+                .zip(got_self.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                self_diff < tol,
+                "self_attn use_f16={use_f16}: max_diff={self_diff} >= {tol}"
+            );
+
+            let mut cross_kv = KvCache::new(1, cross_cap * dm, use_f16);
+            cross_kv.write_side(&pool, 0, false, &ek, t_enc, 0, cross_cap, n_heads, head_dim);
+            cross_kv.write_side(&pool, 0, true, &ev, t_enc, 0, cross_cap, n_heads, head_dim);
+            let mut got_cross = vec![0.0f32; n_q * dm];
+            cross_kv.cross_attn(
+                &pool, 0, &q, cross_cap, n_q, t_enc, n_heads, head_dim, &mut got_cross,
+            );
+            let cross_diff = ref_cross
+                .iter()
+                .zip(got_cross.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                cross_diff < tol,
+                "cross_attn use_f16={use_f16}: max_diff={cross_diff} >= {tol}"
+            );
+        }
     }
 }

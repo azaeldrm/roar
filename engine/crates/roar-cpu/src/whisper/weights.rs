@@ -342,16 +342,10 @@ impl LinearWeight {
                 kernels::linear_f32(pool, x_f32, w, bias, m, self.k, self.n, out);
             }
             GgmlType::F16 => {
-                let w = unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), self.n * self.k)
-                };
-                kernels::linear_f16(pool, x_f32, w, bias, m, self.k, self.n, out);
+                kernels::linear_f16_bytes(pool, x_f32, bytes, bias, m, self.k, self.n, out);
             }
             GgmlType::BF16 => {
-                let w = unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), self.n * self.k)
-                };
-                kernels::linear_bf16(pool, x_f32, w, bias, m, self.k, self.n, out);
+                kernels::linear_bf16_bytes(pool, x_f32, bytes, bias, m, self.k, self.n, out);
             }
             _ => unreachable!("validated dtype"),
         }
@@ -455,10 +449,11 @@ pub struct DecBlock {
 }
 
 pub struct WhisperWeights {
-    // Conv1d stem: GGML dims [k=3, c_in, c_out] stored flat as [c_out, c_in, 3]
+    // Conv1d stem: conv0 stored flat as [c_out, c_in, 3];
+    // conv1 reordered once at load to [c_out, 3, c_in] for zero-transpose strided GEMM.
     pub conv0_w: Vec<f32>,
     pub conv0_b: Vec<f32>,
-    pub conv1_w: Vec<f32>,
+    pub conv1_w_tci: Vec<f32>,
     pub conv1_b: Vec<f32>,
 
     // Encoder top
@@ -490,7 +485,17 @@ impl WhisperWeights {
 
         let conv0_w = load_f32_checked(file, "enc.conv.0.weight", &[3, mel_u, d_u])?;
         let conv0_b = load_f32_checked(file, "enc.conv.0.bias", &[d_u])?;
-        let conv1_w = load_f32_checked(file, "enc.conv.1.weight", &[3, d_u, d_u])?;
+        let conv1_w_raw = load_f32_checked(file, "enc.conv.1.weight", &[3, d_u, d_u])?;
+        let mut conv1_w_tci = vec![0.0f32; d * 3 * d];
+        for oc in 0..d {
+            for ic in 0..d {
+                let src = (oc * d + ic) * 3;
+                conv1_w_tci[(oc * 3) * d + ic] = conv1_w_raw[src];
+                conv1_w_tci[(oc * 3 + 1) * d + ic] = conv1_w_raw[src + 1];
+                conv1_w_tci[(oc * 3 + 2) * d + ic] = conv1_w_raw[src + 2];
+            }
+        }
+        drop(conv1_w_raw);
         let conv1_b = load_f32_checked(file, "enc.conv.1.bias", &[d_u])?;
 
         let enc_pos_emb = load_f32_checked(file, "enc.pos_emb.weight", &[d_u, src_pos_u])?;
@@ -720,7 +725,7 @@ impl WhisperWeights {
         Ok(Self {
             conv0_w,
             conv0_b,
-            conv1_w,
+            conv1_w_tci,
             conv1_b,
             enc_pos_emb,
             enc_final_norm_w,

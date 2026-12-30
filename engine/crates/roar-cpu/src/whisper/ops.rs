@@ -47,20 +47,15 @@ pub fn gelu_erf_f32(x: f32) -> f32 {
 }
 
 /// Apply exact-erf GELU in place over `x`.
+#[inline]
 pub fn gelu_erf_inplace(pool: &CpuPool, x: &mut [f32]) {
-    let ptr = x.as_mut_ptr() as usize;
-    let len = x.len();
-    pool.parallel_for(len, 16 * 1024, |s, e| {
-        let slice = unsafe { std::slice::from_raw_parts_mut((ptr as *mut f32).add(s), e - s) };
-        for v in slice.iter_mut() {
-            *v = gelu_erf_f32(*v);
-        }
-    });
+    kernels::gelu_erf_inplace_par(pool, x);
 }
 
 /// Row-wise LayerNorm with affine weight & bias (`eps = 1e-5` for Whisper).
 /// `x` and `out` are `[rows, dim]` row-major. Accumulates mean/var in `f64`.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn layer_norm_rows(
     pool: &CpuPool,
     x: &[f32],
@@ -71,49 +66,32 @@ pub fn layer_norm_rows(
     dim: usize,
     out: &mut [f32],
 ) {
-    assert!(x.len() >= rows * dim && out.len() >= rows * dim);
-    assert!(weight.len() >= dim && bias.len() >= dim);
-    let xp = x.as_ptr() as usize;
-    let op = out.as_mut_ptr() as usize;
-    let wp = weight.as_ptr() as usize;
-    let bp = bias.as_ptr() as usize;
-    let eps_d = f64::from(eps);
-    let inv_dim = 1.0 / (dim as f64);
+    kernels::layer_norm_rows_par(pool, x, weight, bias, eps, rows, dim, out);
+}
 
-    let min_chunk = if rows * dim < 32 * 1024 { rows.max(1) } else { 16 };
-    pool.parallel_for(rows, min_chunk, |r0, r1| {
-        let w = unsafe { std::slice::from_raw_parts(wp as *const f32, dim) };
-        let b = unsafe { std::slice::from_raw_parts(bp as *const f32, dim) };
-        for r in r0..r1 {
-            let off = r * dim;
-            let xr = unsafe { std::slice::from_raw_parts((xp as *const f32).add(off), dim) };
-            let or = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(off), dim) };
-            let mut sum = 0.0f64;
-            for &v in xr {
-                sum += f64::from(v);
-            }
-            let mean = sum * inv_dim;
-            let mut var_sum = 0.0f64;
-            for &v in xr {
-                let d = f64::from(v) - mean;
-                var_sum += d * d;
-            }
-            let inv_std = 1.0 / (var_sum * inv_dim + eps_d).sqrt();
-            for i in 0..dim {
-                let n = ((f64::from(xr[i]) - mean) * inv_std) as f32;
-                or[i] = n * w[i] + b[i];
-            }
-        }
-    });
+/// Fused residual add + row-wise LayerNorm: updates `x[i] += residual[i]` and writes
+/// `out = LN(x) * weight + bias`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn add_layer_norm_rows(
+    pool: &CpuPool,
+    x: &mut [f32],
+    residual: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+    rows: usize,
+    dim: usize,
+    out: &mut [f32],
+) {
+    kernels::add_scaled_layer_norm_rows_par(pool, x, residual, 1.0, weight, bias, eps, rows, dim, out);
 }
 
 /// Element-wise residual addition: `dst[i] += src[i]`.
 #[inline]
 pub fn add_inplace(dst: &mut [f32], src: &[f32]) {
     let n = dst.len().min(src.len());
-    for i in 0..n {
-        dst[i] += src[i];
-    }
+    kernels::add_scaled_inplace(&mut dst[..n], &src[..n], 1.0);
 }
 
 /// Add a `[dim]` bias to each row of a `[rows, dim]` matrix in place.
@@ -203,6 +181,46 @@ pub fn conv1d_cf_to_tf(
         kernels::linear_f32(pool, col, weight, Some(bias), tb, k_in, c_out, out_slice);
         t0 += tb;
     }
+}
+
+/// Zero-transpose stride-2, kernel-3, pad-1 Conv1d from padded time-first input.
+///
+/// - `padded_tf`: shape `[t_in + 2, c_in]` row-major; frame `0` and frame `t_in + 1`
+///   are zeros and frames `1..=t_in` hold the time-first input `[t_in, c_in]`.
+/// - `weight_tci`: shape `[c_out, 3, c_in]` (`weight_tci[(oc * 3 + ki) * c_in + ic]`).
+/// - `bias`: `[c_out]`.
+/// - `out`: time-first `[t_out, c_out]` row-major, where `t_out = (t_in + 2 - 3) / 2 + 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_tf_stride2_pad1(
+    pool: &CpuPool,
+    padded_tf: &[f32],
+    c_in: usize,
+    t_in: usize,
+    weight_tci: &[f32],
+    bias: &[f32],
+    c_out: usize,
+    out: &mut [f32],
+) {
+    if t_in == 0 || c_out == 0 {
+        return;
+    }
+    let t_out = (t_in + 2 - 3) / 2 + 1;
+    let k_in = 3 * c_in;
+    assert!(padded_tf.len() >= (t_in + 2) * c_in);
+    assert!(weight_tci.len() >= c_out * k_in);
+    assert!(bias.len() >= c_out);
+    assert!(out.len() >= t_out * c_out);
+    kernels::linear_f32_strided_x(
+        pool,
+        padded_tf,
+        2 * c_in,
+        weight_tci,
+        Some(bias),
+        t_out,
+        k_in,
+        c_out,
+        out,
+    );
 }
 
 #[cfg(test)]
@@ -317,6 +335,81 @@ mod tests {
                     out2[to * 2 + oc]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn conv1d_tf_stride2_pad1_matches_cf_to_tf() {
+        let pool = CpuPool::new(2);
+        let c_in = 13usize;
+        let c_out = 19usize;
+        let mut im2col = Vec::new();
+
+        let weight_cf: Vec<f32> = (0..c_out * c_in * 3)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let mut weight_tci = vec![0.0f32; c_out * 3 * c_in];
+        for oc in 0..c_out {
+            for ic in 0..c_in {
+                let src = (oc * c_in + ic) * 3;
+                weight_tci[(oc * 3) * c_in + ic] = weight_cf[src];
+                weight_tci[(oc * 3 + 1) * c_in + ic] = weight_cf[src + 1];
+                weight_tci[(oc * 3 + 2) * c_in + ic] = weight_cf[src + 2];
+            }
+        }
+        let bias: Vec<f32> = (0..c_out)
+            .map(|i| ((i as f32) - 9.0) * 0.05)
+            .collect();
+
+        for &t_in in &[1usize, 2, 3, 4, 5, 16, 17, 32] {
+            let t_out = (t_in + 2 - 3) / 2 + 1;
+            let inp_cf: Vec<f32> = (0..c_in * t_in)
+                .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.04)
+                .collect();
+            let mut padded_tf = vec![0.0f32; (t_in + 2) * c_in];
+            for t in 0..t_in {
+                for c in 0..c_in {
+                    padded_tf[(t + 1) * c_in + c] = inp_cf[c * t_in + t];
+                }
+            }
+
+            let mut out_ref = vec![0.0f32; t_out * c_out];
+            conv1d_cf_to_tf(
+                &pool,
+                &inp_cf,
+                c_in,
+                t_in,
+                &weight_cf,
+                &bias,
+                c_out,
+                3,
+                2,
+                1,
+                &mut im2col,
+                &mut out_ref,
+            );
+
+            let mut out_got = vec![0.0f32; t_out * c_out];
+            conv1d_tf_stride2_pad1(
+                &pool,
+                &padded_tf,
+                c_in,
+                t_in,
+                &weight_tci,
+                &bias,
+                c_out,
+                &mut out_got,
+            );
+
+            let max_diff = out_ref
+                .iter()
+                .zip(out_got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "t_in={t_in}: max_diff={max_diff}"
+            );
         }
     }
 }

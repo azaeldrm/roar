@@ -62,6 +62,7 @@ pub struct EncoderState {
     // Quantized activation scratch
     xq: QuantizedMatrix,
     xq_ff: QuantizedMatrix,
+    xq_pos: QuantizedMatrix,
 }
 
 #[inline]
@@ -182,175 +183,10 @@ fn run_ffn_silu(
     lin2_w.linear(file, pool, mid, xq_ff, lin2_b, t, out);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_rel_pos_mhsa(
-    pool: &CpuPool,
-    q: &[f32],       // [t_enc, d_model]
-    k: &[f32],       // [t_enc, d_model]
-    v: &[f32],       // [t_enc, d_model]
-    p: &[f32],       // [pos_len, d_model]
-    pos_u: &[f32],   // [n_heads, head_dim]
-    pos_v: &[f32],   // [n_heads, head_dim]
-    t_enc: usize,
-    t_valid: usize,
-    pos_len: usize,
-    n_heads: usize,
-    head_dim: usize,
-    local_window: Option<(usize, usize)>, // Some((left, right)) when local band active
-    out: &mut [f32], // [t_enc, d_model]
-) {
-    let d_model = n_heads * head_dim;
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let tv = t_valid.min(t_enc);
-
-    let q_ptr = SendConstPtr(q.as_ptr());
-    let k_ptr = SendConstPtr(k.as_ptr());
-    let v_ptr = SendConstPtr(v.as_ptr());
-    let p_ptr = SendConstPtr(p.as_ptr());
-    let u_ptr = SendConstPtr(pos_u.as_ptr());
-    let pv_ptr = SendConstPtr(pos_v.as_ptr());
-    let out_ptr = SendMutPtr(out.as_mut_ptr());
-
-    // Parallelize over heads.
-    pool.parallel_for(n_heads, 1, |h0, h1| {
-        let mut qu = vec![0.0f32; head_dim];
-        let mut qv = vec![0.0f32; head_dim];
-        let mut pos_scores = vec![0.0f32; pos_len];
-        let mut scores = vec![0.0f32; t_enc];
-        let mut acc = vec![0.0f32; head_dim];
-
-        for head in h0..h1 {
-            let h_off = head * head_dim;
-            let u_row = unsafe { std::slice::from_raw_parts(u_ptr.as_ptr().add(h_off), head_dim) };
-            let pv_row = unsafe { std::slice::from_raw_parts(pv_ptr.as_ptr().add(h_off), head_dim) };
-
-            for qi in 0..t_enc {
-                let q_row = unsafe {
-                    std::slice::from_raw_parts(q_ptr.as_ptr().add(qi * d_model + h_off), head_dim)
-                };
-                for c in 0..head_dim {
-                    qu[c] = q_row[c] + u_row[c];
-                    qv[c] = q_row[c] + pv_row[c];
-                }
-
-                // Determine relative-position offset indexing for full vs local attention.
-                // Full attention: pos_len = 2*t_enc - 1, zero_index = t_enc - 1,
-                //   rel offset (qi - ki) maps to pos index (t_enc - 1) + (ki - qi).
-                // Local attention: pos_len = w_left + w_right + 1, zero_index = w_left,
-                //   rel offset (qi - ki) maps to pos index w_left + (ki - qi) when in band.
-                let k_start = match local_window {
-                    Some((w_left, _)) => qi.saturating_sub(w_left),
-                    None => 0,
-                };
-                let k_end = match local_window {
-                    Some((_, w_right)) => (qi + w_right + 1).min(tv),
-                    None => tv,
-                };
-
-                if let Some((w_left, w_right)) = local_window {
-                    let lo = w_left as isize;
-                    let ro = w_right as isize;
-                    scores.fill(f32::NEG_INFINITY);
-                    if k_start < k_end {
-                        for ki in k_start..k_end {
-                            let rel = ki as isize - qi as isize; // in [-w_left, w_right]
-                            if rel < -lo || rel > ro {
-                                continue;
-                            }
-                            let pi = (w_left as isize + rel) as usize;
-                            let k_row = unsafe {
-                                std::slice::from_raw_parts(
-                                    k_ptr.as_ptr().add(ki * d_model + h_off),
-                                    head_dim,
-                                )
-                            };
-                            let p_row = unsafe {
-                                std::slice::from_raw_parts(
-                                    p_ptr.as_ptr().add(pi * d_model + h_off),
-                                    head_dim,
-                                )
-                            };
-                            let mut content = 0.0f32;
-                            let mut pos_s = 0.0f32;
-                            for c in 0..head_dim {
-                                content += qu[c] * k_row[c];
-                                pos_s += qv[c] * p_row[c];
-                            }
-                            scores[ki] = (content + pos_s) * scale;
-                        }
-                    }
-                } else {
-                    // Precompute position scores only for the reachable range [t_enc-1-qi, t_enc-1+tv-1-qi]
-                    let p_base = t_enc - 1;
-                    let p_lo = p_base - qi;
-                    let p_hi = (p_base + tv.saturating_sub(1)).saturating_sub(qi) + 1;
-                    for pi in p_lo..p_hi.min(pos_len) {
-                        let p_row = unsafe {
-                            std::slice::from_raw_parts(
-                                p_ptr.as_ptr().add(pi * d_model + h_off),
-                                head_dim,
-                            )
-                        };
-                        let mut s = 0.0f32;
-                        for c in 0..head_dim {
-                            s += qv[c] * p_row[c];
-                        }
-                        pos_scores[pi] = s;
-                    }
-                    scores.fill(f32::NEG_INFINITY);
-                    for ki in 0..tv {
-                        let k_row = unsafe {
-                            std::slice::from_raw_parts(
-                                k_ptr.as_ptr().add(ki * d_model + h_off),
-                                head_dim,
-                            )
-                        };
-                        let mut content = 0.0f32;
-                        for c in 0..head_dim {
-                            content += qu[c] * k_row[c];
-                        }
-                        let pi = p_base + ki - qi;
-                        scores[ki] = (content + pos_scores[pi]) * scale;
-                    }
-                }
-
-                // Softmax over active keys 0..tv (if tv == 0, output zeros).
-                let out_row = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_ptr.as_ptr().add(qi * d_model + h_off),
-                        head_dim,
-                    )
-                };
-                if tv == 0 || k_start >= k_end {
-                    out_row.fill(0.0);
-                    continue;
-                }
-                kernels::softmax_inplace(&mut scores[..tv]);
-
-                acc.fill(0.0);
-                for (ki, &w) in scores[k_start..k_end].iter().enumerate() {
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let v_row = unsafe {
-                        std::slice::from_raw_parts(
-                            v_ptr.as_ptr().add((k_start + ki) * d_model + h_off),
-                            head_dim,
-                        )
-                    };
-                    for c in 0..head_dim {
-                        acc[c] += w * v_row[c];
-                    }
-                }
-                out_row.copy_from_slice(&acc);
-            }
-        }
-    });
-}
-
 /// Time-major depthwise 1D conv + per-channel LayerNorm + SiLU (for streaming variants).
 #[allow(clippy::too_many_arguments)]
 fn depthwise_conv1d_ln_silu(
+    pool: &CpuPool,
     input: &[f32],
     weight: &[f32],
     bias: &[f32],
@@ -362,42 +198,60 @@ fn depthwise_conv1d_ln_silu(
     kernel_size: usize,
     out: &mut [f32],
 ) {
+    assert!(input.len() >= t_len * channels);
+    assert!(weight.len() >= channels * kernel_size);
+    assert!(bias.len() >= channels);
+    assert!(out.len() >= t_len * channels);
     let pad = (kernel_size - 1) / 2;
     let tv = t_valid.min(t_len);
-    for t in 0..t_len {
-        if t >= tv {
-            out[t * channels..(t + 1) * channels].fill(0.0);
-            continue;
-        }
-        for c in 0..channels {
-            let mut acc = bias[c];
-            let w_row = &weight[c * kernel_size..(c + 1) * kernel_size];
-            for (ki, &wv) in w_row.iter().enumerate() {
+    if tv < t_len {
+        out[tv * channels..t_len * channels].fill(0.0);
+    }
+    if tv == 0 || channels == 0 {
+        return;
+    }
+
+    let in_p = SendConstPtr(input.as_ptr());
+    let w_p = SendConstPtr(weight.as_ptr());
+    let b_p = SendConstPtr(bias.as_ptr());
+    let out_p = SendMutPtr(out.as_mut_ptr());
+    let min_chunk = if tv * channels < 16 * 1024 { tv } else { 8 };
+
+    pool.parallel_for(tv, min_chunk, |t0, t1| {
+        for t in t0..t1 {
+            let out_row = unsafe {
+                std::slice::from_raw_parts_mut(out_p.as_ptr().add(t * channels), channels)
+            };
+            let bias_row = unsafe { std::slice::from_raw_parts(b_p.as_ptr(), channels) };
+            out_row.copy_from_slice(bias_row);
+            for ki in 0..kernel_size {
                 let ti = t as isize + ki as isize - pad as isize;
                 if ti >= 0 && (ti as usize) < tv {
-                    acc += input[(ti as usize) * channels + c] * wv;
+                    let in_row = unsafe {
+                        std::slice::from_raw_parts(
+                            in_p.as_ptr().add((ti as usize) * channels),
+                            channels,
+                        )
+                    };
+                    for (c, out_v) in out_row.iter_mut().enumerate() {
+                        let wv = unsafe { *w_p.as_ptr().add(c * kernel_size + ki) };
+                        *out_v += in_row[c] * wv;
+                    }
                 }
             }
-            out[t * channels + c] = acc;
         }
-        let row = &mut out[t * channels..(t + 1) * channels];
-        let inv_c = 1.0 / channels as f64;
-        let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_c;
-        let var = row
-            .iter()
-            .map(|&v| {
-                let d = f64::from(v) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            * inv_c;
-        let inv_std = (1.0 / (var + f64::from(NORM_EPS)).sqrt()) as f32;
-        let mean_f = mean as f32;
-        for c in 0..channels {
-            let y = ((row[c] - mean_f) * inv_std) * ln_w[c] + ln_b[c];
-            row[c] = y / (1.0 + (-y).exp());
-        }
-    }
+    });
+
+    kernels::layer_norm_inplace_par(
+        pool,
+        &mut out[..tv * channels],
+        ln_w,
+        ln_b,
+        NORM_EPS,
+        tv,
+        channels,
+    );
+    kernels::silu_inplace(&mut out[..tv * channels]);
 }
 
 /// Run the 8x DwStriding Conv2d subsampling stem (`ReLU` activation) + linear projection.
@@ -452,7 +306,7 @@ fn run_subsampling_stem(
         1,
         &mut state.sub_a,
     );
-    relu_inplace(&mut state.sub_a);
+    kernels::relu_inplace_par(pool, &mut state.sub_a);
     if hp.kestrel_length_masking {
         zero_padded_nchw(&mut state.sub_a, sc, t_full, lens[1], f_cur);
     }
@@ -500,7 +354,7 @@ fn run_subsampling_stem(
             sc,
             &mut state.sub_a[..len],
         );
-        relu_inplace(&mut state.sub_a[..len]);
+        kernels::relu_inplace_par(pool, &mut state.sub_a[..len]);
         if hp.kestrel_length_masking && !mask_after_stride {
             zero_padded_nchw(&mut state.sub_a[..len], sc, t_full, stage_valid, f_cur);
         }
@@ -565,16 +419,18 @@ fn run_conformer_block(
     let d_ff = hp.enc_d_ff;
     let nh = hp.enc_n_heads;
     let hd = hp.enc_head_dim;
+    let td = t_enc * d;
 
     // 1. Macaron FF1: x += 0.5 * FF1(LN_ff1(x))
-    layer_norm_rows(
-        &state.x,
+    kernels::layer_norm_rows_par(
+        pool,
+        &state.x[..td],
         &blk.norm_ff1_w,
         &blk.norm_ff1_b,
         NORM_EPS,
         t_enc,
         d,
-        &mut state.h,
+        &mut state.h[..td],
     );
     if blk.ff1_lin1_w.needs_q8_activation() {
         kernels::quantize_matrix_q8_0(pool, &state.h, t_enc, d, &mut state.xq);
@@ -594,17 +450,19 @@ fn run_conformer_block(
         &mut state.ff_mid,
         &mut state.ff_out,
     );
-    kernels::add_scaled_inplace(&mut state.x[..t_enc * d], &state.ff_out[..t_enc * d], 0.5);
 
-    // 2. RelPosMHSA: x += Out(RelPosMHSA(Q, K, V, P))
-    layer_norm_rows(
-        &state.x,
+    // 2. RelPosMHSA: x += 0.5 * ff_out; h = LN_attn(x); x += Out(RelPosMHSA(Q, K, V, P))
+    kernels::add_scaled_layer_norm_rows_par(
+        pool,
+        &mut state.x[..td],
+        &state.ff_out[..td],
+        0.5,
         &blk.norm_attn_w,
         &blk.norm_attn_b,
         NORM_EPS,
         t_enc,
         d,
-        &mut state.h,
+        &mut state.h[..td],
     );
     if blk.attn_q_w.needs_q8_activation()
         || blk.attn_k_w.needs_q8_activation()
@@ -639,23 +497,20 @@ fn run_conformer_block(
         t_enc,
         &mut state.v,
     );
-    if blk.attn_pos_w.needs_q8_activation() {
-        kernels::quantize_matrix_q8_0(pool, &state.pos_emb, pos_len, d, &mut state.xq_ff);
-    }
     blk.attn_pos_w.linear(
         file,
         pool,
         &state.pos_emb,
-        &state.xq_ff,
+        &state.xq_pos,
         None,
         pos_len,
         &mut state.p_proj,
     );
-    run_rel_pos_mhsa(
+    kernels::rel_pos_mhsa_par(
         pool,
-        &state.q[..t_enc * d],
-        &state.k[..t_enc * d],
-        &state.v[..t_enc * d],
+        &state.q[..td],
+        &state.k[..td],
+        &state.v[..td],
         &state.p_proj[..pos_len * d],
         &blk.attn_pos_u,
         &blk.attn_pos_v,
@@ -665,7 +520,7 @@ fn run_conformer_block(
         nh,
         hd,
         local_window,
-        &mut state.attn_ctx[..t_enc * d],
+        &mut state.attn_ctx[..td],
     );
     if blk.attn_out_w.needs_q8_activation() {
         kernels::quantize_matrix_q8_0(pool, &state.attn_ctx, t_enc, d, &mut state.xq);
@@ -679,17 +534,19 @@ fn run_conformer_block(
         t_enc,
         &mut state.proj_out,
     );
-    kernels::add_scaled_inplace(&mut state.x[..t_enc * d], &state.proj_out[..t_enc * d], 1.0);
 
-    // 3. Conv module: x += PW2(SiLU(BN/LN(DW(GLU(PW1(LN_conv(x)))))))
-    layer_norm_rows(
-        &state.x,
+    // 3. Conv module: x += proj_out; h = LN_conv(x); x += PW2(SiLU(BN/LN(DW(GLU(PW1(h))))))
+    kernels::add_scaled_layer_norm_rows_par(
+        pool,
+        &mut state.x[..td],
+        &state.proj_out[..td],
+        1.0,
         &blk.norm_conv_w,
         &blk.norm_conv_b,
         NORM_EPS,
         t_enc,
         d,
-        &mut state.h,
+        &mut state.h[..td],
     );
     if blk.conv_pw1_w.needs_q8_activation() {
         kernels::quantize_matrix_q8_0(pool, &state.h, t_enc, d, &mut state.xq);
@@ -703,12 +560,12 @@ fn run_conformer_block(
         t_enc,
         &mut state.conv_pw1,
     );
-    kernels::glu_rows(&state.conv_pw1[..t_enc * 2 * d], t_enc, d, &mut state.conv_glu[..t_enc * d]);
+    kernels::glu_rows(&state.conv_pw1[..t_enc * 2 * d], t_enc, d, &mut state.conv_glu[..td]);
     let dw_bias = blk.conv_dw_b.as_deref().unwrap_or(zero_d);
     if hp.enc_conv_norm_type == ConvNormType::BatchNorm {
         kernels::depthwise_conv1d_bn_silu(
             pool,
-            &state.conv_glu[..t_enc * d],
+            &state.conv_glu[..td],
             &blk.conv_dw_w,
             dw_bias,
             &blk.conv_bn_alpha,
@@ -717,11 +574,12 @@ fn run_conformer_block(
             t_valid,
             d,
             hp.enc_conv_kernel,
-            &mut state.conv_dw[..t_enc * d],
+            &mut state.conv_dw[..td],
         );
     } else {
         depthwise_conv1d_ln_silu(
-            &state.conv_glu[..t_enc * d],
+            pool,
+            &state.conv_glu[..td],
             &blk.conv_dw_w,
             dw_bias,
             &blk.conv_bn_alpha,
@@ -730,7 +588,7 @@ fn run_conformer_block(
             t_valid,
             d,
             hp.enc_conv_kernel,
-            &mut state.conv_dw[..t_enc * d],
+            &mut state.conv_dw[..td],
         );
     }
     if blk.conv_pw2_w.needs_q8_activation() {
@@ -745,17 +603,19 @@ fn run_conformer_block(
         t_enc,
         &mut state.conv_pw2,
     );
-    kernels::add_scaled_inplace(&mut state.x[..t_enc * d], &state.conv_pw2[..t_enc * d], 1.0);
 
-    // 4. Macaron FF2: x += 0.5 * FF2(LN_ff2(x))
-    layer_norm_rows(
-        &state.x,
+    // 4. Macaron FF2: x += conv_pw2; h = LN_ff2(x); ff_out = FF2(h)
+    kernels::add_scaled_layer_norm_rows_par(
+        pool,
+        &mut state.x[..td],
+        &state.conv_pw2[..td],
+        1.0,
         &blk.norm_ff2_w,
         &blk.norm_ff2_b,
         NORM_EPS,
         t_enc,
         d,
-        &mut state.h,
+        &mut state.h[..td],
     );
     if blk.ff2_lin1_w.needs_q8_activation() {
         kernels::quantize_matrix_q8_0(pool, &state.h, t_enc, d, &mut state.xq);
@@ -775,18 +635,18 @@ fn run_conformer_block(
         &mut state.ff_mid,
         &mut state.ff_out,
     );
-    kernels::add_scaled_inplace(&mut state.x[..t_enc * d], &state.ff_out[..t_enc * d], 0.5);
 
-    // 5. Final per-block LayerNorm (norm_out)
-    state.h.copy_from_slice(&state.x[..t_enc * d]);
-    layer_norm_rows(
-        &state.h,
+    // 5. Residual + final per-block LayerNorm (norm_out) in place
+    kernels::add_scaled_layer_norm_inplace_par(
+        pool,
+        &mut state.x[..td],
+        &state.ff_out[..td],
+        0.5,
         &blk.norm_out_w,
         &blk.norm_out_b,
         NORM_EPS,
         t_enc,
         d,
-        &mut state.x[..t_enc * d],
     );
 }
 
@@ -843,6 +703,9 @@ pub fn run_encoder(
         (2 * t_enc - 1, t_enc - 1)
     };
     fill_rel_pos_emb(d, pos_len, zero_index, &mut state.pos_emb);
+    if w.blocks.iter().any(|b| b.attn_pos_w.needs_q8_activation()) {
+        kernels::quantize_matrix_q8_0(pool, &state.pos_emb, pos_len, d, &mut state.xq_pos);
+    }
 
     // Resize per-block scratch buffers once.
     state.h.resize(t_enc * d, 0.0);

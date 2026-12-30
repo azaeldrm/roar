@@ -350,7 +350,7 @@ pub fn run_encoder(
             t_valid,
             &mut state.proj_out,
         );
-        kernels::add_scaled_inplace(&mut state.x, &state.proj_out, 1.0);
+        kernels::add_inplace_par(pool, &mut state.x, &state.proj_out);
 
         // 3. Conformer depthwise convolution module with folded BatchNorm + SiLU
         kernels::rms_norm_rows(
@@ -399,7 +399,7 @@ pub fn run_encoder(
             t_valid,
             &mut state.conv_pw2,
         );
-        kernels::add_scaled_inplace(&mut state.x, &state.conv_pw2, 1.0);
+        kernels::add_inplace_par(pool, &mut state.x, &state.conv_pw2);
 
         // 4. Half-step SwiGLU FFN 2
         kernels::rms_norm_rows(

@@ -66,6 +66,42 @@ pub fn build_fallback_tiers(cfg: &FallbackConfig, has_prev_tokens: bool) -> Vec<
     tiers
 }
 
+/// Packed bitmask of suppressed token IDs (1 bit per vocab entry).
+#[derive(Debug, Clone)]
+pub struct SuppressBitmask {
+    vocab_size: usize,
+    words: Vec<u64>,
+}
+
+impl SuppressBitmask {
+    pub fn new(vocab_size: usize, ids: &[i32]) -> Self {
+        let mut mask = Self {
+            vocab_size,
+            words: vec![0u64; vocab_size.div_ceil(64)],
+        };
+        mask.merge(ids);
+        mask
+    }
+
+    pub fn merge(&mut self, ids: &[i32]) {
+        for &id in ids {
+            if id >= 0 && (id as usize) < self.vocab_size {
+                let u = id as usize;
+                self.words[u / 64] |= 1u64 << (u % 64);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_suppressed(&self, idx: usize) -> bool {
+        if let Some(&w) = self.words.get(idx / 64) {
+            (w & (1u64 << (idx % 64))) != 0
+        } else {
+            false
+        }
+    }
+}
+
 /// Mask suppressed token IDs to `-INFINITY`.
 #[inline]
 pub fn suppress_tokens_inplace(logits: &mut [f32], ids: &[i32]) {
@@ -75,6 +111,129 @@ pub fn suppress_tokens_inplace(logits: &mut [f32], ids: &[i32]) {
             logits[id as usize] = f32::NEG_INFINITY;
         }
     }
+}
+
+/// Single-pass-per-word greedy argmax + raw unscaled logprob without mutating `logits`.
+/// Matches `suppress_tokens_inplace(logits, ids); argmax_and_logprob(logits)` bit-for-bit.
+pub fn greedy_pick_bitmask(logits: &[f32], mask: &SuppressBitmask) -> (i32, f32) {
+    let n = logits.len();
+    if n == 0 {
+        return (0, f32::NEG_INFINITY);
+    }
+
+    let mut best_id = 0usize;
+    let mut best_l = if mask.is_suppressed(0) {
+        f32::NEG_INFINITY
+    } else {
+        logits[0]
+    };
+    let mut max_l = if best_l.is_finite() {
+        best_l
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    let n_full = n / 64;
+    for wi in 0..n_full {
+        let base = wi * 64;
+        let word = mask.words.get(wi).copied().unwrap_or(0);
+        if word == 0 {
+            for j in 0..64 {
+                let l = logits[base + j];
+                if l > best_l {
+                    best_l = l;
+                    best_id = base + j;
+                }
+                if l.is_finite() && l > max_l {
+                    max_l = l;
+                }
+            }
+        } else {
+            let mut allowed = !word;
+            while allowed != 0 {
+                let bit = allowed.trailing_zeros() as usize;
+                allowed &= allowed - 1;
+                let idx = base + bit;
+                let l = logits[idx];
+                if l > best_l {
+                    best_l = l;
+                    best_id = idx;
+                }
+                if l.is_finite() && l > max_l {
+                    max_l = l;
+                }
+            }
+        }
+    }
+
+    let tail_base = n_full * 64;
+    let tail_len = n - tail_base;
+    if tail_len > 0 {
+        let word = mask.words.get(n_full).copied().unwrap_or(0);
+        let valid_bits = (1u64 << tail_len) - 1;
+        let mut allowed = (!word) & valid_bits;
+        while allowed != 0 {
+            let bit = allowed.trailing_zeros() as usize;
+            allowed &= allowed - 1;
+            let idx = tail_base + bit;
+            let l = logits[idx];
+            if l > best_l {
+                best_l = l;
+                best_id = idx;
+            }
+            if l.is_finite() && l > max_l {
+                max_l = l;
+            }
+        }
+    }
+
+    let lp = if !max_l.is_finite() {
+        f32::NEG_INFINITY
+    } else {
+        let mut sum_exp = 0.0f64;
+        for wi in 0..n_full {
+            let base = wi * 64;
+            let word = mask.words.get(wi).copied().unwrap_or(0);
+            if word == 0 {
+                for &l in &logits[base..base + 64] {
+                    if l.is_finite() {
+                        sum_exp += f64::from(l - max_l).exp();
+                    }
+                }
+            } else {
+                let mut allowed = !word;
+                while allowed != 0 {
+                    let bit = allowed.trailing_zeros() as usize;
+                    allowed &= allowed - 1;
+                    let l = logits[base + bit];
+                    if l.is_finite() {
+                        sum_exp += f64::from(l - max_l).exp();
+                    }
+                }
+            }
+        }
+        if tail_len > 0 {
+            let word = mask.words.get(n_full).copied().unwrap_or(0);
+            let valid_bits = (1u64 << tail_len) - 1;
+            let mut allowed = (!word) & valid_bits;
+            while allowed != 0 {
+                let bit = allowed.trailing_zeros() as usize;
+                allowed &= allowed - 1;
+                let l = logits[tail_base + bit];
+                if l.is_finite() {
+                    sum_exp += f64::from(l - max_l).exp();
+                }
+            }
+        }
+        if sum_exp <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            let log_z = max_l + sum_exp.ln() as f32;
+            best_l - log_z
+        }
+    };
+
+    (best_id as i32, lp)
 }
 
 /// Compute `log_softmax(logits)[token_id]` on **raw unscaled logits**
@@ -655,5 +814,61 @@ mod tests {
         assert!(p > FallbackConfig::default().no_speech_thold);
         assert_eq!(no_speech_prob(&logits, -1), 0.0);
         assert_eq!(no_speech_prob(&logits, 99), 0.0);
+    }
+
+    #[test]
+    fn greedy_pick_bitmask_matches_suppress_and_argmax_bit_for_bit() {
+        let assert_exact = |raw: &[f32], suppress: &[i32], begin_suppress: &[i32]| {
+            let mut ref_logits = raw.to_vec();
+            suppress_tokens_inplace(&mut ref_logits, suppress);
+            suppress_tokens_inplace(&mut ref_logits, begin_suppress);
+            let expected = argmax_and_logprob(&ref_logits);
+
+            let mut mask = SuppressBitmask::new(raw.len(), suppress);
+            mask.merge(begin_suppress);
+            let got = greedy_pick_bitmask(raw, &mask);
+
+            assert_eq!(got.0, expected.0, "id mismatch");
+            if expected.1.is_nan() {
+                assert!(got.1.is_nan(), "expected NaN, got {}", got.1);
+            } else {
+                assert_eq!(
+                    got.1.to_bits(),
+                    expected.1.to_bits(),
+                    "logprob bits mismatch: got {} vs expected {}",
+                    got.1,
+                    expected.1
+                );
+            }
+        };
+
+        // Empty slice
+        assert_exact(&[], &[], &[]);
+
+        // Non-multiple-of-64 vocab with multiple suppressed blocks + clean blocks
+        let mut big: Vec<f32> = (0..300)
+            .map(|i| (((i * 43 + 7) % 113) as f32 - 56.0) * 0.1)
+            .collect();
+        big[0] = 99.0; // suppressed index 0
+        big[63] = 50.0; // block boundary
+        big[64] = 12.5;
+        big[299] = 12.5; // tie in tail (lower index 64 must win)
+        assert_exact(&big, &[0, 63, 128, 255, 298, -1, 999], &[1, 65, 297]);
+
+        // All suppressed
+        let small = [1.0f32, 2.0, 3.0, 4.0];
+        assert_exact(&small, &[0, 1, 2, 3], &[]);
+
+        // NaN and -inf logits (both index 0 and middle)
+        let specials1 = [f32::NEG_INFINITY, f32::NAN, 1.5, f32::NEG_INFINITY, 2.5];
+        assert_exact(&specials1, &[4], &[]);
+        let specials2 = [f32::NAN, 1.0, 2.0, 3.0];
+        assert_exact(&specials2, &[3], &[]);
+        let specials3 = [f32::NAN, 1.0, 2.0, 3.0];
+        assert_exact(&specials3, &[0], &[]);
+
+        // Exact multiple of 64
+        let exact64: Vec<f32> = (0..128).map(|i| (i as f32) * 0.05).collect();
+        assert_exact(&exact64, &[127, 126], &[125]);
     }
 }

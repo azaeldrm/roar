@@ -415,16 +415,10 @@ impl LinearWeight {
                 kernels::linear_f32(pool, x_f32, w, bias, m, self.k, self.n, out);
             }
             GgmlType::F16 => {
-                let w = unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), self.n * self.k)
-                };
-                kernels::linear_f16(pool, x_f32, w, bias, m, self.k, self.n, out);
+                kernels::linear_f16_bytes(pool, x_f32, bytes, bias, m, self.k, self.n, out);
             }
             GgmlType::BF16 => {
-                let w = unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), self.n * self.k)
-                };
-                kernels::linear_bf16(pool, x_f32, w, bias, m, self.k, self.n, out);
+                kernels::linear_bf16_bytes(pool, x_f32, bytes, bias, m, self.k, self.n, out);
             }
             _ => unreachable!("validated dtype"),
         }

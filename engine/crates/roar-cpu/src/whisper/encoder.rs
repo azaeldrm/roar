@@ -5,7 +5,10 @@ use roar_core::{LayerObserver, RoarError, RoarResult};
 use crate::kernels::{self, QuantizedMatrix};
 use crate::pool::CpuPool;
 
-use super::ops::{conv1d_cf_to_tf, gelu_erf_inplace, layer_norm_rows, add_inplace, LAYER_NORM_EPS};
+use super::ops::{
+    add_inplace, add_layer_norm_rows, conv1d_cf_to_tf, conv1d_tf_stride2_pad1, gelu_erf_inplace,
+    layer_norm_rows, LAYER_NORM_EPS,
+};
 use super::weights::{WhisperHParams, WhisperWeights};
 
 /// Reusable scratch buffers for the Whisper encoder.
@@ -13,7 +16,6 @@ use super::weights::{WhisperHParams, WhisperWeights};
 pub struct EncoderState {
     im2col: Vec<f32>,
     stem_a: Vec<f32>,
-    conv0_cf: Vec<f32>,
     x: Vec<f32>,
     h: Vec<f32>,
     q: Vec<f32>,
@@ -63,8 +65,13 @@ pub fn run_encoder(
         return Err(RoarError::invalid_arg("whisper: mel buffer too short"));
     }
 
-    // Conv1d stem 0: [n_mels, n_mel_frames] -> [n_mel_frames, d] (k=3, s=1, p=1) + GELU(erf)
-    state.stem_a.resize(n_mel_frames * d, 0.0);
+    // Conv1d stem 0: [n_mels, n_mel_frames] -> padded [n_mel_frames + 2, d] (k=3, s=1, p=1) + GELU(erf)
+    // Frame 0 and frame n_mel_frames + 1 stay zero so conv1 reads straight from time-first layout.
+    let stem_len = n_mel_frames * d;
+    let padded_len = (n_mel_frames + 2) * d;
+    state.stem_a.resize(padded_len, 0.0);
+    state.stem_a[..d].fill(0.0);
+    state.stem_a[d + stem_len..padded_len].fill(0.0);
     conv1d_cf_to_tf(
         pool,
         mel_cf,
@@ -77,57 +84,69 @@ pub fn run_encoder(
         1,
         1,
         &mut state.im2col,
-        &mut state.stem_a,
+        &mut state.stem_a[d..d + stem_len],
     );
-    gelu_erf_inplace(pool, &mut state.stem_a[..n_mel_frames * d]);
+    gelu_erf_inplace(pool, &mut state.stem_a[d..d + stem_len]);
 
     if cancel.is_cancelled() {
         return Err(RoarError::cancelled());
     }
 
-    // Transpose [n_mel_frames, d] -> [d, n_mel_frames] for conv1.
-    state.conv0_cf.resize(d * n_mel_frames, 0.0);
-    let stem_ptr = state.stem_a.as_ptr() as usize;
-    let cf_ptr = state.conv0_cf.as_mut_ptr() as usize;
-    pool.parallel_for(d, 16, |c0, c1| {
-        let src = unsafe { std::slice::from_raw_parts(stem_ptr as *const f32, n_mel_frames * d) };
-        for c in c0..c1 {
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut((cf_ptr as *mut f32).add(c * n_mel_frames), n_mel_frames)
-            };
-            for t in 0..n_mel_frames {
-                dst[t] = src[t * d + c];
-            }
-        }
-    });
-
-    // Conv1d stem 1: [d, n_mel_frames] -> [t_enc, d] (k=3, s=2, p=1) + GELU(erf)
+    // Conv1d stem 1: padded [n_mel_frames + 2, d] -> [t_enc, d] (k=3, s=2, p=1) + GELU(erf)
     let td = t_enc * d;
     state.x.resize(td, 0.0);
-    conv1d_cf_to_tf(
+    conv1d_tf_stride2_pad1(
         pool,
-        &state.conv0_cf[..d * n_mel_frames],
+        &state.stem_a[..padded_len],
         d,
         n_mel_frames,
-        &w.conv1_w,
+        &w.conv1_w_tci,
         &w.conv1_b,
         d,
-        3,
-        2,
-        1,
-        &mut state.im2col,
         &mut state.x[..td],
     );
     gelu_erf_inplace(pool, &mut state.x[..td]);
 
-    // Add learned positional embedding [t_enc, d].
-    add_inplace(&mut state.x[..td], &w.enc_pos_emb[..td]);
+    state.h.resize(td, 0.0);
+    if w.enc_blocks.is_empty() {
+        add_inplace(&mut state.x[..td], &w.enc_pos_emb[..td]);
+        if let Some(obs) = observer.as_deref_mut() {
+            obs.observe("encoder_stem", &[t_enc, d], &state.x[..td]);
+        }
+        out_enc.resize(td, 0.0);
+        layer_norm_rows(
+            pool,
+            &state.x[..td],
+            &w.enc_final_norm_w,
+            &w.enc_final_norm_b,
+            LAYER_NORM_EPS,
+            t_enc,
+            d,
+            &mut out_enc[..td],
+        );
+        if let Some(obs) = observer {
+            obs.observe("encoder_out", &[t_enc, d], &out_enc[..td]);
+        }
+        return Ok(t_enc);
+    }
+
+    // Fuse learned positional embedding add + block 0 attn LayerNorm.
+    add_layer_norm_rows(
+        pool,
+        &mut state.x[..td],
+        &w.enc_pos_emb[..td],
+        &w.enc_blocks[0].norm_attn_w,
+        &w.enc_blocks[0].norm_attn_b,
+        LAYER_NORM_EPS,
+        t_enc,
+        d,
+        &mut state.h[..td],
+    );
 
     if let Some(obs) = observer.as_deref_mut() {
         obs.observe("encoder_stem", &[t_enc, d], &state.x[..td]);
     }
 
-    state.h.resize(td, 0.0);
     state.q.resize(td, 0.0);
     state.k.resize(td, 0.0);
     state.v.resize(td, 0.0);
@@ -135,22 +154,13 @@ pub fn run_encoder(
     state.proj_out.resize(td, 0.0);
     state.ff.resize(t_enc * d_ff, 0.0);
 
+    let last_li = w.enc_blocks.len() - 1;
     for (li, block) in w.enc_blocks.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(RoarError::cancelled());
         }
 
-        // Pre-LN self-attention
-        layer_norm_rows(
-            pool,
-            &state.x[..td],
-            &block.norm_attn_w,
-            &block.norm_attn_b,
-            LAYER_NORM_EPS,
-            t_enc,
-            d,
-            &mut state.h[..td],
-        );
+        // state.h already contains LN_attn(state.x).
         if block.attn_q_w.needs_q8_activation()
             || block.attn_k_w.needs_q8_activation()
             || block.attn_v_w.needs_q8_activation()
@@ -209,12 +219,12 @@ pub fn run_encoder(
             t_enc,
             &mut state.proj_out[..td],
         );
-        add_inplace(&mut state.x[..td], &state.proj_out[..td]);
 
-        // Pre-LN FFN: fc2(GELU_erf(fc1(LN(x))))
-        layer_norm_rows(
+        // Fuse residual add + Pre-LN FFN norm.
+        add_layer_norm_rows(
             pool,
-            &state.x[..td],
+            &mut state.x[..td],
+            &state.proj_out[..td],
             &block.norm_ffn_w,
             &block.norm_ffn_b,
             LAYER_NORM_EPS,
@@ -222,6 +232,8 @@ pub fn run_encoder(
             d,
             &mut state.h[..td],
         );
+
+        // FFN: fc2(GELU_erf(fc1(LN(x))))
         if block.ffn_fc1_w.needs_q8_activation() {
             kernels::quantize_matrix_q8_0(pool, &state.h[..td], t_enc, d, &mut state.xq);
         }
@@ -247,26 +259,41 @@ pub fn run_encoder(
             t_enc,
             &mut state.proj_out[..td],
         );
-        add_inplace(&mut state.x[..td], &state.proj_out[..td]);
+
+        // Fuse post-FFN residual add + next block's attn norm (or final norm).
+        if li < last_li {
+            let next = &w.enc_blocks[li + 1];
+            add_layer_norm_rows(
+                pool,
+                &mut state.x[..td],
+                &state.proj_out[..td],
+                &next.norm_attn_w,
+                &next.norm_attn_b,
+                LAYER_NORM_EPS,
+                t_enc,
+                d,
+                &mut state.h[..td],
+            );
+        } else {
+            out_enc.resize(td, 0.0);
+            add_layer_norm_rows(
+                pool,
+                &mut state.x[..td],
+                &state.proj_out[..td],
+                &w.enc_final_norm_w,
+                &w.enc_final_norm_b,
+                LAYER_NORM_EPS,
+                t_enc,
+                d,
+                &mut out_enc[..td],
+            );
+        }
 
         if let Some(obs) = observer.as_deref_mut() {
             let name = format!("encoder_layer_{li}");
             obs.observe(&name, &[t_enc, d], &state.x[..td]);
         }
     }
-
-    // Final LayerNorm
-    out_enc.resize(td, 0.0);
-    layer_norm_rows(
-        pool,
-        &state.x[..td],
-        &w.enc_final_norm_w,
-        &w.enc_final_norm_b,
-        LAYER_NORM_EPS,
-        t_enc,
-        d,
-        &mut out_enc[..td],
-    );
 
     if let Some(obs) = observer {
         obs.observe("encoder_out", &[t_enc, d], &out_enc[..td]);

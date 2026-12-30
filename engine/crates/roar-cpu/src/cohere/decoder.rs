@@ -20,18 +20,20 @@ pub struct DecodeResult {
 /// Reusable KV caches and scratch buffers for the Cohere decoder.
 pub struct DecoderState {
     max_ctx: usize,
+    cross_cap: usize,
     kv_dim: usize,
     dm: usize,
 
-    // Per-layer caches:
-    // self_k/v[l]: [max_ctx, n_kv_heads * head_dim]
-    // cross_k/v[l]: [t_valid, n_heads * head_dim]
+    // Per-layer head-major caches:
+    // self_k/v[l]: [n_kv_heads, max_ctx, head_dim]
+    // cross_k/v[l]: [n_heads, cross_cap, head_dim]
     self_k: Vec<Vec<f32>>,
     self_v: Vec<Vec<f32>>,
     cross_k: Vec<Vec<f32>>,
     cross_v: Vec<Vec<f32>>,
 
     // Scratch buffers reused across prefill and step calls.
+    cross_tmp: Vec<f32>,
     x: Vec<f32>,
     h: Vec<f32>,
     q: Vec<f32>,
@@ -53,31 +55,36 @@ impl DecoderState {
     pub fn new(hp: &HParams, max_cross_frames: usize) -> Self {
         let max_ctx = hp.gen_max_length;
         let dm = hp.dec_d_model;
-        let kv_dim = hp.dec_n_kv_heads * hp.dec_head_dim;
+        let nh = hp.dec_n_heads;
+        let n_kv = hp.dec_n_kv_heads;
+        let hd = hp.dec_head_dim;
+        let kv_dim = n_kv * hd;
         let n_layers = hp.dec_n_layers;
         let cross_cap = max_cross_frames.max(1);
 
         let self_k = (0..n_layers)
-            .map(|_| vec![0.0f32; max_ctx * kv_dim])
+            .map(|_| vec![0.0f32; n_kv * max_ctx * hd])
             .collect();
         let self_v = (0..n_layers)
-            .map(|_| vec![0.0f32; max_ctx * kv_dim])
+            .map(|_| vec![0.0f32; n_kv * max_ctx * hd])
             .collect();
         let cross_k = (0..n_layers)
-            .map(|_| vec![0.0f32; cross_cap * dm])
+            .map(|_| vec![0.0f32; nh * cross_cap * hd])
             .collect();
         let cross_v = (0..n_layers)
-            .map(|_| vec![0.0f32; cross_cap * dm])
+            .map(|_| vec![0.0f32; nh * cross_cap * hd])
             .collect();
 
         Self {
             max_ctx,
+            cross_cap,
             kv_dim,
             dm,
             self_k,
             self_v,
             cross_k,
             cross_v,
+            cross_tmp: Vec::new(),
             x: Vec::new(),
             h: Vec::new(),
             q: Vec::new(),
@@ -97,16 +104,19 @@ impl DecoderState {
     }
 
     fn ensure_cross_cap(&mut self, t_valid: usize) {
-        let need = t_valid * self.dm;
-        for ck in &mut self.cross_k {
-            if ck.len() < need {
+        if t_valid > self.cross_cap {
+            self.cross_cap = t_valid;
+            let need = self.cross_cap * self.dm;
+            for ck in &mut self.cross_k {
                 ck.resize(need, 0.0);
             }
-        }
-        for cv in &mut self.cross_v {
-            if cv.len() < need {
+            for cv in &mut self.cross_v {
                 cv.resize(need, 0.0);
             }
+        }
+        let tmp_need = t_valid * self.dm;
+        if self.cross_tmp.len() < tmp_need {
+            self.cross_tmp.resize(tmp_need, 0.0);
         }
     }
 
@@ -163,6 +173,28 @@ fn pick_token(
     best
 }
 
+fn pack_head_major(
+    src: &[f32],
+    dst: &mut [f32],
+    n_tok: usize,
+    tok_offset: usize,
+    n_heads: usize,
+    head_cap: usize,
+    head_dim: usize,
+) {
+    let row_stride = n_heads * head_dim;
+    let head_mat = head_cap * head_dim;
+    for t in 0..n_tok {
+        let src_row = &src[t * row_stride..(t + 1) * row_stride];
+        let dst_t_off = (tok_offset + t) * head_dim;
+        for h in 0..n_heads {
+            let s = h * head_dim;
+            let d = h * head_mat + dst_t_off;
+            dst[d..d + head_dim].copy_from_slice(&src_row[s..s + head_dim]);
+        }
+    }
+}
+
 fn prepare_cross_kv(
     file: &GgufFile,
     pool: &CpuPool,
@@ -177,6 +209,7 @@ fn prepare_cross_kv(
     let nh = hp.dec_n_heads;
     let hd = hp.dec_head_dim;
     let eps = hp.dec_rms_eps;
+    let cross_cap = state.cross_cap;
 
     let any_q8 = w
         .dec_blocks
@@ -188,13 +221,15 @@ fn prepare_cross_kv(
 
     let need = t_valid * dm;
     for (l, b) in w.dec_blocks.iter().enumerate() {
-        let ck = &mut state.cross_k[l][..need];
-        let cv = &mut state.cross_v[l][..need];
+        let tmp = &mut state.cross_tmp[..need];
         b.cross_k_w
-            .linear(file, pool, enc_dec, &state.xq, None, t_valid, ck);
-        kernels::rms_norm_heads_inplace(ck, &b.cross_k_norm, eps, t_valid, nh, hd);
+            .linear(file, pool, enc_dec, &state.xq, None, t_valid, tmp);
+        kernels::rms_norm_heads_inplace(tmp, &b.cross_k_norm, eps, t_valid, nh, hd);
+        pack_head_major(tmp, &mut state.cross_k[l], t_valid, 0, nh, cross_cap, hd);
+
         b.cross_v_w
-            .linear(file, pool, enc_dec, &state.xq, None, t_valid, cv);
+            .linear(file, pool, enc_dec, &state.xq, None, t_valid, tmp);
+        pack_head_major(tmp, &mut state.cross_v[l], t_valid, 0, nh, cross_cap, hd);
     }
 }
 
@@ -215,7 +250,6 @@ fn run_decoder_forward(
     let nh = hp.dec_n_heads;
     let n_kv = hp.dec_n_kv_heads;
     let hd = hp.dec_head_dim;
-    let kv_dim = state.kv_dim;
     let eps = hp.dec_rms_eps;
 
     state.ensure_token_scratch(n_tok, hp);
@@ -241,9 +275,8 @@ fn run_decoder_forward(
         &mut state.rope_sin,
     );
 
-    let cross_len = t_valid * dm;
-    let cache_start = past_len * kv_dim;
-    let cache_end = (past_len + n_tok) * kv_dim;
+    let max_ctx = state.max_ctx;
+    let cross_cap = state.cross_cap;
 
     for (l, b) in w.dec_blocks.iter().enumerate() {
         // 1. Causal self-attention (GQA)
@@ -280,14 +313,31 @@ fn run_decoder_forward(
             hd,
         );
 
-        state.self_k[l][cache_start..cache_end].copy_from_slice(&state.k[..n_tok * kv_dim]);
-        state.self_v[l][cache_start..cache_end].copy_from_slice(&state.v[..n_tok * kv_dim]);
+        pack_head_major(
+            &state.k,
+            &mut state.self_k[l],
+            n_tok,
+            past_len,
+            n_kv,
+            max_ctx,
+            hd,
+        );
+        pack_head_major(
+            &state.v,
+            &mut state.self_v[l],
+            n_tok,
+            past_len,
+            n_kv,
+            max_ctx,
+            hd,
+        );
 
-        kernels::decoder_self_attn_gqa(
+        kernels::decoder_self_attn_head_major_f32(
             pool,
             &state.q,
-            &state.self_k[l][..cache_end],
-            &state.self_v[l][..cache_end],
+            &state.self_k[l],
+            &state.self_v[l],
+            max_ctx,
             n_tok,
             past_len,
             nh,
@@ -317,11 +367,12 @@ fn run_decoder_forward(
         b.cross_q_w
             .linear(file, pool, &state.h, &state.xq, None, n_tok, &mut state.q);
         kernels::rms_norm_heads_inplace(&mut state.q, &b.cross_q_norm, eps, n_tok, nh, hd);
-        kernels::decoder_cross_attn(
+        kernels::decoder_cross_attn_head_major_f32(
             pool,
             &state.q,
-            &state.cross_k[l][..cross_len],
-            &state.cross_v[l][..cross_len],
+            &state.cross_k[l],
+            &state.cross_v[l],
+            cross_cap,
             n_tok,
             t_valid,
             nh,
@@ -467,6 +518,141 @@ pub fn decode(
             trim_loop(&mut result.tokens);
             result.truncated = true;
             return Ok(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_major_kv_pack_matches_token_major_attention() {
+        let pool = CpuPool::new(2);
+        let nh = 4usize;
+        let n_kv = 2usize;
+        let hd = 8usize;
+        let dm = nh * hd;
+        let kv_dim = n_kv * hd;
+        let past_len = 3usize;
+        let n_q = 2usize;
+        let max_ctx = 10usize;
+        let t_valid = 5usize;
+        let cross_cap = 9usize;
+
+        let val = |idx: usize| -> f32 { ((idx * 17 + 5) % 29) as f32 * 0.05 - 0.7 };
+
+        let q: Vec<f32> = (0..n_q * dm).map(val).collect();
+        let self_k_tok: Vec<f32> = (0..(past_len + n_q) * kv_dim)
+            .map(|i| val(i + 11))
+            .collect();
+        let self_v_tok: Vec<f32> = (0..(past_len + n_q) * kv_dim)
+            .map(|i| val(i + 23))
+            .collect();
+
+        let mut self_k_hm = vec![f32::NAN; n_kv * max_ctx * hd];
+        let mut self_v_hm = vec![f32::NAN; n_kv * max_ctx * hd];
+        // Pack past tokens then current step tokens, matching run_decoder_forward.
+        pack_head_major(
+            &self_k_tok[..past_len * kv_dim],
+            &mut self_k_hm,
+            past_len,
+            0,
+            n_kv,
+            max_ctx,
+            hd,
+        );
+        pack_head_major(
+            &self_k_tok[past_len * kv_dim..],
+            &mut self_k_hm,
+            n_q,
+            past_len,
+            n_kv,
+            max_ctx,
+            hd,
+        );
+        pack_head_major(
+            &self_v_tok[..past_len * kv_dim],
+            &mut self_v_hm,
+            past_len,
+            0,
+            n_kv,
+            max_ctx,
+            hd,
+        );
+        pack_head_major(
+            &self_v_tok[past_len * kv_dim..],
+            &mut self_v_hm,
+            n_q,
+            past_len,
+            n_kv,
+            max_ctx,
+            hd,
+        );
+
+        let mut out_ref = vec![0.0f32; n_q * dm];
+        let mut out_hm = vec![0.0f32; n_q * dm];
+        kernels::decoder_self_attn_gqa(
+            &pool,
+            &q,
+            &self_k_tok,
+            &self_v_tok,
+            n_q,
+            past_len,
+            nh,
+            n_kv,
+            hd,
+            &mut out_ref,
+        );
+        kernels::decoder_self_attn_head_major_f32(
+            &pool,
+            &q,
+            &self_k_hm,
+            &self_v_hm,
+            max_ctx,
+            n_q,
+            past_len,
+            nh,
+            n_kv,
+            hd,
+            &mut out_hm,
+        );
+        for (a, b) in out_ref.iter().zip(out_hm.iter()) {
+            assert!((a - b).abs() < 1e-6, "self attn mismatch: {a} vs {b}");
+        }
+
+        let cross_k_tok: Vec<f32> = (0..t_valid * dm).map(|i| val(i + 37)).collect();
+        let cross_v_tok: Vec<f32> = (0..t_valid * dm).map(|i| val(i + 53)).collect();
+        let mut cross_k_hm = vec![f32::NAN; nh * cross_cap * hd];
+        let mut cross_v_hm = vec![f32::NAN; nh * cross_cap * hd];
+        pack_head_major(&cross_k_tok, &mut cross_k_hm, t_valid, 0, nh, cross_cap, hd);
+        pack_head_major(&cross_v_tok, &mut cross_v_hm, t_valid, 0, nh, cross_cap, hd);
+
+        kernels::decoder_cross_attn(
+            &pool,
+            &q,
+            &cross_k_tok,
+            &cross_v_tok,
+            n_q,
+            t_valid,
+            nh,
+            hd,
+            &mut out_ref,
+        );
+        kernels::decoder_cross_attn_head_major_f32(
+            &pool,
+            &q,
+            &cross_k_hm,
+            &cross_v_hm,
+            cross_cap,
+            n_q,
+            t_valid,
+            nh,
+            hd,
+            &mut out_hm,
+        );
+        for (a, b) in out_ref.iter().zip(out_hm.iter()) {
+            assert!((a - b).abs() < 1e-6, "cross attn mismatch: {a} vs {b}");
         }
     }
 }
