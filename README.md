@@ -1,6 +1,6 @@
 # roar
 
-On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-2, 62 `roar_*` exports), a unified **`2.19 MiB` (`2.29 MB`) Android AAR** (`android-core/`, `~1.5 MiB` with `-ProarHexagon=false`, `2.0 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
+On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-2, 62 `roar_*` exports), a unified **`2.44 MiB` (`2.56 MB`) Android AAR** (`android-core/`, `~1.8 MiB` with `-ProarHexagon=false`, `2.3 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
 
 Everything runs **100% locally on the device**. No audio or transcript text ever leaves the device or is written to Android logs.
 
@@ -81,33 +81,43 @@ What to expect: with `nano` and early rolling word-locking (`LocalAgreement-2`),
 
 ## Benchmarks
 
-Measured on **Galaxy S24 Ultra (Snapdragon 8 Gen 3, SM8650, Hexagon v75 + Adreno 750, `low_power=0`, `Thermal Status: 0`)** — **100% pure Rust (`v0.1.0`)**, zero external Cargo dependencies, zero Qualcomm SDK. **100% DSP-resident Cohere & Whisper runs hold 12–19 MiB host RSS with zero Vulkan mappings.**
+Measured on **Galaxy S24 Ultra (Snapdragon 8 Gen 3, SM8650, Hexagon v75 + Adreno 750 + ARMv8.6-A `i8mm`/`dotprod`/NEON, `low_power=0`, `Thermal Status: 0`)** — **100% pure Rust (`v0.1.1`)**, zero external Cargo dependencies, zero Qualcomm SDK. **100% DSP-resident Cohere & Whisper runs hold 12–19 MiB host RSS with zero Vulkan mappings.**
 
 ### 11 s JFK clip (warm median, all 3 backends) & 80-clip dictation (NPU)
 
-| Model | Size | Backend | Load | Warm (enc / dec) | Steady / Peak RSS | 80-clip dictation median | Word accuracy (WER) |
-|---|---|---|---|---|---|---|---|
-| **`parakeet110m`** | 129 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **347 ms** | **89.5 ms** (59.7 / 21.7) | **15.9 / 25.4 MiB** | **67.6 ms** | **92.14%** (`7.86%` w/ hints; `10.14%` plain) |
-| `parakeet110m` | 129 MiB | Custom Vulkan (Adreno 750) + CPU dec | 825 ms | 241.7 ms (197.0 / 26.9) | 192.5 / 198.9 MiB | — | — |
-| `parakeet110m` | 129 MiB | CPU (6 threads) | 13 ms | 1,776.9 ms (1,753.4 / 5.1) | 23.6 / 180.2 MiB | — | — |
-| **`parakeetUltra`** | 706 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **1,184 ms** | **210.0 ms** (161.2 / 38.5) | **68.1 / 74.8 MiB** | **144.8 ms** | **95.45%** (`4.55%` w/ hints; `4.88%` plain) |
-| `parakeetUltra` | 706 MiB | Custom Vulkan (Adreno 750) + CPU dec | 905 ms | 882.1 ms (808.7 / 48.6) | 787.3 / 797.4 MiB | — | — |
-| `parakeetUltra` | 706 MiB | CPU (6 threads) | 30 ms | 5,778.8 ms (5,740.4 / 16.5) | 69.1 / 810.7 MiB | — | — |
-| **`nano`** *(recommended)* | 504 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **572 ms** | **251.6 ms** (120.0 / 121.5) | **12.0 / 34.0 MiB** | **178.8 ms** | **95.62%** (`4.38%` plain; `3.50%` live w/ `fixSpelling`) |
-| `nano` | 504 MiB | Custom Vulkan (Adreno 750) | 441 ms | 520.1 ms (300.0 / 196.3) | 518.1 / 526.1 MiB | — | — |
-| `nano` | 504 MiB | CPU (6 threads) | 87 ms | 720.1 ms (619.5 / 79.8) | 24.6 / 527.4 MiB | — | — |
-| **`whisperSmall`** | 257 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **447 ms** | **600.1 ms** (182.9 / 396.6) | **19.0 / 77.5 MiB** | **458.6 ms** plain / **963.0 ms** hints | **94.98%** (`5.02%` w/ hints; `6.55%` plain) |
-| `whisperSmall` | 257 MiB | Custom Vulkan (Adreno 750) | 445 ms | 1,724.1 ms (1,035.0 / 663.0) | 313.0 / 321.8 MiB | — | — |
-| `whisperSmall` | 257 MiB | CPU (6 threads) | 60 ms | 6,145.6 ms (5,689.8 / 419.2) | 55.9 / 482.7 MiB | — | — |
-| **`cohere2b`** | 2.24 GiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **3,213 ms** | **665.4 ms** (411.2 / 240.3) | **11.8 / 38.6 MiB** | **459.4 ms** | **97.31%** (`2.69%` w/ PhraseBoost; `3.39%` plain) |
-| `cohere2b` | 2.24 GiB | Custom Vulkan (Adreno 750) | 2,052 ms | 1,595.1 ms (1,183.8 / 390.7) | 2,260.3 / 2,273.9 MiB | — | — |
-| `cohere2b` | 2.24 GiB | CPU (6 threads) | 53 ms | 2,468.2 ms (2,304.1 / 143.1) | 44.8 / 2,252.9 MiB | — | — |
-| **`whisper`** | 845 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **1,152 ms** | **1,062.6 ms** (782.2 / 255.4) | **19.1 / 131.3 MiB** | **979.7 ms** plain / **1,315.2 ms** hints | **94.69%** (`5.31%` w/ hints; `5.95%` plain) |
-| `whisper` | 845 MiB | Custom Vulkan (Adreno 750) | 763 ms | 5,887.5 ms (5,391.3 / 463.1) | 905.5 / 919.5 MiB | — | — |
-| `whisper` | 845 MiB | CPU (6 threads) | 94 ms | 31,214.5 ms (30,786.5 / 393.1) | 94.2 / 1,095.0 MiB | — | — |
+| Model | Size | Backend | Warm (enc / dec) | Steady / Peak RSS | 80-clip dictation median | Word accuracy (WER) |
+|---|---|---|---|---|---|---|
+| **`parakeet110m`** | 129 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **89.9 ms** (min `88.2 ms`) | **15.9 / 25.0 MiB** | **67.6 ms** | **92.14%** (`7.86%` w/ hints; `10.14%` plain) |
+| `parakeet110m` | 129 MiB | **CPU (6 threads, ARM64 NEON/`i8mm`)** | **123.3 ms** (104.5 / 2.8) | 23.6 / 180.9 MiB | — | **92.14%** (`7.86%` w/ hints) |
+| `parakeet110m` | 129 MiB | Custom Vulkan (Adreno 750) + CPU dec | 192.6 ms (154.4 / 26.7) | 171.6 / 178.0 MiB | — | — |
+| **`parakeetUltra`** | 706 MiB | **Hexagon NPU (DSP enc + CPU TDT dec)** | **214.3 ms** (min `202.9 ms`) | **68.1 / 74.6 MiB** | **144.8 ms** | **95.45%** (`4.55%` w/ hints; `4.88%` plain) |
+| `parakeetUltra` | 706 MiB | **CPU (6 threads, ARM64 NEON/`i8mm`)** | **559.0 ms** (521.0 / 10.6) | 69.1 / 812.8 MiB | — | **95.74%** (`4.26%` w/ hints) |
+| `parakeetUltra` | 706 MiB | Custom Vulkan (Adreno 750) + CPU dec | 783.5 ms (732.9 / 41.7) | 788.5 / 797.9 MiB | — | — |
+| **`nano`** *(recommended)* | 504 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **254.0 ms** (min `251.3 ms`) | **12.0 / 34.0 MiB** | **178.8 ms** | **95.62%** (`4.38%` plain; `3.50%` live w/ `fixSpelling`) |
+| `nano` | 504 MiB | **CPU (6 threads, ARM64 NEON/`i8mm`)** | **347.8 ms** (269.1 / 62.5) | 24.6 / 532.1 MiB | — | **96.71%** (`3.29%` w/ `fixSpelling`) |
+| `nano` | 504 MiB | Custom Vulkan (Adreno 750) | 403.7 ms (227.5 / 166.5) | 519.1 / 526.8 MiB | — | — |
+| **`whisperSmall`** | 257 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **571.4 ms** (183 / 373.0) | **19.0 / 78.2 MiB** | **458.6 ms** plain / **963.0 ms** hints | **94.98%** (`5.02%` w/ hints; `6.55%` plain) |
+| `whisperSmall` | 257 MiB | Custom Vulkan (Adreno 750) | 1,213.7 ms (822.3 / 355.8) | 313.7 / 322.0 MiB | — | — |
+| `whisperSmall` | 257 MiB | CPU (6 threads, ARM64 NEON/`i8mm`) | 1,543.5 ms (1,295.2 / 226.3) | 55.9 / 434.3 MiB | — | **95.29%** (`4.71%` w/ hints, PC parity) |
+| **`cohere2b`** | 2.24 GiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **656.0 ms** (411 / 240) | **11.8 / 38.5 MiB** | **459.4 ms** | **97.31%** (`2.69%` w/ PhraseBoost; `3.39%` plain) |
+| `cohere2b` | 2.24 GiB | **CPU (6 threads, ARM64 NEON/`i8mm`)** | **1,436.6 ms** (1,295.9 / 114.1) | 44.8 / 2,261.3 MiB | — | **97.31%** (`2.69%` w/ PhraseBoost, PC parity) |
+| `cohere2b` | 2.24 GiB | Custom Vulkan (Adreno 750) | 1,468.7 ms (1,074.3 / 372.3) | 2,261.0 / 2,273.4 MiB | — | — |
+| **`whisper`** | 845 MiB | **Hexagon NPU (100% DSP, 0 Vulkan)** | **1,047.9 ms** (782 / 252.8) | **19.1 / 131.3 MiB** | **979.7 ms** plain / **1,315.2 ms** hints | **94.69%** (`5.31%` w/ hints; `5.95%` plain) |
+| `whisper` | 845 MiB | Custom Vulkan (Adreno 750) | 4,853.4 ms (4,531.9 / 281.3) | 906.2 / 918.2 MiB | — | — |
+| `whisper` | 845 MiB | CPU (6 threads, ARM64 NEON/`i8mm`) | 8,705.2 ms (8,426.9 / 250.2) | 94.2 / 1,074.2 MiB | — | **94.69%** (`5.31%` w/ hints, PC parity) |
+
+### Long-audio multi-lane batched Whisper (193.4 s continuous LibriSpeech, Hexagon NPU)
+
+For recordings over 30 s, Roar splits at quiet 200 ms energy pauses (`roar-core::audio::lanes`) and decodes up to 4–8 lanes in lockstep on Hexagon NPU (`B=4` HMX on Small, `B=8` HMX on Turbo), keeping zero-reencode per-lane fallback retries:
+
+| Model | Mode | Encode | Decode | Total Wall | Speed | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| **`whisper`** (Turbo) | Sequential `B=1` (blind 30 s) | 5,460 ms | 5,667 ms | 11,217 ms | 17.2× RT | 131.0 MiB |
+| **`whisper`** (Turbo) | **Batched `B=8` HMX (pause-cut)** | 6,264 ms | **3,558 ms** (`1.59×`) | **9,959 ms** | **19.4× RT** | 131.1 MiB |
+| **`whisperSmall`** | **Batched `B=4` HMX (pause-cut)** | 1,461 ms | **6,540 ms** | **8,103 ms** | **23.9× RT** | 77.7 MiB |
 
 > [!NOTE]
-> Samsung Xclipse, Imagination, Windows GPUs, and additional Android phones have not yet been benchmarked on `v0.1.0`.
+> Samsung Xclipse, Imagination, Windows GPUs, and additional Android phones have not yet been benchmarked on `v0.1.1`.
 
 After loading a model on an NPU or Vulkan route, Roar runs a short cancellable background warm-up on the speech thread so the first dictation pays less cold-start overhead.
 
@@ -150,20 +160,20 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
 
 ## Installation
 
-Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.1.0` as a version placeholder — substitute the tag you are installing):
+Roar is **not** published on the npm registry or Maven Central. Prebuilt release files are distributed as GitHub Release assets (examples below use `v0.1.1` as a version placeholder — substitute the tag you are installing):
 
 | Release file | Audience |
 |---|---|
 | `roar-<ver>.tgz` | Expo / React Native package with prebuilt `arm64-v8a` + `x86_64` `libroar.so` and Hexagon DSP assets baked in |
 | `roar-android-<ver>-maven.zip` | Plain Android / Kotlin local Maven repository (`dev.azaeldrm.roar:roar-android:<ver>`) |
-| `roar-android-<ver>.aar` | Standalone unified Android library archive (`2.19 MiB` / `2.29 MB`, `~1.5 MiB` w/o Hexagon) |
+| `roar-android-<ver>.aar` | Standalone unified Android library archive (`2.44 MiB` / `2.56 MB`, `~1.8 MiB` w/o Hexagon) |
 | `roar-native-android-<ver>.tar.gz` | C / C++ Android native libraries (`lib/`, `dsp/`, `include/roar.h`), also usable with `-ProarPrebuiltDir` |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release files |
 
 Verify downloaded release files against `SHA256SUMS.txt` before installing:
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
@@ -173,10 +183,10 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 ### 1. Install from the prebuilt release tarball (recommended)
 
-Download and verify `roar-v0.1.0.tgz` (or install directly from its release URL):
+Download and verify `roar-v0.1.1.tgz` (or install directly from its release URL):
 
 ```sh
-npm install https://github.com/azaeldrm/roar/releases/download/v0.1.0/roar-v0.1.0.tgz
+npm install https://github.com/azaeldrm/roar/releases/download/v0.1.1/roar-v0.1.1.tgz
 ```
 
 Or pin it in `package.json`:
@@ -184,7 +194,7 @@ Or pin it in `package.json`:
 ```json
 {
   "dependencies": {
-    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.1.0/roar-v0.1.0.tgz"
+    "roar": "https://github.com/azaeldrm/roar/releases/download/v0.1.1/roar-v0.1.1.tgz"
   }
 }
 ```
@@ -232,10 +242,10 @@ In prebuilt mode, **Roar itself needs no Rust toolchain, Android NDK, or LLVM He
 
 ### 2. Local checkout with prebuilt native libraries (`roarPrebuiltDir`)
 
-If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's Rust and Hexagon DSP code by extracting `roar-native-android-v0.1.0.tar.gz` into a directory and pointing Gradle at it:
+If you install Roar from a local git checkout (`"roar": "file:../roar"`), you can still skip compiling Roar's Rust and Hexagon DSP code by extracting `roar-native-android-v0.1.1.tar.gz` into a directory and pointing Gradle at it:
 
 ```sh
-mkdir -p roar-native && tar xzf roar-native-android-v0.1.0.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.1.1.tar.gz -C roar-native
 export ROAR_PREBUILT_DIR="$PWD/roar-native"
 # or pass -ProarPrebuiltDir=/path/to/roar-native to Gradle
 ```
@@ -302,13 +312,13 @@ node_modules/roar/scripts/release-apk-check.sh --no-hexagon android/app/build/ou
 
 ### Option A: Local Maven repository (`-maven.zip`, recommended)
 
-Download and verify `roar-android-v0.1.0-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
+Download and verify `roar-android-v0.1.1-maven.zip`, then unzip it into a directory (its root contains `dev/azaeldrm/roar/roar-android/...`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.0/roar-android-v0.1.0-maven.zip
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.1/roar-android-v0.1.1-maven.zip
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-unzip -q roar-android-v0.1.0-maven.zip -d roar-maven
+unzip -q roar-android-v0.1.1-maven.zip -d roar-maven
 ```
 
 ```groovy
@@ -327,13 +337,13 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation "dev.azaeldrm.roar:roar-android:0.1.0"
+  implementation "dev.azaeldrm.roar:roar-android:0.1.1"
 }
 ```
 
 ### Option B: Standalone `.aar`
 
-Download and verify `roar-android-v0.1.0.aar`, copy it to `app/libs/`, and depend on it directly:
+Download and verify `roar-android-v0.1.1.aar`, copy it to `app/libs/`, and depend on it directly:
 
 ```groovy
 // app/build.gradle
@@ -342,7 +352,7 @@ android {
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation files("libs/roar-android-v0.1.0.aar")
+  implementation files("libs/roar-android-v0.1.1.aar")
 }
 ```
 
@@ -448,13 +458,13 @@ live.finish(object : Roar.Callback {
 
 ### Prebuilt Android native tarball
 
-Download, verify, and extract `roar-native-android-v0.1.0.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
+Download, verify, and extract `roar-native-android-v0.1.1.tar.gz` into a directory of your choice (entries sit at the archive root: `lib/`, `dsp/`, `include/roar.h`, `LICENSE`, `NOTICE`, `LICENSES.md`, `README-native.txt`):
 
 ```sh
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.0/roar-native-android-v0.1.0.tar.gz
-curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.1/roar-native-android-v0.1.1.tar.gz
+curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.1/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-mkdir -p roar-native && tar xzf roar-native-android-v0.1.0.tar.gz -C roar-native
+mkdir -p roar-native && tar xzf roar-native-android-v0.1.1.tar.gz -C roar-native
 ```
 
 On Android, a single unified library `lib/<abi>/libroar.so` (`arm64-v8a`, `x86_64`) exports all 62 `roar_*` functions from `include/roar.h` (bound with `-Wl,-Bsymbolic`):
@@ -678,7 +688,7 @@ The connectors have their own test suites, which need a host build of `libroar`.
 
 1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The connector READMEs and `site/index.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
-3. Push a semver tag (for example `git tag v0.1.0 && git push origin v0.1.0`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
+3. Push a semver tag (for example `git tag v0.1.1 && git push origin v0.1.1`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
 
 ## License
 

@@ -25,7 +25,7 @@ unsafe fn copy_error(msg: &str, error: *mut c_char, error_size: usize) {
     let n = bytes.len().min(error_size - 1);
     unsafe {
         if n > 0 {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), error as *mut u8, n);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), error.cast::<u8>(), n);
         }
         *error.add(n) = 0;
     }

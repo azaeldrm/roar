@@ -233,7 +233,7 @@ class LiveTest {
     try {
       coord.start(ModelPin.whisper, "Roar", live = true) { c, p ->
         updates += c to p
-        if (c.isNotEmpty()) phrase1Committed.countDown()
+        if ("home" in c) phrase1Committed.countDown()
       }
       assertTrue(allAudioFed.await(5, TimeUnit.SECONDS))
       assertTrue(guessRan.await(5, TimeUnit.SECONDS))

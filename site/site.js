@@ -86,7 +86,7 @@
     sprep.style.width = Math.round(p * 100) + "%";
     senc.style.width = Math.round(e * 100) + "%";
     sdec.style.width = Math.round(d * 100) + "%";
-    ptot.textContent = Math.round(p * 10 + e * 120 + d * 122) + " ms";
+    ptot.textContent = Math.round(p * 14 + e * 120 + d * 120) + " ms";
     const enc = !still && t >= 4 && t < 22, dec = !still && t >= 22 && t < 34, done = still || t >= 34;
     rnpu.className = "rcard npu" + (done ? " done" : enc || dec ? " hot" : "");
     rgpu.className = "rcard gpu";
