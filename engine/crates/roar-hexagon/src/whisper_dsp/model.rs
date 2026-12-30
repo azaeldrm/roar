@@ -3,6 +3,10 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use roar_core::audio::lanes::{
+    frame_energies_f32, plan_window_cuts, slice_mel_window, LaneBatchPlan, WHISPER_HOP_SAMPLES,
+    WHISPER_TARGET_WINDOW_FRAMES,
+};
 use roar_core::audio::{read_mel_config, Mel, MelFrontend};
 use roar_core::gguf::GgufFile;
 use roar_core::text::Tokenizer;
@@ -17,17 +21,21 @@ use roar_cpu::whisper::fallback::{
 use roar_cpu::whisper::weights::{load_lang_table, read_hparams, WhisperHParams};
 
 use crate::fastrpc::{
-    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, DspSlab, DspTransport,
+    read_batch_hmx_env, read_decode_chunk_env, read_hmx_flags_env, read_max_lanes_env,
+    read_udma_mode_env, DspSlab, DspTransport,
 };
 use crate::wire::{
     RoarDspInitIn, RoarWhisperModelDesc, ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS,
-    ROAR_DSP_MAX_WHISPER_SUPPRESS,
+    ROAR_DSP_MAX_WHISPER_LANES, ROAR_DSP_MAX_WHISPER_SUPPRESS,
 };
 
-use super::pack::{compute_whisper_session_slab_bytes, pack_whisper_weights};
+use super::pack::{
+    compute_whisper_lane_kv_slab_bytes, compute_whisper_session_slab_bytes, pack_whisper_weights,
+};
 use super::session::{
-    run_whisper_decode_tier_greedy, run_whisper_decode_tier_sampled, run_whisper_detect_language,
-    run_whisper_encode,
+    run_whisper_decode_batch_greedy, run_whisper_decode_tier_greedy,
+    run_whisper_decode_tier_sampled, run_whisper_detect_language, run_whisper_encode,
+    WhisperBatchLaneInput, WhisperTierResult,
 };
 
 const REQ_VTCM_BYTES: u32 = 8 * 1024 * 1024;
@@ -45,17 +53,53 @@ fn default_seed() -> u32 {
     if nanos == 0 { 1 } else { nanos }
 }
 
+fn evaluate_tier_candidate(
+    tier_res: &WhisperTierResult,
+    eos_id: i32,
+    vocab_size: usize,
+    cfg: &FallbackConfig,
+    no_speech_prob: f32,
+) -> (f32, f32, bool, bool, bool) {
+    let mut comp_tail = Vec::with_capacity(tier_res.gen_ids.len() + 1);
+    comp_tail.extend_from_slice(&tier_res.gen_ids);
+    if tier_res.hit_eos {
+        comp_tail.push(eos_id);
+    }
+    let comp_ratio = compute_compression_ratio_hf(&comp_tail, vocab_size);
+    let avg_lp = if tier_res.n_logprob_samples > 0 {
+        (tier_res.sum_logprob / tier_res.n_logprob_samples as f64) as f32
+    } else {
+        f32::NEG_INFINITY
+    };
+    let comp_ok = comp_ratio <= cfg.compression_ratio_thold;
+    let lp_ok = avg_lp >= cfg.logprob_thold;
+    let should_skip = no_speech_prob > cfg.no_speech_thold && avg_lp < cfg.logprob_thold;
+    (comp_ratio, avg_lp, comp_ok, lp_ok, should_skip)
+}
+
+const DEFAULT_EXTRA_LANE_BUDGET_BYTES: usize = 288 * 1024 * 1024;
+
+fn default_max_lanes(hp: &WhisperHParams) -> usize {
+    let base = if hp.dec_n_layers >= 8 { 4 } else { 8 };
+    let lane_bytes = compute_whisper_lane_kv_slab_bytes(hp).max(1);
+    let max_extra = DEFAULT_EXTRA_LANE_BUDGET_BYTES / lane_bytes;
+    base.min(1 + max_extra).clamp(1, ROAR_DSP_MAX_WHISPER_LANES)
+}
+
 /// 100% DSP-resident OpenAI Whisper model backed by any [`DspTransport`].
 ///
-/// **CRITICAL DROP ORDER:** All slab fields (`_weight_slabs`, `_session_slab`, `mel_slab`,
-/// `dump_slab`, `logits_slab`) are declared **before** `transport` so every slab is unmapped
-/// while the FastRPC handle is still open.
+/// **CRITICAL DROP ORDER:** All slab fields (`_weight_slabs`, `_session_slab`,
+/// `extra_lane_slabs`, `mel_slab`, `dump_slab`, `logits_slab`) are declared **before**
+/// `transport` so every slab is unmapped while the FastRPC handle is still open.
 pub struct WhisperDspModel {
     hp: WhisperHParams,
     mel: MelFrontend,
     tokenizer: Tokenizer,
     mel_threads: usize,
     decode_chunk: usize,
+    max_lanes: usize,
+    batch_hmx: bool,
+    lane_slab_alloc_exhausted: bool,
     lang_codes: Vec<String>,
     lang_token_ids: Vec<i32>,
     is_multilingual: bool,
@@ -72,6 +116,7 @@ pub struct WhisperDspModel {
     // Slabs MUST be declared before `transport` for strict unmap-before-close drop order!
     _weight_slabs: Vec<Box<dyn DspSlab>>,
     _session_slab: Box<dyn DspSlab>,
+    extra_lane_slabs: Vec<Box<dyn DspSlab>>,
     mel_slab: Option<Box<dyn DspSlab>>,
     dump_slab: Option<Box<dyn DspSlab>>,
     logits_slab: Option<Box<dyn DspSlab>>,
@@ -170,12 +215,17 @@ impl WhisperDspModel {
         drop(gguf);
 
         let vocab_size = hp.dec_vocab_size;
+        let max_lanes = read_max_lanes_env(default_max_lanes(&hp));
+        let batch_hmx = read_batch_hmx_env();
         Ok(Self {
             hp,
             mel,
             tokenizer,
             mel_threads: threads.clamp(1, 8),
             decode_chunk: read_decode_chunk_env(),
+            max_lanes,
+            batch_hmx,
+            lane_slab_alloc_exhausted: false,
             lang_codes,
             lang_token_ids,
             is_multilingual,
@@ -189,6 +239,7 @@ impl WhisperDspModel {
             sample_scratch: Vec::new(),
             _weight_slabs: packed.slabs,
             _session_slab: session_slab,
+            extra_lane_slabs: Vec::new(),
             mel_slab: None,
             dump_slab: None,
             logits_slab: None,
@@ -198,6 +249,15 @@ impl WhisperDspModel {
 
     pub fn set_fallback_config(&mut self, cfg: FallbackConfig) {
         self.fallback_cfg = cfg;
+    }
+
+    pub fn set_max_lanes(&mut self, max_lanes: usize) {
+        self.max_lanes = max_lanes.clamp(1, ROAR_DSP_MAX_WHISPER_LANES);
+        self.lane_slab_alloc_exhausted = false;
+    }
+
+    pub fn set_batch_hmx(&mut self, allow_hmx: bool) {
+        self.batch_hmx = allow_hmx;
     }
 
     pub fn lookup_language_token(&self, code: &str) -> Option<i32> {
@@ -287,6 +347,7 @@ impl WhisperDspModel {
         transport: Box<dyn DspTransport>,
     ) -> Self {
         let vocab_size = hp.dec_vocab_size;
+        let max_lanes = default_max_lanes(&hp);
         Self {
             is_multilingual: hp.cap_lang_detect,
             hp,
@@ -294,6 +355,9 @@ impl WhisperDspModel {
             tokenizer,
             mel_threads: 1,
             decode_chunk,
+            max_lanes,
+            batch_hmx: false,
+            lane_slab_alloc_exhausted: false,
             lang_codes,
             lang_token_ids,
             eos_id,
@@ -306,6 +370,7 @@ impl WhisperDspModel {
             sample_scratch: Vec::new(),
             _weight_slabs: weight_slabs,
             _session_slab: session_slab,
+            extra_lane_slabs: Vec::new(),
             mel_slab: None,
             dump_slab: None,
             logits_slab: None,
@@ -426,9 +491,333 @@ impl SpeechModel for WhisperDspModel {
         let mut all_text_ids: Vec<i32> = Vec::new();
         let mut any_truncated = false;
 
+        // Long-audio multi-lane batched path (short-clip <= 30 s fast path stays 100% untouched).
+        let mut used_multilane = false;
+        if !is_short_form
+            && total_mel_frames > frames_per_chunk
+            && opts.observer.is_none()
+            && self.max_lanes >= 2
+            && self.fallback_cfg.temperature <= 0.0
+        {
+            let hop_samples = if self.hp.fe_hop_length > 0 {
+                self.hp.fe_hop_length
+            } else {
+                WHISPER_HOP_SAMPLES
+            };
+            let mut energies = frame_energies_f32(samples, hop_samples);
+            if energies.len() < total_mel_frames {
+                energies.resize(total_mel_frames, 0);
+            } else {
+                energies.truncate(total_mel_frames);
+            }
+            let target_win = WHISPER_TARGET_WINDOW_FRAMES.min(frames_per_chunk).max(1);
+            let cuts = plan_window_cuts(&energies, frames_per_chunk, target_win);
+            let mut plan = LaneBatchPlan::from_cuts(&cuts);
+            if plan.num_lanes() >= 2 {
+                let target_extra = plan.num_lanes().min(self.max_lanes) - 1;
+                if !self.lane_slab_alloc_exhausted && self.extra_lane_slabs.len() < target_extra {
+                    let lane_kv_bytes = compute_whisper_lane_kv_slab_bytes(&self.hp);
+                    while self.extra_lane_slabs.len() < target_extra {
+                        match self.transport.alloc_slab(lane_kv_bytes) {
+                            Ok(slab) if slab.dsp_va() != 0 => self.extra_lane_slabs.push(slab),
+                            Ok(_) | Err(_) => {
+                                self.lane_slab_alloc_exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let eff_batch = (1 + self.extra_lane_slabs.len())
+                    .min(self.max_lanes)
+                    .min(plan.num_lanes());
+
+                if eff_batch >= 2 {
+                    used_multilane = true;
+                    let mut wave_idx = 0usize;
+                    let debug_log = std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1");
+                    let mut lane_kv_meta: Vec<Option<(u64, u32)>> =
+                        Vec::with_capacity(eff_batch);
+                    let mut t_encs: Vec<u32> = Vec::with_capacity(eff_batch);
+                    let mut prompt_vecs: Vec<Vec<i32>> = Vec::with_capacity(eff_batch);
+                    let mut sot_indices: Vec<usize> = Vec::with_capacity(eff_batch);
+
+                    while !plan.is_complete() {
+                        if opts.cancel.is_cancelled() {
+                            return Err(RoarError::cancelled());
+                        }
+                        let wave = plan.next_wave(frames_per_chunk, eff_batch);
+                        let n_wave = wave.len();
+                        lane_kv_meta.clear();
+                        t_encs.clear();
+                        let mut wave_enc_ms = 0.0f64;
+
+                        // 1. Encode each wave window sequentially on Hexagon HMX into its lane KV slab.
+                        for (slot, win) in wave.iter().enumerate() {
+                            if opts.cancel.is_cancelled() {
+                                return Err(RoarError::cancelled());
+                            }
+                            let lane_kv = if slot == 0 {
+                                None
+                            } else {
+                                let slab = &self.extra_lane_slabs[slot - 1];
+                                Some((slab.dsp_va(), slab.len() as u32))
+                            };
+                            lane_kv_meta.push(lane_kv);
+                            slice_mel_window(
+                                &self.mel_buf,
+                                win.first_frame,
+                                win.n_frames,
+                                frames_per_chunk,
+                                &mut self.chunk_mel,
+                            );
+                            let (enc_res, enc_ms) = run_whisper_encode(
+                                self.transport.as_ref(),
+                                &self.desc,
+                                &self.hp,
+                                &self.chunk_mel,
+                                frames_per_chunk,
+                                lane_kv,
+                                &mut self.mel_slab,
+                                &mut self.dump_slab,
+                                None,
+                            )?;
+                            t_encs.push(enc_res.t_enc);
+                            wave_enc_ms += enc_ms;
+                        }
+                        encode_ms += wave_enc_ms;
+
+                        let t_dec0 = Instant::now();
+
+                        // 2. Language detection (wave 0, slot 0 only).
+                        if wave_idx == 0
+                            && self.is_multilingual
+                            && lang_token < 0
+                            && !self.lang_token_ids.is_empty()
+                        {
+                            let (lid, code) = run_whisper_detect_language(
+                                self.transport.as_ref(),
+                                &self.desc,
+                                &self.hp,
+                                t_encs[0],
+                                None,
+                                &self.lang_codes,
+                                &self.lang_token_ids,
+                                &mut self.raw_logits_buf,
+                            )?;
+                            lang_token = lid;
+                            resolved_lang = Some(code);
+                        }
+                        if self.is_multilingual && lang_token < 0 {
+                            return Err(RoarError::failed("whisper-dsp: missing language token"));
+                        }
+
+                        // 3. Build per-slot prompts (`active_prev` only on wave 0, slot 0).
+                        prompt_vecs.clear();
+                        sot_indices.clear();
+                        for slot in 0..n_wave {
+                            let active_prev = if wave_idx == 0 && slot == 0 {
+                                prev_tokens.as_slice()
+                            } else {
+                                &[]
+                            };
+                            let mut prompt_ids = Vec::with_capacity(active_prev.len() + 4);
+                            prompt_ids.extend_from_slice(active_prev);
+                            prompt_ids.push(self.hp.decoder_start_token_id);
+                            if self.is_multilingual {
+                                prompt_ids.push(lang_token);
+                                prompt_ids.push(task_token);
+                            }
+                            prompt_ids.push(self.hp.no_timestamps_token_id);
+                            let sot_index = active_prev.len();
+                            if prompt_ids.len() + 1 > max_ctx {
+                                return Err(RoarError::invalid_arg(
+                                    "whisper-dsp: prefix length exceeds decoder context",
+                                ));
+                            }
+                            prompt_vecs.push(prompt_ids);
+                            sot_indices.push(sot_index);
+                        }
+
+                        // 4. Batched greedy tier 0 across all wave slots.
+                        let batch_inputs: Vec<WhisperBatchLaneInput<'_>> = (0..n_wave)
+                            .map(|slot| WhisperBatchLaneInput {
+                                lane_kv: lane_kv_meta[slot],
+                                t_enc: t_encs[slot],
+                                active_prompt: prompt_vecs[slot].as_slice(),
+                                capture_sot_row: Some(sot_indices[slot]),
+                            })
+                            .collect();
+                        let (mut tier0_results, any_hmx_used) = run_whisper_decode_batch_greedy(
+                            self.transport.as_ref(),
+                            &self.desc,
+                            &self.hp,
+                            &batch_inputs,
+                            self.eos_id,
+                            timestamp_begin,
+                            k_max_new_tokens,
+                            self.decode_chunk,
+                            self.batch_hmx,
+                            opts.cancel,
+                        )?;
+
+                        // 5. Per-lane quality gate & exact fallback retry targeting that lane's KV slab.
+                        let mut wave_fallbacks = 0usize;
+                        for (slot, win) in wave.iter().enumerate() {
+                            let has_prev = wave_idx == 0 && slot == 0 && !prev_tokens.is_empty();
+                            let tiers = build_fallback_tiers(&self.fallback_cfg, has_prev);
+                            let sot_index = sot_indices[slot];
+                            let prompt_ids = &prompt_vecs[slot];
+                            let prompt_no_prev = &prompt_ids[sot_index..];
+                            let tier0 = std::mem::take(&mut tier0_results[slot]);
+
+                            let captured_no_speech_prob = tier0.sot_no_speech_prob;
+                            let mut no_speech_from_drop_prev = tiers[0].drop_prev;
+                            let mut no_speech_fired = false;
+
+                            let (comp_ratio, avg_lp, comp_ok, lp_ok, should_skip) =
+                                evaluate_tier_candidate(
+                                    &tier0,
+                                    self.eos_id,
+                                    vocab_size,
+                                    &self.fallback_cfg,
+                                    captured_no_speech_prob,
+                                );
+
+                            let mut accepted_ids = tier0.gen_ids;
+                            let mut accepted_text_ids = tier0.gen_text_ids;
+                            let mut accepted_comp_ratio = comp_ratio;
+                            let mut accepted_avg_lp = avg_lp;
+                            let mut accepted_comp_ok = comp_ok;
+                            let mut accepted_hit_eos = tier0.hit_eos;
+                            let mut have_accepted = true;
+
+                            if should_skip {
+                                no_speech_fired = true;
+                            } else if !(comp_ok && lp_ok) {
+                                let mut cur_ns_prob = captured_no_speech_prob;
+                                for tier in &tiers[1..] {
+                                    if opts.cancel.is_cancelled() {
+                                        return Err(RoarError::cancelled());
+                                    }
+                                    wave_fallbacks += 1;
+                                    let active_prompt = if tier.drop_prev {
+                                        prompt_no_prev
+                                    } else {
+                                        prompt_ids.as_slice()
+                                    };
+                                    let active_sot_index = if tier.drop_prev { 0 } else { sot_index };
+                                    let capture_ns = tier.drop_prev && !no_speech_from_drop_prev;
+                                    let tier_res = if tier.temperature <= 0.0 {
+                                        run_whisper_decode_tier_greedy(
+                                            self.transport.as_ref(),
+                                            &self.desc,
+                                            &self.hp,
+                                            t_encs[slot],
+                                            lane_kv_meta[slot],
+                                            active_prompt,
+                                            self.eos_id,
+                                            timestamp_begin,
+                                            k_max_new_tokens,
+                                            capture_ns.then_some(active_sot_index),
+                                            self.decode_chunk,
+                                            false,
+                                            &mut self.logits_slab,
+                                            opts.cancel,
+                                        )?
+                                    } else {
+                                        run_whisper_decode_tier_sampled(
+                                            self.transport.as_ref(),
+                                            &self.desc,
+                                            &self.hp,
+                                            t_encs[slot],
+                                            lane_kv_meta[slot],
+                                            active_prompt,
+                                            self.eos_id,
+                                            timestamp_begin,
+                                            tier.temperature,
+                                            k_max_new_tokens,
+                                            capture_ns.then_some(active_sot_index),
+                                            false,
+                                            &mut self.raw_logits_buf,
+                                            &mut rng,
+                                            &mut self.sample_scratch,
+                                            opts.cancel,
+                                        )?
+                                    };
+
+                                    if capture_ns {
+                                        cur_ns_prob = tier_res.sot_no_speech_prob;
+                                        no_speech_from_drop_prev = true;
+                                    }
+
+                                    let (cr, alp, cok, lok, skip) = evaluate_tier_candidate(
+                                        &tier_res,
+                                        self.eos_id,
+                                        vocab_size,
+                                        &self.fallback_cfg,
+                                        cur_ns_prob,
+                                    );
+                                    if skip || (cok && lok) {
+                                        accepted_ids = tier_res.gen_ids;
+                                        accepted_text_ids = tier_res.gen_text_ids;
+                                        accepted_hit_eos = tier_res.hit_eos;
+                                        if skip {
+                                            no_speech_fired = true;
+                                        }
+                                        break;
+                                    }
+                                    if is_better_candidate(
+                                        have_accepted,
+                                        accepted_comp_ok,
+                                        accepted_avg_lp,
+                                        accepted_comp_ratio,
+                                        cok,
+                                        alp,
+                                        cr,
+                                    ) {
+                                        accepted_ids = tier_res.gen_ids;
+                                        accepted_text_ids = tier_res.gen_text_ids;
+                                        accepted_comp_ratio = cr;
+                                        accepted_avg_lp = alp;
+                                        accepted_comp_ok = cok;
+                                        accepted_hit_eos = tier_res.hit_eos;
+                                        have_accepted = true;
+                                    }
+                                }
+                            }
+
+                            let truncated =
+                                !accepted_hit_eos && accepted_ids.len() >= k_max_new_tokens;
+                            plan.advance_lane(
+                                win.lane_id,
+                                win.n_frames,
+                                &accepted_text_ids,
+                                no_speech_fired,
+                                truncated,
+                            );
+                        }
+
+                        let wave_dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+                        decode_ms += wave_dec_ms;
+                        if debug_log {
+                            eprintln!(
+                                "roar-hexagon whisper wave={wave_idx} n_lanes={n_wave} enc_ms={wave_enc_ms:.1} dec_ms={wave_dec_ms:.1} fallbacks={wave_fallbacks} hmx_used={}",
+                                u8::from(any_hmx_used)
+                            );
+                        }
+                        wave_idx += 1;
+                    }
+
+                    let (merged_ids, merged_trunc) = plan.into_merged_tokens();
+                    all_text_ids = merged_ids;
+                    any_truncated = merged_trunc;
+                }
+            }
+        }
+
         let mut seek = 0usize;
         let mut chunk_idx = 0usize;
-        while seek < total_mel_frames {
+        while !used_multilane && seek < total_mel_frames {
             if opts.cancel.is_cancelled() {
                 return Err(RoarError::cancelled());
             }
@@ -458,6 +847,7 @@ impl SpeechModel for WhisperDspModel {
                 &self.hp,
                 &self.chunk_mel,
                 frames_per_chunk,
+                None,
                 &mut self.mel_slab,
                 &mut self.dump_slab,
                 if is_first_chunk {
@@ -477,6 +867,7 @@ impl SpeechModel for WhisperDspModel {
                     &self.desc,
                     &self.hp,
                     enc_res.t_enc,
+                    None,
                     &self.lang_codes,
                     &self.lang_token_ids,
                     &mut self.raw_logits_buf,
@@ -546,6 +937,7 @@ impl SpeechModel for WhisperDspModel {
                         &self.desc,
                         &self.hp,
                         enc_res.t_enc,
+                        None,
                         active_prompt,
                         self.eos_id,
                         timestamp_begin,
@@ -562,6 +954,7 @@ impl SpeechModel for WhisperDspModel {
                         &self.desc,
                         &self.hp,
                         enc_res.t_enc,
+                        None,
                         active_prompt,
                         self.eos_id,
                         timestamp_begin,

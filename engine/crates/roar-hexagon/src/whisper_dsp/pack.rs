@@ -92,6 +92,20 @@ pub fn compute_whisper_session_slab_bytes(hp: &WhisperHParams) -> usize {
     align_up(total + 1024 * 1024, PAGE_4K)
 }
 
+/// Computes the deterministic per-lane KV slab size matching
+/// `roar_whisper_carve_lane_kv()` in `engine/dsp/roar_dsp/roar_whisper_enc.inc`.
+pub fn compute_whisper_lane_kv_slab_bytes(hp: &WhisperHParams) -> usize {
+    let cross_bytes = align_up(
+        hp.dec_n_layers * hp.dec_n_heads * hp.enc_max_source_positions * hp.dec_head_dim * 2,
+        ALIGN_128,
+    );
+    let self_bytes = align_up(
+        hp.dec_n_layers * hp.dec_n_heads * hp.dec_max_target_positions * hp.dec_head_dim * 2,
+        ALIGN_128,
+    );
+    align_up(2 * cross_bytes + 2 * self_bytes, PAGE_4K)
+}
+
 pub struct PackedWhisperWeights {
     pub slabs: Vec<Box<dyn DspSlab>>,
     pub desc: RoarWhisperModelDesc,

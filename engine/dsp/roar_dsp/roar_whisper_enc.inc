@@ -132,6 +132,63 @@ static int32_t roar_whisper_session_layout(
     return 0;
 }
 
+typedef struct {
+    uint16_t *cross_k;   /* [dec_n_layers, dec_n_heads, enc_max_pos, dec_head_dim] */
+    uint16_t *cross_v;   /* [dec_n_layers, dec_n_heads, enc_max_pos, dec_head_dim] */
+    uint16_t *self_k;    /* [dec_n_layers, dec_n_heads, dec_max_ctx, dec_head_dim] */
+    uint16_t *self_v;    /* [dec_n_layers, dec_n_heads, dec_max_ctx, dec_head_dim] */
+} roar_whisper_lane_kv_ptrs_t;
+
+static int32_t roar_whisper_carve_lane_kv(
+    const RoarWhisperModelDesc *m,
+    uint64_t lane_kv_va,
+    uint32_t lane_kv_bytes,
+    roar_whisper_lane_kv_ptrs_t *kv) {
+    if (!m || !kv || lane_kv_va == 0u || lane_kv_bytes == 0u) return -1;
+    if (m->dec_n_layers == 0u || m->dec_n_layers > ROAR_DSP_MAX_WHISPER_DEC_LAYERS) return -1;
+    if (m->dec_n_heads == 0u || m->dec_head_dim == 0u || m->enc_max_pos == 0u || m->dec_max_ctx == 0u) return -1;
+
+    uint64_t lh = 0u, lhd = 0u, cross_elems = 0u, self_elems = 0u;
+    uint64_t cross_bytes = 0u, self_bytes = 0u;
+    if (__builtin_mul_overflow((uint64_t)m->dec_n_layers, (uint64_t)m->dec_n_heads, &lh) ||
+        __builtin_mul_overflow(lh, (uint64_t)m->dec_head_dim, &lhd) ||
+        __builtin_mul_overflow(lhd, (uint64_t)m->enc_max_pos, &cross_elems) ||
+        __builtin_mul_overflow(lhd, (uint64_t)m->dec_max_ctx, &self_elems) ||
+        __builtin_mul_overflow(cross_elems, (uint64_t)sizeof(uint16_t), &cross_bytes) ||
+        __builtin_mul_overflow(self_elems, (uint64_t)sizeof(uint16_t), &self_bytes)) {
+        return -1;
+    }
+
+    uint8_t *base = (uint8_t *)(uintptr_t)lane_kv_va;
+    uint64_t cap = (uint64_t)lane_kv_bytes;
+    uint64_t off = 0u;
+    void *ptr = NULL;
+    if (roar_slab_carve(base, cap, &off, cross_bytes, &ptr) != 0) return -1;
+    kv->cross_k = (uint16_t *)ptr;
+    if (roar_slab_carve(base, cap, &off, cross_bytes, &ptr) != 0) return -1;
+    kv->cross_v = (uint16_t *)ptr;
+    if (roar_slab_carve(base, cap, &off, self_bytes, &ptr) != 0) return -1;
+    kv->self_k = (uint16_t *)ptr;
+    if (roar_slab_carve(base, cap, &off, self_bytes, &ptr) != 0) return -1;
+    kv->self_v = (uint16_t *)ptr;
+    return (ROAR_ALIGN_UP(off, 128u) <= cap) ? 0 : -1;
+}
+
+static int32_t roar_whisper_bind_lane_kv(
+    const RoarWhisperModelDesc *m,
+    roar_whisper_session_ptrs_t *s,
+    uint64_t lane_kv_va,
+    uint32_t lane_kv_bytes) {
+    if (lane_kv_va == 0u) return 0;
+    roar_whisper_lane_kv_ptrs_t kv;
+    if (roar_whisper_carve_lane_kv(m, lane_kv_va, lane_kv_bytes, &kv) != 0) return -1;
+    s->cross_k = kv.cross_k;
+    s->cross_v = kv.cross_v;
+    s->self_k  = kv.self_k;
+    s->self_v  = kv.self_v;
+    return 0;
+}
+
 static inline const float *roar_whisper_vec_ptr(
     const RoarWhisperModelDesc *m,
     const RoarVecDesc *v) {
@@ -5266,6 +5323,10 @@ static int32_t roar_op_whisper_encode(
 
     roar_whisper_session_ptrs_t s;
     if (roar_whisper_session_layout(m, &s) != 0) {
+        out->status = -2;
+        return -2;
+    }
+    if (roar_whisper_bind_lane_kv(m, &s, in->lane_kv_va, in->lane_kv_bytes) != 0) {
         out->status = -2;
         return -2;
     }

@@ -381,6 +381,24 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
         return rc;
     }
 
+    case ROAR_DSP_METHOD_WHISPER_DECODE_BATCH: {
+        if (n_in < 2u || n_out < 1u ||
+            !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarWhisperDecodeBatchIn) ||
+            !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarWhisperModelDesc) ||
+            !pra[n_in].buf.pv || pra[n_in].buf.nLen < sizeof(RoarWhisperDecodeBatchOut)) {
+            return -1;
+        }
+        roar_hvx_enter();
+        roar_hmx_enter();
+        int32_t rc = roar_op_whisper_decode_batch(
+            (const RoarWhisperDecodeBatchIn *)pra[0].buf.pv,
+            (const RoarWhisperModelDesc *)pra[1].buf.pv,
+            (RoarWhisperDecodeBatchOut *)pra[n_in].buf.pv);
+        roar_hmx_leave();
+        roar_hvx_leave();
+        return rc;
+    }
+
     default:
         return -1;
     }

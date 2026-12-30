@@ -25,6 +25,9 @@
 #include "../roar_q8_hvx.inc"
 #include "../roar_hmx_f16.inc"
 #include "../roar_hmx_attn.inc"
+#include "../roar_speech_ops.inc"
+#include "../roar_whisper_enc.inc"
+#include "../roar_whisper_dec.inc"
 
 /* Deterministic PRNG (xorshift64*) */
 static uint64_t g_rng = 0x123456789abcdef0ull;
@@ -449,6 +452,544 @@ static int test_dec_gqa_attn(uint32_t n_q, uint32_t n_kv, uint32_t hd, uint32_t 
     return ok;
 }
 
+static int test_q8_gemm_hvx_batched(uint32_t B, uint32_t rows, uint32_t cols, int use_udma, const char *label) {
+    q8_mat_t w = alloc_q8_mat(rows, cols, 1, 1);
+    float *x = (float *)malloc((size_t)B * cols * sizeof(float));
+    float *b = (float *)malloc((size_t)rows * sizeof(float));
+    float *y_batch = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *y_single = (float *)malloc((size_t)B * rows * sizeof(float));
+    double *ref = (double *)malloc((size_t)B * rows * sizeof(double));
+
+    for (size_t i = 0; i < (size_t)B * cols; i++) x[i] = rng_f32(-2.0f, 2.0f);
+    for (uint32_t r = 0; r < rows; r++) b[r] = rng_f32(-0.5f, 0.5f);
+
+    roar_q8_gemm_hvx_chunk(w.qs, w.sc, rows, cols, w.row_stride, w.sc_stride, x, B, b, y_batch, use_udma);
+    for (uint32_t t = 0; t < B; t++) {
+        roar_q8_gemv_f32(w.qs, w.sc, rows, cols, w.row_stride, w.sc_stride,
+                         x + (size_t)t * cols, b, y_single + (size_t)t * rows, use_udma);
+    }
+    ref_q8_gemm_f64(&w, x, B, b, ref);
+
+    int bit_exact = 1;
+    for (size_t i = 0; i < (size_t)B * rows; i++) {
+        uint32_t u0, u1;
+        memcpy(&u0, &y_batch[i], 4);
+        memcpy(&u1, &y_single[i], 4);
+        if (u0 != u1) {
+            fprintf(stderr, "FAIL [%s]: bit mismatch at %zu: batch=%.8g (0x%08x) vs single=%.8g (0x%08x)\n",
+                    label, i, (double)y_batch[i], u0, (double)y_single[i], u1);
+            bit_exact = 0;
+            break;
+        }
+    }
+    double rel = rel_l2_f64(y_batch, ref, (size_t)B * rows);
+    int fin = check_finite_f32(y_batch, (size_t)B * rows, label);
+    int ok = fin && bit_exact && (rel < 5e-3);
+    printf("%s [%s] B=%u %ux%u udma=%d bit_exact=%d rel_l2=%.6f\n",
+           ok ? "PASS" : "FAIL", label, B, rows, cols, use_udma, bit_exact, rel);
+
+    free(x); free(b); free(y_batch); free(y_single); free(ref);
+    free_q8_mat(&w);
+    return ok;
+}
+
+static int test_q8_qkv_hvx(uint32_t B, uint32_t rows, uint32_t cols, int use_udma, const char *label) {
+    q8_mat_t wq = alloc_q8_mat(rows, cols, 1, 1);
+    q8_mat_t wk = alloc_q8_mat(rows, cols, 1, 1);
+    q8_mat_t wv = alloc_q8_mat(rows, cols, 1, 1);
+    float *bq = (float *)malloc((size_t)rows * sizeof(float));
+    float *bv = (float *)malloc((size_t)rows * sizeof(float));
+    float *x  = (float *)malloc((size_t)B * cols * sizeof(float));
+    float *yq = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *yk = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *yv = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *rq = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *rk = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *rv = (float *)malloc((size_t)B * rows * sizeof(float));
+
+    for (uint32_t r = 0; r < rows; r++) {
+        bq[r] = rng_f32(-0.5f, 0.5f);
+        bv[r] = rng_f32(-0.5f, 0.5f);
+    }
+    for (size_t i = 0; i < (size_t)B * cols; i++) x[i] = rng_f32(-1.5f, 1.5f);
+
+    uint32_t q_bytes = align_up(rows * wq.row_stride, 128u);
+    uint32_t s_bytes = align_up(rows * wq.sc_stride, 128u);
+    uint32_t mat_bytes = q_bytes + s_bytes;
+    uint8_t *slab = NULL;
+    if (posix_memalign((void **)&slab, 128u, (size_t)3u * mat_bytes) != 0) {
+        fprintf(stderr, "slab alloc failed\n");
+        exit(2);
+    }
+    RoarMatDesc dq, dk, dv;
+    memset(&dq, 0, sizeof(dq));
+    memset(&dk, 0, sizeof(dk));
+    memset(&dv, 0, sizeof(dv));
+    q8_mat_t *mats[3] = { &wq, &wk, &wv };
+    RoarMatDesc *descs[3] = { &dq, &dk, &dv };
+    for (uint32_t m = 0; m < 3u; m++) {
+        uint32_t off = m * mat_bytes;
+        memcpy(slab + off, mats[m]->qs, (size_t)rows * mats[m]->row_stride);
+        memcpy(slab + off + q_bytes, mats[m]->sc, (size_t)rows * mats[m]->sc_stride);
+        descs[m]->slab_id = 0u;
+        descs[m]->qs_off = off;
+        descs[m]->sc_off = off + q_bytes;
+        descs[m]->rows = rows;
+        descs[m]->cols = cols;
+        descs[m]->row_stride = mats[m]->row_stride;
+        descs[m]->sc_stride = mats[m]->sc_stride;
+        descs[m]->dtype = ROAR_DTYPE_Q8_0;
+    }
+    uint64_t slab_va[1] = { (uint64_t)(uintptr_t)slab };
+
+    int handled = roar_q8_qkv_hvx_f32(
+        slab_va, 1u,
+        &dq, bq, yq,
+        &dk, NULL, yk,
+        &dv, bv, yv,
+        x, B, use_udma);
+
+    roar_q8_gemm_hvx_chunk(wq.qs, wq.sc, rows, cols, wq.row_stride, wq.sc_stride, x, B, bq, rq, use_udma);
+    roar_q8_gemm_hvx_chunk(wk.qs, wk.sc, rows, cols, wk.row_stride, wk.sc_stride, x, B, NULL, rk, use_udma);
+    roar_q8_gemm_hvx_chunk(wv.qs, wv.sc, rows, cols, wv.row_stride, wv.sc_stride, x, B, bv, rv, use_udma);
+
+    int bit_exact = (handled == 1);
+    size_t n = (size_t)B * rows;
+    if (bit_exact) {
+        if (memcmp(yq, rq, n * sizeof(float)) != 0 ||
+            memcmp(yk, rk, n * sizeof(float)) != 0 ||
+            memcmp(yv, rv, n * sizeof(float)) != 0) {
+            bit_exact = 0;
+        }
+    }
+    printf("%s [%s] B=%u %ux%u udma=%d handled=%d bit_exact=%d\n",
+           bit_exact ? "PASS" : "FAIL", label, B, rows, cols, use_udma, handled, bit_exact);
+
+    free(slab);
+    free(bq); free(bv); free(x);
+    free(yq); free(yk); free(yv);
+    free(rq); free(rk); free(rv);
+    free_q8_mat(&wq); free_q8_mat(&wk); free_q8_mat(&wv);
+    return bit_exact;
+}
+
+static int test_dec_batch_kv_and_attn(uint32_t B, uint32_t nh, uint32_t hd) {
+    uint32_t max_pos = 128u;
+    uint32_t lens[8] = { 17u, 64u, 33u, 95u, 1u, 48u, 77u, 120u };
+    uint32_t pos_arr[8];
+    uint16_t *k_caches[8] = {0};
+    uint16_t *v_caches[8] = {0};
+    uint16_t *k_caches_ref[8] = {0};
+    uint16_t *v_caches_ref[8] = {0};
+
+    float *k_new = (float *)malloc((size_t)B * nh * hd * sizeof(float));
+    float *v_new = (float *)malloc((size_t)B * nh * hd * sizeof(float));
+    float *q     = (float *)malloc((size_t)B * nh * hd * sizeof(float));
+    float *o_bat = (float *)malloc((size_t)B * nh * hd * sizeof(float));
+    float *o_ref = (float *)malloc((size_t)B * nh * hd * sizeof(float));
+
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t kv_len = lens[b];
+        pos_arr[b] = kv_len - 1u;
+        size_t sz = (size_t)nh * max_pos * hd;
+        k_caches[b] = (uint16_t *)calloc(sz, sizeof(uint16_t));
+        v_caches[b] = (uint16_t *)calloc(sz, sizeof(uint16_t));
+        k_caches_ref[b] = (uint16_t *)calloc(sz, sizeof(uint16_t));
+        v_caches_ref[b] = (uint16_t *)calloc(sz, sizeof(uint16_t));
+
+        /* Prefill earlier positions identically */
+        float *k_pre = (float *)malloc((size_t)kv_len * nh * hd * sizeof(float));
+        float *v_pre = (float *)malloc((size_t)kv_len * nh * hd * sizeof(float));
+        for (size_t i = 0; i < (size_t)kv_len * nh * hd; i++) {
+            k_pre[i] = rng_f32(-1.5f, 1.5f);
+            v_pre[i] = rng_f32(-1.5f, 1.5f);
+        }
+        roar_dec_kv_store_f16(k_pre, k_caches[b], nh, hd, max_pos, 0u, kv_len - 1u);
+        roar_dec_kv_store_f16(v_pre, v_caches[b], nh, hd, max_pos, 0u, kv_len - 1u);
+        roar_dec_kv_store_f16(k_pre, k_caches_ref[b], nh, hd, max_pos, 0u, kv_len - 1u);
+        roar_dec_kv_store_f16(v_pre, v_caches_ref[b], nh, hd, max_pos, 0u, kv_len - 1u);
+        free(k_pre);
+        free(v_pre);
+    }
+    for (size_t i = 0; i < (size_t)B * nh * hd; i++) {
+        k_new[i] = rng_f32(-1.5f, 1.5f);
+        v_new[i] = rng_f32(-1.5f, 1.5f);
+        q[i]     = rng_f32(-1.5f, 1.5f);
+    }
+
+    roar_dec_batch_kv_store_f16(k_new, k_caches, pos_arr, B, nh, hd, max_pos);
+    roar_dec_batch_kv_store_f16(v_new, v_caches, pos_arr, B, nh, hd, max_pos);
+    roar_dec_batch_gqa_attn_f16(
+        q, (const uint16_t *const *)k_caches, (const uint16_t *const *)v_caches,
+        lens, B, max_pos, nh, nh, hd, o_bat);
+
+    int kv_exact = 1;
+    for (uint32_t b = 0; b < B; b++) {
+        roar_dec_kv_store_f16(k_new + (size_t)b * nh * hd, k_caches_ref[b], nh, hd, max_pos, pos_arr[b], 1u);
+        roar_dec_kv_store_f16(v_new + (size_t)b * nh * hd, v_caches_ref[b], nh, hd, max_pos, pos_arr[b], 1u);
+        if (memcmp(k_caches[b], k_caches_ref[b], (size_t)nh * max_pos * hd * sizeof(uint16_t)) != 0 ||
+            memcmp(v_caches[b], v_caches_ref[b], (size_t)nh * max_pos * hd * sizeof(uint16_t)) != 0) {
+            kv_exact = 0;
+        }
+        roar_dec_gqa_attn_f16(
+            q + (size_t)b * nh * hd, k_caches_ref[b], v_caches_ref[b],
+            1u, pos_arr[b], max_pos, nh, nh, hd, 1, lens[b],
+            o_ref + (size_t)b * nh * hd);
+    }
+
+    int attn_exact = (memcmp(o_bat, o_ref, (size_t)B * nh * hd * sizeof(float)) == 0);
+    int ok = kv_exact && attn_exact;
+    printf("%s [dec_batch_kv_attn] B=%u nh=%u hd=%u kv_exact=%d attn_exact=%d\n",
+           ok ? "PASS" : "FAIL", B, nh, hd, kv_exact, attn_exact);
+
+    for (uint32_t b = 0; b < B; b++) {
+        free(k_caches[b]); free(v_caches[b]);
+        free(k_caches_ref[b]); free(v_caches_ref[b]);
+    }
+    free(k_new); free(v_new); free(q); free(o_bat); free(o_ref);
+    return ok;
+}
+
+static int32_t ref_argmax_and_logprob_scalar(
+    float *logits, uint32_t vocab_size,
+    const int32_t *sup, uint32_t n_sup,
+    const int32_t *bsup, uint32_t n_bsup,
+    int apply_begin, float *lp_out) {
+    for (uint32_t i = 0; i < n_sup; i++) {
+        if (sup[i] >= 0 && (uint32_t)sup[i] < vocab_size) logits[sup[i]] = ROAR_W_NEG_INF_MASK;
+    }
+    if (apply_begin) {
+        for (uint32_t i = 0; i < n_bsup; i++) {
+            if (bsup[i] >= 0 && (uint32_t)bsup[i] < vocab_size) logits[bsup[i]] = ROAR_W_NEG_INF_MASK;
+        }
+    }
+    uint32_t best_id = 0u;
+    float best_l = logits[0];
+    for (uint32_t i = 1u; i < vocab_size; i++) {
+        if (logits[i] > best_l) {
+            best_l = logits[i];
+            best_id = i;
+        }
+    }
+    if (best_l <= ROAR_W_NEG_INF_CHECK) {
+        *lp_out = ROAR_W_NEG_INF_MASK;
+        return (int32_t)best_id;
+    }
+    double sum_exp = 0.0;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        if (logits[i] > ROAR_W_NEG_INF_CHECK) sum_exp += (double)roar_expf(logits[i] - best_l);
+    }
+    *lp_out = (sum_exp <= 0.0) ? ROAR_W_NEG_INF_MASK : -roar_logf((float)sum_exp);
+    return (int32_t)best_id;
+}
+
+static int test_whisper_hvx_argmax(void) {
+    const uint32_t vocabs[2] = { 51865u, 51866u };
+    int ok = 1;
+    for (int vi = 0; vi < 2; vi++) {
+        uint32_t V = vocabs[vi];
+        float *l_hvx = (float *)malloc((size_t)V * sizeof(float));
+        float *l_ref = (float *)malloc((size_t)V * sizeof(float));
+        int32_t sup[4] = { 0, 31, 51864, 1234 };
+        int32_t bsup[2] = { 50257, 220 };
+
+        for (int mode = 0; mode < 4; mode++) {
+            for (uint32_t i = 0; i < V; i++) {
+                if (mode == 0) {
+                    /* Random mixed positive/negative */
+                    l_hvx[i] = rng_f32(-10.0f, 10.0f);
+                } else if (mode == 1) {
+                    /* Ties across lanes and -0.0f vs +0.0f */
+                    l_hvx[i] = (i % 7u == 0u) ? -0.0f : -5.0f;
+                    if (i == 17u) l_hvx[i] = 0.0f;
+                    if (i == 100u) l_hvx[i] = -0.0f;
+                    if (i == 51864u) l_hvx[i] = 0.0f;
+                } else if (mode == 2) {
+                    /* All negative values */
+                    l_hvx[i] = rng_f32(-50.0f, -1.0f);
+                } else {
+                    /* All suppressed */
+                    l_hvx[i] = ROAR_W_NEG_INF_MASK;
+                }
+            }
+            if (mode == 1) {
+                /* Also test exact tie between -0.0f at idx 13 and +0.0f at idx 1013 */
+                l_hvx[13] = -0.0f;
+                l_hvx[1013] = +0.0f;
+            }
+            if (mode == 0) {
+                /* Tail winner test */
+                l_hvx[V - 1u] = 12.5f;
+            }
+            memcpy(l_ref, l_hvx, (size_t)V * sizeof(float));
+
+            float lp_hvx = 0.0f, lp_ref = 0.0f;
+            int32_t id_hvx = roar_whisper_argmax_and_logprob_raw(
+                l_hvx, V, sup, 4u, bsup, 2u, mode == 0, &lp_hvx);
+            int32_t id_ref = ref_argmax_and_logprob_scalar(
+                l_ref, V, sup, 4u, bsup, 2u, mode == 0, &lp_ref);
+
+            uint32_t u0, u1;
+            memcpy(&u0, &lp_hvx, 4);
+            memcpy(&u1, &lp_ref, 4);
+            if (id_hvx != id_ref || u0 != u1) {
+                fprintf(stderr, "FAIL [whisper_argmax] V=%u mode=%d: hvx=(%d, %.8g) vs ref=(%d, %.8g)\n",
+                        V, mode, id_hvx, (double)lp_hvx, id_ref, (double)lp_ref);
+                ok = 0;
+            }
+        }
+        free(l_hvx);
+        free(l_ref);
+    }
+    printf("%s [whisper_hvx_argmax] vocabs={51865,51866} modes=4\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static uint32_t test_alloc_slab_bytes(uint32_t *off, uint32_t bytes) {
+    uint32_t pos = align_up(*off, 128u);
+    *off = pos + align_up(bytes, 128u);
+    return pos;
+}
+
+static RoarVecDesc test_put_vec_f32(uint8_t *slab, uint32_t *off, uint32_t len, float val, float step) {
+    uint32_t pos = test_alloc_slab_bytes(off, len * 4u);
+    float *p = (float *)(void *)(slab + pos);
+    for (uint32_t i = 0u; i < len; i++) p[i] = val + step * (float)i;
+    RoarVecDesc v = { 0u, pos, len, ROAR_DTYPE_F32 };
+    return v;
+}
+
+static RoarMatDesc test_put_mat_f32(uint8_t *slab, uint32_t *off, uint32_t rows, uint32_t cols, float scale) {
+    uint32_t row_stride = cols * 4u;
+    uint32_t pos = test_alloc_slab_bytes(off, rows * row_stride);
+    float *p = (float *)(void *)(slab + pos);
+    for (uint32_t r = 0u; r < rows; r++) {
+        for (uint32_t c = 0u; c < cols; c++) {
+            p[(size_t)r * cols + c] = scale * rng_f32(-1.0f, 1.0f);
+        }
+    }
+    RoarMatDesc d = { 0u, pos, 0u, rows, cols, row_stride, 0u, ROAR_DTYPE_F32 };
+    return d;
+}
+
+static int test_whisper_decode_batch_e2e(void) {
+    const uint32_t dm = 64u, nh = 1u, hd = 64u, d_ff = 128u;
+    const uint32_t enc_max_pos = 16u, dec_max_ctx = 32u, vocab = 64u;
+    const int32_t eos_id = 60, no_speech_id = 61;
+
+    RoarWhisperModelDesc *m = (RoarWhisperModelDesc *)calloc(1, sizeof(*m));
+    void *w_raw = NULL, *s_raw = NULL, *l1_raw = NULL, *l2_raw = NULL;
+    const uint32_t w_cap = 2u * 1024u * 1024u;
+    const uint32_t s_cap = 16u * 1024u * 1024u;
+    const uint32_t l_cap = 256u * 1024u;
+    if (!m || posix_memalign(&w_raw, 128u, w_cap) != 0 ||
+        posix_memalign(&s_raw, 128u, s_cap) != 0 ||
+        posix_memalign(&l1_raw, 128u, l_cap) != 0 ||
+        posix_memalign(&l2_raw, 128u, l_cap) != 0) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: alloc\n");
+        return 0;
+    }
+    uint8_t *wslab = (uint8_t *)w_raw;
+    memset(wslab, 0, w_cap);
+    memset(s_raw, 0, s_cap);
+    memset(l1_raw, 0, l_cap);
+    memset(l2_raw, 0, l_cap);
+
+    uint32_t woff = 0u;
+    m->slab_va[0] = (uint64_t)(uintptr_t)wslab;
+    m->n_slabs = 1u;
+    m->session_slab_va = (uint64_t)(uintptr_t)s_raw;
+    m->session_slab_bytes = s_cap;
+    m->enc_n_layers = 1u;
+    m->enc_d_model = dm;
+    m->enc_n_heads = nh;
+    m->enc_head_dim = hd;
+    m->enc_ffn_dim = d_ff;
+    m->n_mels = 8u;
+    m->enc_max_pos = enc_max_pos;
+    m->dec_n_layers = 1u;
+    m->dec_d_model = dm;
+    m->dec_n_heads = nh;
+    m->dec_head_dim = hd;
+    m->dec_ffn_dim = d_ff;
+    m->dec_max_ctx = dec_max_ctx;
+    m->vocab_size = vocab;
+    m->norm_eps = 1.0e-5f;
+    m->eos_id = eos_id;
+    m->no_speech_id = no_speech_id;
+    m->timestamp_begin = 62;
+
+    m->dec_token_embd = test_put_mat_f32(wslab, &woff, vocab, dm, 0.25f);
+    m->dec_pos_emb = test_put_vec_f32(wslab, &woff, dec_max_ctx * dm, 0.01f, 0.0001f);
+    m->dec_final_norm_w = test_put_vec_f32(wslab, &woff, dm, 1.0f, 0.0f);
+    m->dec_final_norm_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+
+    RoarWhisperDecLayerDesc *dl = &m->dec_layers[0];
+    dl->norm_self_w = test_put_vec_f32(wslab, &woff, dm, 1.0f, 0.0f);
+    dl->norm_self_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->self_q_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->self_q_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->self_k_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->self_v_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->self_v_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->self_out_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->self_out_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->norm_cross_w = test_put_vec_f32(wslab, &woff, dm, 1.0f, 0.0f);
+    dl->norm_cross_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->cross_q_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->cross_q_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->cross_out_w = test_put_mat_f32(wslab, &woff, dm, dm, 0.1f);
+    dl->cross_out_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->norm_ffn_w = test_put_vec_f32(wslab, &woff, dm, 1.0f, 0.0f);
+    dl->norm_ffn_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+    dl->ffn_fc1_w = test_put_mat_f32(wslab, &woff, d_ff, dm, 0.1f);
+    dl->ffn_fc1_b = test_put_vec_f32(wslab, &woff, d_ff, 0.0f, 0.0f);
+    dl->ffn_fc2_w = test_put_mat_f32(wslab, &woff, dm, d_ff, 0.1f);
+    dl->ffn_fc2_b = test_put_vec_f32(wslab, &woff, dm, 0.0f, 0.0f);
+
+    /* Populate distinct FP16 cross KV for 3 lanes (lane 0 in session_slab, lanes 1..2 in l1/l2). */
+    roar_whisper_session_ptrs_t s;
+    roar_whisper_lane_kv_ptrs_t kv1, kv2;
+    int ok = 1;
+    if (roar_whisper_session_layout(m, &s) != 0 ||
+        roar_whisper_carve_lane_kv(m, (uint64_t)(uintptr_t)l1_raw, l_cap, &kv1) != 0 ||
+        roar_whisper_carve_lane_kv(m, (uint64_t)(uintptr_t)l2_raw, l_cap, &kv2) != 0) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: layout\n");
+        ok = 0;
+    }
+    uint16_t *cks[3] = { s.cross_k, kv1.cross_k, kv2.cross_k };
+    uint16_t *cvs[3] = { s.cross_v, kv1.cross_v, kv2.cross_v };
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        for (uint32_t i = 0u; i < enc_max_pos * hd; i++) {
+            cks[b][i] = roar_f32_to_f16_rne(rng_f32(-0.5f, 0.5f) + 0.15f * (float)b);
+            cvs[b][i] = roar_f32_to_f16_rne(rng_f32(-0.5f, 0.5f) - 0.15f * (float)b);
+        }
+    }
+
+    RoarWhisperDecodeBatchIn *bin = (RoarWhisperDecodeBatchIn *)calloc(1, sizeof(*bin));
+    RoarWhisperDecodeBatchOut bout;
+    RoarWhisperDecodeIn *sin = (RoarWhisperDecodeIn *)calloc(1, sizeof(*sin));
+    RoarWhisperDecodeOut sout[3];
+
+    /* 1. Validation checks: duplicate session KV (va==0), overlapping KV, unsupported flags, n_past > max_ctx. */
+    bin->n_lanes = 2u;
+    bin->lane_active_mask = 0x3u;
+    bin->max_steps = 4u;
+    bin->flags = ROAR_WDEC_FLAG_FIRST_CHUNK;
+    bin->eos_id = eos_id;
+    bin->no_speech_id = no_speech_id;
+    for (uint32_t b = 0u; b < 2u; b++) {
+        bin->t_enc[b] = 8u;
+        bin->prompt_len[b] = 2u;
+        bin->prompt_tokens[b][0] = 1;
+        bin->prompt_tokens[b][1] = 2;
+    }
+    if (roar_op_whisper_decode_batch(bin, m, &bout) != -7 || bout.status != -7) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: expected -7 for duplicate va==0, got %d\n", bout.status);
+        ok = 0;
+    }
+    bin->lane_kv_va[0] = (uint64_t)(uintptr_t)l1_raw;
+    bin->lane_kv_bytes[0] = l_cap;
+    bin->lane_kv_va[1] = (uint64_t)(uintptr_t)l1_raw + 128u;
+    bin->lane_kv_bytes[1] = l_cap - 128u;
+    if (roar_op_whisper_decode_batch(bin, m, &bout) != -7 || bout.status != -7) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: expected -7 for overlapping KV, got %d\n", bout.status);
+        ok = 0;
+    }
+    bin->lane_kv_va[0] = 0u;
+    bin->lane_kv_bytes[0] = 0u;
+    bin->lane_kv_va[1] = (uint64_t)(uintptr_t)l1_raw;
+    bin->lane_kv_bytes[1] = l_cap;
+    bin->flags = ROAR_WDEC_FLAG_FIRST_CHUNK | ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY;
+    if (roar_op_whisper_decode_batch(bin, m, &bout) != -4 || bout.status != -4) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: expected -4 for RETURN_LOGITS_ONLY, got %d\n", bout.status);
+        ok = 0;
+    }
+    bin->flags = 0u;
+    bin->n_past[1] = dec_max_ctx + 1u;
+    if (roar_op_whisper_decode_batch(bin, m, &bout) != -21 || bout.status != -21) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: expected -21 for n_past > dec_max_ctx, got %d\n", bout.status);
+        ok = 0;
+    }
+
+    /* 2. 3-lane lockstep prefill + decode vs sequential Method 10 (exact bit parity). */
+    memset(bin, 0, sizeof(*bin));
+    uint64_t vas[3] = { 0u, (uint64_t)(uintptr_t)l1_raw, (uint64_t)(uintptr_t)l2_raw };
+    uint32_t caps[3] = { 0u, l_cap, l_cap };
+    uint32_t tencs[3] = { 12u, 10u, 14u };
+    bin->n_lanes = 3u;
+    bin->lane_active_mask = 0x7u;
+    bin->max_steps = 6u;
+    bin->flags = ROAR_WDEC_FLAG_FIRST_CHUNK | ROAR_WDEC_FLAG_FORCE_NO_UDMA;
+    bin->eos_id = eos_id;
+    bin->no_speech_id = no_speech_id;
+    bin->n_suppress = 1u;
+    bin->suppress_tokens[0] = 63;
+    for (uint32_t b = 0u; b < 3u; b++) {
+        bin->lane_kv_va[b] = vas[b];
+        bin->lane_kv_bytes[b] = caps[b];
+        bin->t_enc[b] = tencs[b];
+        bin->prompt_len[b] = 3u;
+        bin->sot_row_idx[b] = 0;
+        bin->is_begin_step[b] = 1u;
+        bin->prompt_tokens[b][0] = 1;
+        bin->prompt_tokens[b][1] = 2 + (int32_t)b;
+        bin->prompt_tokens[b][2] = 5;
+    }
+    if (roar_op_whisper_decode_batch(bin, m, &bout) != 0 || bout.status != 0) {
+        fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: batch rc=%d\n", bout.status);
+        ok = 0;
+    }
+
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        memset(sin, 0, sizeof(*sin));
+        sin->lane_kv_va = vas[b];
+        sin->lane_kv_bytes = caps[b];
+        sin->t_enc = tencs[b];
+        sin->max_steps = 6u;
+        sin->flags = ROAR_WDEC_FLAG_FIRST_CHUNK | ROAR_WDEC_FLAG_FORCE_NO_UDMA;
+        sin->prompt_len = 3u;
+        sin->sot_row_idx = 0;
+        sin->eos_id = eos_id;
+        sin->no_speech_id = no_speech_id;
+        sin->n_suppress = 1u;
+        sin->suppress_tokens[0] = 63;
+        sin->is_begin_step = 1u;
+        sin->prompt_tokens[0] = 1;
+        sin->prompt_tokens[1] = 2 + (int32_t)b;
+        sin->prompt_tokens[2] = 5;
+        if (roar_op_whisper_decode_chunk(sin, m, NULL, 0u, &sout[b]) != 0 || sout[b].status != 0) {
+            fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: single lane %u rc=%d\n", b, sout[b].status);
+            ok = 0;
+            continue;
+        }
+        if (bout.n_generated[b] != sout[b].n_generated ||
+            bout.new_n_past[b] != sout[b].new_n_past ||
+            bout.eos_hit[b] != sout[b].eos_hit ||
+            fabsf(bout.sot_no_speech_prob[b] - sout[b].sot_no_speech_prob) > 1e-6f) {
+            fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: lane %u meta mismatch\n", b);
+            ok = 0;
+        }
+        for (uint32_t k = 0u; k < sout[b].n_generated; k++) {
+            if (bout.tokens[b][k] != sout[b].tokens[k] ||
+                fabsf(bout.token_logprobs[b][k] - sout[b].token_logprobs[k]) > 1e-6f) {
+                fprintf(stderr, "FAIL [whisper_decode_batch_e2e]: lane %u tok[%u] mismatch\n", b, k);
+                ok = 0;
+            }
+        }
+    }
+
+    free(sin);
+    free(bin);
+    free(l2_raw);
+    free(l1_raw);
+    free(s_raw);
+    free(w_raw);
+    free(m);
+    printf("%s [whisper_decode_batch_e2e] lanes=3 validation+parity\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(void) {
     RoarDspInitIn init_in;
     RoarDspInitOut init_out;
@@ -477,6 +1018,18 @@ int main(void) {
     ok &= test_enc_bidir_attn(64u, 8u, 160u, "bidir_attn_2b");
     ok &= test_dec_gqa_attn(8u, 4u, 128u, 47u, 1, "dec_gqa_causal");
     ok &= test_dec_gqa_attn(8u, 8u, 128u, 138u, 0, "dec_mha_cross");
+    ok &= test_q8_gemm_hvx_batched(2u, 256u, 768u, 0, "q8_gemm_hvx_b2_direct");
+    ok &= test_q8_gemm_hvx_batched(3u, 256u, 1408u, 0, "q8_gemm_hvx_b3_tail_direct");
+    ok &= test_q8_gemm_hvx_batched(4u, 768u, 1024u, 1, "q8_gemm_hvx_b4_udma");
+    ok &= test_q8_gemm_hvx_batched(6u, 256u, 1184u, 0, "q8_gemm_hvx_b6_stail_direct");
+    ok &= test_q8_gemm_hvx_batched(8u, 768u, 1280u, 1, "q8_gemm_hvx_b8_udma");
+    ok &= test_q8_qkv_hvx(1u, 768u, 768u, 0, "q8_qkv_hvx_b1_direct");
+    ok &= test_q8_qkv_hvx(1u, 768u, 1024u, 1, "q8_qkv_hvx_b1_udma");
+    ok &= test_q8_qkv_hvx(4u, 768u, 768u, 0, "q8_qkv_hvx_b4_direct");
+    ok &= test_q8_qkv_hvx(4u, 768u, 1024u, 1, "q8_qkv_hvx_b4_udma");
+    ok &= test_dec_batch_kv_and_attn(4u, 12u, 64u);
+    ok &= test_whisper_hvx_argmax();
+    ok &= test_whisper_decode_batch_e2e();
 
     roar_op_shutdown();
     printf("%s\n", ok ? "ALL BASE KERNEL TESTS PASSED" : "SOME TESTS FAILED");

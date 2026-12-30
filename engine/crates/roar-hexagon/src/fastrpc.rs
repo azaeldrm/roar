@@ -229,6 +229,30 @@ pub fn read_decode_chunk_env() -> usize {
         .unwrap_or(12)
 }
 
+pub fn read_max_lanes_env(default_lanes: usize) -> usize {
+    let fallback = default_lanes.clamp(1, crate::wire::ROAR_DSP_MAX_WHISPER_LANES);
+    std::env::var("ROAR_HEXAGON_MAX_LANES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, crate::wire::ROAR_DSP_MAX_WHISPER_LANES))
+        .unwrap_or(fallback)
+}
+
+/// Resolves optional FP16 HMX dispatch for batched Whisper decode (`n_act >= 4`).
+/// Defaults to `true` (measured faster on S24 Ultra v75 on both Whisper Small and Turbo);
+/// set `ROAR_HEXAGON_BATCH_HMX=0` (or `off`/`false`) to force HVX-only batched decode.
+pub fn read_batch_hmx_env() -> bool {
+    std::env::var("ROAR_HEXAGON_BATCH_HMX")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
+        .unwrap_or(true)
+}
+
 pub fn resolve_dsp_lib_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit
         && !p.as_os_str().is_empty()

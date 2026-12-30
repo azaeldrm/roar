@@ -149,6 +149,16 @@ static void roar_q8_embed_lookup_f32(
     uint32_t tok_id,
     float *out);
 
+static int roar_q8_qkv_hvx_f32(
+    const uint64_t *slab_va,
+    uint32_t n_slabs,
+    const RoarMatDesc *w_q, const float *b_q, float *y_q,
+    const RoarMatDesc *w_k, const float *b_k, float *y_k,
+    const RoarMatDesc *w_v, const float *b_v, float *y_v,
+    const float *x,
+    uint32_t batch,
+    int use_udma);
+
 static void roar_dec_kv_store_f16(
     const float *src_f32,
     uint16_t *kv_head_major,
@@ -157,6 +167,15 @@ static void roar_dec_kv_store_f16(
     uint32_t max_pos,
     uint32_t pos_start,
     uint32_t n_tok);
+
+static void roar_dec_batch_kv_store_f16(
+    const float *src_f32,
+    uint16_t *const *kv_ptrs,
+    const uint32_t *pos_arr,
+    uint32_t n_lanes,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t max_pos);
 
 static void roar_dec_gqa_attn_f16(
     const float *q_f32,
@@ -170,6 +189,18 @@ static void roar_dec_gqa_attn_f16(
     uint32_t head_dim,
     int is_causal,
     uint32_t kv_len,
+    float *out_f32);
+
+static void roar_dec_batch_gqa_attn_f16(
+    const float *q_f32,
+    const uint16_t *const *k_ptrs,
+    const uint16_t *const *v_ptrs,
+    const uint32_t *kv_lens,
+    uint32_t n_lanes,
+    uint32_t max_pos,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
     float *out_f32);
 
 static int32_t roar_udma_copy_test(
@@ -272,5 +303,10 @@ static int32_t roar_op_whisper_decode_chunk(
     float *logits_out,
     uint32_t logits_out_cap_elems,
     RoarWhisperDecodeOut *out);
+
+static int32_t roar_op_whisper_decode_batch(
+    const RoarWhisperDecodeBatchIn *in,
+    const RoarWhisperModelDesc *m,
+    RoarWhisperDecodeBatchOut *out);
 
 #endif /* ROAR_DSP_INTERNAL_H */

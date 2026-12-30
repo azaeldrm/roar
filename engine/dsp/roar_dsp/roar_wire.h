@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define ROAR_DSP_MAGIC             0x520AD501u
-#define ROAR_DSP_WIRE_VER          2u
+#define ROAR_DSP_WIRE_VER          3u
 
 #define ROAR_DSP_MAX_SLABS         16u
 #define ROAR_DSP_MAX_ENC_LAYERS    64u
@@ -26,6 +26,7 @@
 #define ROAR_DSP_MAX_WHISPER_PROMPT        256u
 #define ROAR_DSP_MAX_WHISPER_SUPPRESS      256u
 #define ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS 16u
+#define ROAR_DSP_MAX_WHISPER_LANES          8u
 
 /* FastRPC method IDs (packed in sc = (method<<24)|(n_in<<16)|(n_out<<8)) */
 enum {
@@ -40,6 +41,7 @@ enum {
     ROAR_DSP_METHOD_PARAKEET_ENCODE      = 8u,
     ROAR_DSP_METHOD_WHISPER_ENCODE       = 9u,
     ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK = 10u,
+    ROAR_DSP_METHOD_WHISPER_DECODE_BATCH = 11u,
 };
 
 /* Weight matrix dtypes */
@@ -84,6 +86,7 @@ enum {
     ROAR_WDEC_FLAG_DUMP_LOGITS        = 1u << 1, /* write raw pre-suppression step logits to logits_dump_va */
     ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY = 1u << 2, /* run prompt_tokens forward and return last-row raw logits in out[1] */
     ROAR_WDEC_FLAG_FORCE_NO_UDMA      = 1u << 3, /* disable UDMA for A/B testing */
+    ROAR_WDEC_FLAG_ALLOW_HMX          = 1u << 4, /* allow HMX on batched decode when n_act >= ROAR_HMX_MIN_BATCH */
 };
 
 /* Method 7 kernel selftest ops */
@@ -632,9 +635,11 @@ typedef struct {
     uint64_t dump_cap_bytes;
     uint32_t n_mel_frames;
     uint32_t flags;        /* ROAR_ENC_FLAG_* */
-    uint32_t reserved[2];
+    uint32_t lane_kv_bytes;
+    uint32_t _pad_kv;
+    uint64_t lane_kv_va;   /* 0 = use session_slab KV; else per-lane KV slab VA */
 } RoarWhisperEncodeIn;
-_Static_assert(sizeof(RoarWhisperEncodeIn) == 32u, "RoarWhisperEncodeIn size");
+_Static_assert(sizeof(RoarWhisperEncodeIn) == 40u, "RoarWhisperEncodeIn size");
 
 typedef struct {
     uint64_t dump_written_bytes;
@@ -656,6 +661,9 @@ _Static_assert(sizeof(RoarWhisperEncodeOut) == 56u, "RoarWhisperEncodeOut size")
 typedef struct {
     uint64_t logits_dump_va;
     uint64_t logits_dump_cap;
+    uint64_t lane_kv_va;     /* 0 = use session_slab KV; else per-lane KV slab VA */
+    uint32_t lane_kv_bytes;
+    uint32_t _pad_kv;
     uint32_t t_enc;
     uint32_t n_past;
     uint32_t max_steps;
@@ -672,7 +680,7 @@ typedef struct {
     int32_t  suppress_tokens[ROAR_DSP_MAX_WHISPER_SUPPRESS];
     int32_t  begin_suppress_tokens[ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS];
 } RoarWhisperDecodeIn;
-_Static_assert(sizeof(RoarWhisperDecodeIn) == 2176u, "RoarWhisperDecodeIn size");
+_Static_assert(sizeof(RoarWhisperDecodeIn) == 2192u, "RoarWhisperDecodeIn size");
 
 typedef struct {
     int32_t  status;
@@ -687,5 +695,45 @@ typedef struct {
     float    token_logprobs[ROAR_DSP_MAX_DECODE_CHUNK];
 } RoarWhisperDecodeOut;
 _Static_assert(sizeof(RoarWhisperDecodeOut) == 160u, "RoarWhisperDecodeOut size");
+
+/* Method 11: Batched multi-lane Whisper Decode (B = 1..ROAR_DSP_MAX_WHISPER_LANES)
+ * Invariant: at most one active lane may pass lane_kv_va == 0 (session_slab KV), and
+ * all active lanes with non-zero lane_kv_va must reference disjoint KV byte ranges.
+ * Supported flags subset: FIRST_CHUNK, FORCE_NO_UDMA, ALLOW_HMX. */
+typedef struct {
+    uint64_t lane_kv_va[ROAR_DSP_MAX_WHISPER_LANES];      /* 64 B: 0 = session_slab KV (max 1 active lane) */
+    uint32_t lane_kv_bytes[ROAR_DSP_MAX_WHISPER_LANES];   /* 32 B */
+    uint32_t t_enc[ROAR_DSP_MAX_WHISPER_LANES];           /* 32 B */
+    uint32_t n_past[ROAR_DSP_MAX_WHISPER_LANES];          /* 32 B */
+    uint32_t prompt_len[ROAR_DSP_MAX_WHISPER_LANES];      /* 32 B */
+    int32_t  sot_row_idx[ROAR_DSP_MAX_WHISPER_LANES];     /* 32 B: >=0 to compute sot_no_speech_prob */
+    uint32_t is_begin_step[ROAR_DSP_MAX_WHISPER_LANES];   /* 32 B: 1 if begin_suppress on step 0 */
+    uint32_t lane_active_mask;                            /* bit b = lane b active */
+    uint32_t n_lanes;                                     /* 1..ROAR_DSP_MAX_WHISPER_LANES */
+    uint32_t max_steps;                                   /* 1..ROAR_DSP_MAX_DECODE_CHUNK */
+    uint32_t flags;                                       /* ROAR_WDEC_FLAG_{FIRST_CHUNK,FORCE_NO_UDMA,ALLOW_HMX} */
+    int32_t  eos_id;
+    int32_t  no_speech_id;
+    uint32_t n_suppress;
+    uint32_t n_begin_suppress;
+    int32_t  prompt_tokens[ROAR_DSP_MAX_WHISPER_LANES][ROAR_DSP_MAX_WHISPER_PROMPT];
+    int32_t  suppress_tokens[ROAR_DSP_MAX_WHISPER_SUPPRESS];
+    int32_t  begin_suppress_tokens[ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS];
+} RoarWhisperDecodeBatchIn;
+_Static_assert(sizeof(RoarWhisperDecodeBatchIn) == 9568u, "RoarWhisperDecodeBatchIn size");
+
+typedef struct {
+    int32_t  status;
+    uint32_t decode_us;
+    uint32_t udma_used;
+    uint32_t hmx_used;
+    uint32_t n_generated[ROAR_DSP_MAX_WHISPER_LANES];
+    uint32_t new_n_past[ROAR_DSP_MAX_WHISPER_LANES];
+    uint32_t eos_hit[ROAR_DSP_MAX_WHISPER_LANES];
+    float    sot_no_speech_prob[ROAR_DSP_MAX_WHISPER_LANES];
+    int32_t  tokens[ROAR_DSP_MAX_WHISPER_LANES][ROAR_DSP_MAX_DECODE_CHUNK];
+    float    token_logprobs[ROAR_DSP_MAX_WHISPER_LANES][ROAR_DSP_MAX_DECODE_CHUNK];
+} RoarWhisperDecodeBatchOut;
+_Static_assert(sizeof(RoarWhisperDecodeBatchOut) == 1168u, "RoarWhisperDecodeBatchOut size");
 
 #endif /* ROAR_DSP_WIRE_H */

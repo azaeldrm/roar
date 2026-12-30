@@ -3,7 +3,7 @@
 use std::mem::{offset_of, size_of};
 
 pub const ROAR_DSP_MAGIC: u32 = 0x520A_D501;
-pub const ROAR_DSP_WIRE_VER: u32 = 2;
+pub const ROAR_DSP_WIRE_VER: u32 = 3;
 
 pub const ROAR_DSP_MAX_SLABS: usize = 16;
 pub const ROAR_DSP_MAX_ENC_LAYERS: usize = 64;
@@ -19,6 +19,7 @@ pub const ROAR_DSP_MAX_WHISPER_DEC_LAYERS: usize = 16;
 pub const ROAR_DSP_MAX_WHISPER_PROMPT: usize = 256;
 pub const ROAR_DSP_MAX_WHISPER_SUPPRESS: usize = 256;
 pub const ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS: usize = 16;
+pub const ROAR_DSP_MAX_WHISPER_LANES: usize = 8;
 
 pub const ROAR_DSP_METHOD_PROBE: u32 = 0;
 pub const ROAR_DSP_METHOD_CLOSE: u32 = 1;
@@ -31,6 +32,7 @@ pub const ROAR_DSP_METHOD_SELFTEST: u32 = 7;
 pub const ROAR_DSP_METHOD_PARAKEET_ENCODE: u32 = 8;
 pub const ROAR_DSP_METHOD_WHISPER_ENCODE: u32 = 9;
 pub const ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK: u32 = 10;
+pub const ROAR_DSP_METHOD_WHISPER_DECODE_BATCH: u32 = 11;
 
 pub const ROAR_DTYPE_Q8_0: u32 = 0;
 pub const ROAR_DTYPE_F32: u32 = 1;
@@ -57,6 +59,7 @@ pub const ROAR_WDEC_FLAG_FIRST_CHUNK: u32 = 1 << 0;
 pub const ROAR_WDEC_FLAG_DUMP_LOGITS: u32 = 1 << 1;
 pub const ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY: u32 = 1 << 2;
 pub const ROAR_WDEC_FLAG_FORCE_NO_UDMA: u32 = 1 << 3;
+pub const ROAR_WDEC_FLAG_ALLOW_HMX: u32 = 1 << 4;
 
 pub const ROAR_SELFTEST_Q8_GEMV: u32 = 1;
 pub const ROAR_SELFTEST_HMX_F16_GEMM: u32 = 2;
@@ -752,7 +755,9 @@ pub struct RoarWhisperEncodeIn {
     pub dump_cap_bytes: u64,
     pub n_mel_frames: u32,
     pub flags: u32,
-    pub reserved: [u32; 2],
+    pub lane_kv_bytes: u32,
+    pub _pad_kv: u32,
+    pub lane_kv_va: u64,
 }
 
 #[repr(C)]
@@ -778,6 +783,9 @@ pub struct RoarWhisperEncodeOut {
 pub struct RoarWhisperDecodeIn {
     pub logits_dump_va: u64,
     pub logits_dump_cap: u64,
+    pub lane_kv_va: u64,
+    pub lane_kv_bytes: u32,
+    pub _pad_kv: u32,
     pub t_enc: u32,
     pub n_past: u32,
     pub max_steps: u32,
@@ -800,6 +808,9 @@ impl Default for RoarWhisperDecodeIn {
         Self {
             logits_dump_va: 0,
             logits_dump_cap: 0,
+            lane_kv_va: 0,
+            lane_kv_bytes: 0,
+            _pad_kv: 0,
             t_enc: 0,
             n_past: 0,
             max_steps: 0,
@@ -834,6 +845,69 @@ pub struct RoarWhisperDecodeOut {
     pub token_logprobs: [f32; ROAR_DSP_MAX_DECODE_CHUNK],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RoarWhisperDecodeBatchIn {
+    pub lane_kv_va: [u64; ROAR_DSP_MAX_WHISPER_LANES],
+    pub lane_kv_bytes: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub t_enc: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub n_past: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub prompt_len: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub sot_row_idx: [i32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub is_begin_step: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub lane_active_mask: u32,
+    pub n_lanes: u32,
+    pub max_steps: u32,
+    pub flags: u32,
+    pub eos_id: i32,
+    pub no_speech_id: i32,
+    pub n_suppress: u32,
+    pub n_begin_suppress: u32,
+    pub prompt_tokens: [[i32; ROAR_DSP_MAX_WHISPER_PROMPT]; ROAR_DSP_MAX_WHISPER_LANES],
+    pub suppress_tokens: [i32; ROAR_DSP_MAX_WHISPER_SUPPRESS],
+    pub begin_suppress_tokens: [i32; ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS],
+}
+
+impl Default for RoarWhisperDecodeBatchIn {
+    fn default() -> Self {
+        Self {
+            lane_kv_va: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            lane_kv_bytes: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            t_enc: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            n_past: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            prompt_len: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            sot_row_idx: [-1; ROAR_DSP_MAX_WHISPER_LANES],
+            is_begin_step: [0; ROAR_DSP_MAX_WHISPER_LANES],
+            lane_active_mask: 0,
+            n_lanes: 0,
+            max_steps: 0,
+            flags: 0,
+            eos_id: 0,
+            no_speech_id: -1,
+            n_suppress: 0,
+            n_begin_suppress: 0,
+            prompt_tokens: [[0; ROAR_DSP_MAX_WHISPER_PROMPT]; ROAR_DSP_MAX_WHISPER_LANES],
+            suppress_tokens: [0; ROAR_DSP_MAX_WHISPER_SUPPRESS],
+            begin_suppress_tokens: [0; ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoarWhisperDecodeBatchOut {
+    pub status: i32,
+    pub decode_us: u32,
+    pub udma_used: u32,
+    pub hmx_used: u32,
+    pub n_generated: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub new_n_past: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub eos_hit: [u32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub sot_no_speech_prob: [f32; ROAR_DSP_MAX_WHISPER_LANES],
+    pub tokens: [[i32; ROAR_DSP_MAX_DECODE_CHUNK]; ROAR_DSP_MAX_WHISPER_LANES],
+    pub token_logprobs: [[f32; ROAR_DSP_MAX_DECODE_CHUNK]; ROAR_DSP_MAX_WHISPER_LANES],
+}
+
 const _: () = {
     assert!(size_of::<RoarDspProbeOut>() == 32);
     assert!(size_of::<RoarDspInitIn>() == 32);
@@ -865,8 +939,34 @@ const _: () = {
     assert!(offset_of!(RoarWhisperModelDesc, session_slab_va) == 128);
     assert!(offset_of!(RoarWhisperModelDesc, n_slabs) == 136);
     assert!(size_of::<RoarWhisperModelDesc>().is_multiple_of(8));
-    assert!(size_of::<RoarWhisperEncodeIn>() == 32);
+    assert!(size_of::<RoarWhisperEncodeIn>() == 40);
+    assert!(offset_of!(RoarWhisperEncodeIn, lane_kv_bytes) == 24);
+    assert!(offset_of!(RoarWhisperEncodeIn, lane_kv_va) == 32);
     assert!(size_of::<RoarWhisperEncodeOut>() == 56);
-    assert!(size_of::<RoarWhisperDecodeIn>() == 2176);
+    assert!(size_of::<RoarWhisperDecodeIn>() == 2192);
+    assert!(offset_of!(RoarWhisperDecodeIn, lane_kv_va) == 16);
+    assert!(offset_of!(RoarWhisperDecodeIn, lane_kv_bytes) == 24);
+    assert!(offset_of!(RoarWhisperDecodeIn, t_enc) == 32);
+    assert!(offset_of!(RoarWhisperDecodeIn, prompt_tokens) == 80);
+    assert!(offset_of!(RoarWhisperDecodeIn, suppress_tokens) == 1104);
+    assert!(offset_of!(RoarWhisperDecodeIn, begin_suppress_tokens) == 2128);
     assert!(size_of::<RoarWhisperDecodeOut>() == 160);
+    assert!(size_of::<RoarWhisperDecodeBatchIn>() == 9568);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, lane_kv_bytes) == 64);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, t_enc) == 96);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, n_past) == 128);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, prompt_len) == 160);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, sot_row_idx) == 192);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, is_begin_step) == 224);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, lane_active_mask) == 256);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, prompt_tokens) == 288);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, suppress_tokens) == 8480);
+    assert!(offset_of!(RoarWhisperDecodeBatchIn, begin_suppress_tokens) == 9504);
+    assert!(size_of::<RoarWhisperDecodeBatchOut>() == 1168);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, n_generated) == 16);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, new_n_past) == 48);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, eos_hit) == 80);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, sot_no_speech_prob) == 112);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, tokens) == 144);
+    assert!(offset_of!(RoarWhisperDecodeBatchOut, token_logprobs) == 656);
 };

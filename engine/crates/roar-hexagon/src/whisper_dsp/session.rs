@@ -13,12 +13,13 @@ use roar_cpu::whisper::weights::WhisperHParams;
 use crate::cohere_dsp::session::ensure_slab;
 use crate::fastrpc::{as_bytes, as_bytes_mut, copy_bytes_to_f32, DspSlab, DspTransport};
 use crate::wire::{
-    RoarWhisperDecodeIn, RoarWhisperDecodeOut, RoarWhisperEncodeIn, RoarWhisperEncodeOut,
-    RoarWhisperModelDesc, ROAR_DSP_MAX_DECODE_CHUNK, ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS,
+    RoarWhisperDecodeBatchIn, RoarWhisperDecodeBatchOut, RoarWhisperDecodeIn,
+    RoarWhisperDecodeOut, RoarWhisperEncodeIn, RoarWhisperEncodeOut, RoarWhisperModelDesc,
+    ROAR_DSP_MAX_DECODE_CHUNK, ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS, ROAR_DSP_MAX_WHISPER_LANES,
     ROAR_DSP_MAX_WHISPER_PROMPT, ROAR_DSP_MAX_WHISPER_SUPPRESS,
-    ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK, ROAR_DSP_METHOD_WHISPER_ENCODE,
-    ROAR_ENC_FLAG_DUMP_LAYERS, ROAR_WDEC_FLAG_DUMP_LOGITS, ROAR_WDEC_FLAG_FIRST_CHUNK,
-    ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY,
+    ROAR_DSP_METHOD_WHISPER_DECODE_BATCH, ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK,
+    ROAR_DSP_METHOD_WHISPER_ENCODE, ROAR_ENC_FLAG_DUMP_LAYERS, ROAR_WDEC_FLAG_ALLOW_HMX,
+    ROAR_WDEC_FLAG_DUMP_LOGITS, ROAR_WDEC_FLAG_FIRST_CHUNK, ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY,
 };
 
 pub const MAX_OBSERVED_DECODE_STEPS: usize = 64;
@@ -43,7 +44,29 @@ pub struct WhisperTierResult {
     pub logits_dump: Vec<Vec<f32>>,
 }
 
+/// Per-lane inputs for [`run_whisper_decode_batch_greedy`].
+pub struct WhisperBatchLaneInput<'a> {
+    /// `None` binds Lane 0 (`session_slab` KV); `Some((va, bytes))` binds a per-lane KV slab.
+    pub lane_kv: Option<(u64, u32)>,
+    pub t_enc: u32,
+    pub active_prompt: &'a [i32],
+    pub capture_sot_row: Option<usize>,
+}
+
 fn fill_suppress(dec_in: &mut RoarWhisperDecodeIn, hp: &WhisperHParams) {
+    let n_sup = hp.suppress_tokens.len().min(ROAR_DSP_MAX_WHISPER_SUPPRESS);
+    dec_in.n_suppress = n_sup as u32;
+    dec_in.suppress_tokens[..n_sup].copy_from_slice(&hp.suppress_tokens[..n_sup]);
+
+    let n_bsup = hp
+        .begin_suppress_tokens
+        .len()
+        .min(ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS);
+    dec_in.n_begin_suppress = n_bsup as u32;
+    dec_in.begin_suppress_tokens[..n_bsup].copy_from_slice(&hp.begin_suppress_tokens[..n_bsup]);
+}
+
+fn fill_suppress_batch(dec_in: &mut RoarWhisperDecodeBatchIn, hp: &WhisperHParams) {
     let n_sup = hp.suppress_tokens.len().min(ROAR_DSP_MAX_WHISPER_SUPPRESS);
     dec_in.n_suppress = n_sup as u32;
     dec_in.suppress_tokens[..n_sup].copy_from_slice(&hp.suppress_tokens[..n_sup]);
@@ -64,6 +87,7 @@ pub fn run_whisper_encode(
     hp: &WhisperHParams,
     mel_cf: &[f32],
     n_mel_frames: usize,
+    lane_kv: Option<(u64, u32)>,
     mel_slab: &mut Option<Box<dyn DspSlab>>,
     dump_slab: &mut Option<Box<dyn DspSlab>>,
     observer: Option<&mut (dyn LayerObserver + '_)>,
@@ -76,8 +100,11 @@ pub fn run_whisper_encode(
         std::ptr::copy_nonoverlapping(mel_cf.as_ptr().cast::<u8>(), mel_buf.as_mut_ptr(), mel_nbytes);
     }
 
+    let (lane_kv_va, lane_kv_bytes) = lane_kv.unwrap_or((0, 0));
     let mut enc_in = RoarWhisperEncodeIn {
         n_mel_frames: n_mel_frames as u32,
+        lane_kv_bytes,
+        lane_kv_va,
         ..RoarWhisperEncodeIn::default()
     };
     enc_in.flags |= crate::fastrpc::read_enc_hmx_mode_flag();
@@ -177,6 +204,7 @@ pub fn run_whisper_detect_language(
     desc: &RoarWhisperModelDesc,
     hp: &WhisperHParams,
     t_enc: u32,
+    lane_kv: Option<(u64, u32)>,
     lang_codes: &[String],
     lang_token_ids: &[i32],
     raw_logits_buf: &mut [f32],
@@ -185,7 +213,10 @@ pub fn run_whisper_detect_language(
     if raw_logits_buf.len() < vocab_size {
         return Err(RoarError::invalid_arg("whisper-dsp: logits buffer too small"));
     }
+    let (lane_kv_va, lane_kv_bytes) = lane_kv.unwrap_or((0, 0));
     let mut dec_in = RoarWhisperDecodeIn {
+        lane_kv_va,
+        lane_kv_bytes,
         t_enc,
         n_past: 0,
         max_steps: 0,
@@ -238,6 +269,7 @@ pub fn run_whisper_decode_tier_greedy(
     desc: &RoarWhisperModelDesc,
     hp: &WhisperHParams,
     t_enc: u32,
+    lane_kv: Option<(u64, u32)>,
     active_prompt: &[i32],
     eos_id: i32,
     timestamp_begin: i32,
@@ -264,6 +296,7 @@ pub fn run_whisper_decode_tier_greedy(
         ensure_slab(transport, logits_slab, k * vocab_size * 4)?;
     }
 
+    let (lane_kv_va, lane_kv_bytes) = lane_kv.unwrap_or((0, 0));
     let mut res = WhisperTierResult {
         gen_ids: Vec::with_capacity(128),
         gen_text_ids: Vec::with_capacity(64),
@@ -293,6 +326,8 @@ pub fn run_whisper_decode_tier_greedy(
         let req_steps = k.min(samples_left).min(ctx_left).max(1);
 
         let mut dec_in = RoarWhisperDecodeIn {
+            lane_kv_va,
+            lane_kv_bytes,
             t_enc,
             n_past: n_past as u32,
             max_steps: req_steps as u32,
@@ -386,6 +421,189 @@ pub fn run_whisper_decode_tier_greedy(
     Ok(res)
 }
 
+/// Runs Method 11 (`roar_op_whisper_decode_batch`): lockstep multi-lane greedy decode (`1..=8` lanes).
+///
+/// Returns `(per_lane_results, any_hmx_used)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_whisper_decode_batch_greedy(
+    transport: &dyn DspTransport,
+    desc: &RoarWhisperModelDesc,
+    hp: &WhisperHParams,
+    lanes: &[WhisperBatchLaneInput<'_>],
+    eos_id: i32,
+    timestamp_begin: i32,
+    max_new_tokens: usize,
+    chunk_size: usize,
+    allow_hmx: bool,
+    cancel: CancelCheck<'_>,
+) -> RoarResult<(Vec<WhisperTierResult>, bool)> {
+    let n_lanes = lanes.len();
+    if n_lanes == 0 || n_lanes > ROAR_DSP_MAX_WHISPER_LANES {
+        return Err(RoarError::invalid_arg(format!(
+            "whisper-dsp: invalid batch lane count {n_lanes} (expected 1..={ROAR_DSP_MAX_WHISPER_LANES})"
+        )));
+    }
+    let max_ctx = hp.dec_max_target_positions;
+    for lane in lanes {
+        if lane.active_prompt.is_empty() || lane.active_prompt.len() > ROAR_DSP_MAX_WHISPER_PROMPT {
+            return Err(RoarError::invalid_arg("whisper-dsp: invalid batch prompt length"));
+        }
+        if lane.active_prompt.len() + 1 > max_ctx {
+            return Err(RoarError::invalid_arg(
+                "whisper-dsp: batch prefix length exceeds decoder context",
+            ));
+        }
+    }
+
+    let k = chunk_size.clamp(1, ROAR_DSP_MAX_DECODE_CHUNK);
+    let max_total_samples = max_new_tokens + 1;
+    let mut results: Vec<WhisperTierResult> = (0..n_lanes)
+        .map(|_| WhisperTierResult {
+            gen_ids: Vec::with_capacity(128),
+            gen_text_ids: Vec::with_capacity(64),
+            ..WhisperTierResult::default()
+        })
+        .collect();
+    let mut n_past = [0usize; ROAR_DSP_MAX_WHISPER_LANES];
+    let mut active_mask: u32 = if n_lanes == 32 {
+        u32::MAX
+    } else {
+        (1u32 << n_lanes) - 1
+    };
+    let mut first_chunk = true;
+    let mut any_hmx_used = false;
+    let mut dec_in = Box::new(RoarWhisperDecodeBatchIn::default());
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RoarError::cancelled());
+        }
+
+        let mut max_rem = 0usize;
+        for (b, lane) in lanes.iter().enumerate() {
+            if (active_mask & (1u32 << b)) == 0 {
+                continue;
+            }
+            let samples_left = max_total_samples.saturating_sub(results[b].n_logprob_samples);
+            let ctx_left = if first_chunk {
+                max_ctx.saturating_sub(lane.active_prompt.len()) + 1
+            } else {
+                max_ctx.saturating_sub(n_past[b])
+            };
+            let rem = samples_left.min(ctx_left);
+            if rem == 0 {
+                active_mask &= !(1u32 << b);
+            } else {
+                max_rem = max_rem.max(rem);
+            }
+        }
+        if active_mask == 0 {
+            break;
+        }
+        let req_steps = k.min(max_rem).max(1);
+
+        *dec_in = RoarWhisperDecodeBatchIn::default();
+        dec_in.lane_active_mask = active_mask;
+        dec_in.n_lanes = n_lanes as u32;
+        dec_in.max_steps = req_steps as u32;
+        dec_in.eos_id = eos_id;
+        dec_in.no_speech_id = desc.no_speech_id;
+        if first_chunk {
+            dec_in.flags |= ROAR_WDEC_FLAG_FIRST_CHUNK;
+        }
+        if allow_hmx {
+            dec_in.flags |= ROAR_WDEC_FLAG_ALLOW_HMX;
+        }
+        fill_suppress_batch(&mut dec_in, hp);
+
+        for (b, lane) in lanes.iter().enumerate() {
+            if (active_mask & (1u32 << b)) == 0 {
+                continue;
+            }
+            let (va, bytes) = lane.lane_kv.unwrap_or((0, 0));
+            dec_in.lane_kv_va[b] = va;
+            dec_in.lane_kv_bytes[b] = bytes;
+            dec_in.t_enc[b] = lane.t_enc;
+            dec_in.n_past[b] = n_past[b] as u32;
+            dec_in.is_begin_step[b] = u32::from(first_chunk);
+            if first_chunk {
+                dec_in.sot_row_idx[b] = lane.capture_sot_row.map_or(-1, |idx| idx as i32);
+                dec_in.prompt_len[b] = lane.active_prompt.len() as u32;
+                dec_in.prompt_tokens[b][..lane.active_prompt.len()]
+                    .copy_from_slice(lane.active_prompt);
+            } else {
+                dec_in.sot_row_idx[b] = -1;
+                dec_in.prompt_len[b] = 1;
+                dec_in.prompt_tokens[b][0] =
+                    *results[b].gen_ids.last().expect("non-empty gen_ids");
+            }
+        }
+
+        let mut dec_out = RoarWhisperDecodeBatchOut::default();
+        transport.invoke(
+            ROAR_DSP_METHOD_WHISPER_DECODE_BATCH,
+            &[as_bytes(dec_in.as_ref()), as_bytes(desc)],
+            &mut [as_bytes_mut(&mut dec_out)],
+        )?;
+        if dec_out.status != 0 {
+            return Err(RoarError::backend(format!(
+                "whisper-dsp: op_whisper_decode_batch failed with status {}",
+                dec_out.status
+            )));
+        }
+        if dec_out.hmx_used != 0 {
+            any_hmx_used = true;
+        }
+
+        for (b, lane) in lanes.iter().enumerate() {
+            if (active_mask & (1u32 << b)) == 0 {
+                continue;
+            }
+            let res = &mut results[b];
+            if first_chunk && lane.capture_sot_row.is_some() {
+                res.sot_no_speech_prob = dec_out.sot_no_speech_prob[b];
+            }
+            let n_gen = (dec_out.n_generated[b] as usize).min(ROAR_DSP_MAX_DECODE_CHUNK);
+            for i in 0..n_gen {
+                if res.n_logprob_samples >= max_total_samples {
+                    break;
+                }
+                let tok = dec_out.tokens[b][i];
+                let lp = dec_out.token_logprobs[b][i];
+                res.sum_logprob += f64::from(lp);
+                res.n_logprob_samples += 1;
+                if tok == eos_id {
+                    res.hit_eos = true;
+                    break;
+                }
+                if res.gen_ids.len() >= max_new_tokens {
+                    break;
+                }
+                res.gen_ids.push(tok);
+                if tok >= 0 && tok < eos_id && tok < timestamp_begin {
+                    res.gen_text_ids.push(tok);
+                }
+            }
+            n_past[b] = dec_out.new_n_past[b] as usize;
+            if res.hit_eos
+                || res.gen_ids.len() >= max_new_tokens
+                || n_past[b] >= max_ctx
+                || res.n_logprob_samples >= max_total_samples
+                || n_gen == 0
+            {
+                active_mask &= !(1u32 << b);
+            }
+        }
+
+        first_chunk = false;
+        if active_mask == 0 {
+            break;
+        }
+    }
+
+    Ok((results, any_hmx_used))
+}
+
 /// Runs a rare `T > 0` temperature-fallback tier using `RETURN_LOGITS_ONLY` per step,
 /// reusing the already-computed DSP encoder & Cross-KV cache.
 #[allow(clippy::too_many_arguments)]
@@ -394,6 +612,7 @@ pub fn run_whisper_decode_tier_sampled(
     desc: &RoarWhisperModelDesc,
     hp: &WhisperHParams,
     t_enc: u32,
+    lane_kv: Option<(u64, u32)>,
     active_prompt: &[i32],
     eos_id: i32,
     timestamp_begin: i32,
@@ -420,6 +639,7 @@ pub fn run_whisper_decode_tier_sampled(
         return Err(RoarError::invalid_arg("whisper-dsp: logits buffer too small"));
     }
 
+    let (lane_kv_va, lane_kv_bytes) = lane_kv.unwrap_or((0, 0));
     let mut res = WhisperTierResult {
         gen_ids: Vec::with_capacity(128),
         gen_text_ids: Vec::with_capacity(64),
@@ -428,6 +648,8 @@ pub fn run_whisper_decode_tier_sampled(
 
     // Prefill pass returning raw logits for step 0
     let mut dec_in = RoarWhisperDecodeIn {
+        lane_kv_va,
+        lane_kv_bytes,
         t_enc,
         n_past: 0,
         max_steps: 0,
@@ -491,6 +713,8 @@ pub fn run_whisper_decode_tier_sampled(
         }
 
         let mut step_in = RoarWhisperDecodeIn {
+            lane_kv_va,
+            lane_kv_bytes,
             t_enc,
             n_past: n_past as u32,
             max_steps: 0,
