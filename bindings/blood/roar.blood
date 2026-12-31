@@ -800,11 +800,17 @@ pub fn Engine.cancel(e: Engine, job: i64) needs { Native } {
 }
 
 /// Yields NPU/GPU hardware (`roar_yield`).
-pub fn Engine.yield_hardware(e: Engine, timeout_ms: i32) needs { Native } fails { Error } {
+/// Returns `true` when hardware is free, or `false` on `ROAR_ERR_TIMEOUT`
+/// (the yield request stays in force until `resume_hardware`).
+pub fn Engine.yield_hardware(e: Engine, timeout_ms: i32) -> bool needs { Native } fails { Error } {
     let rc = Native.yield_hardware(e.raw, timeout_ms)
-    if rc != STATUS_OK {
-        fail status_to_error(rc, move last_error_or_status(rc))
+    if rc == STATUS_OK {
+        return true
     }
+    if rc == STATUS_TIMEOUT {
+        return false
+    }
+    fail status_to_error(rc, move last_error_or_status(rc))
 }
 
 /// Resumes NPU/GPU hardware (`roar_resume`).

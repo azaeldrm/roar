@@ -154,12 +154,53 @@ class SharedEngineContractTest {
     assertEquals(1024L, info.memoryBytes)
   }
 
+  @Test fun transcribeResultAndOptionsToStringRedactPrivacySensitiveFields() {
+    val secretText = "secret spoken transcript 987654"
+    val secretHints = "secret medical vocabulary alpha"
+    val res = TranscribeResult(
+      job = 99L,
+      route = Route.GPU,
+      fellBack = true,
+      fallbackReason = HardwareReason.NPU_BUSY,
+      hardwareWaitMs = 12.0,
+      firstOutputMs = 20.0,
+      totalMs = 50.0,
+      stopped = false,
+      text = secretText,
+      routeDetail = "Vulkan",
+      language = "en",
+      audioMs = 1200L,
+    )
+    val resStr = res.toString()
+    assertFalse("TranscribeResult.toString() must never leak text", resStr.contains(secretText))
+    assertTrue("TranscribeResult.toString() should report textBytes", resStr.contains("textBytes=${secretText.length}"))
+
+    val opts = TranscribeOptions(job = 100L, hints = secretHints, language = "en", strict = true)
+    val optsStr = opts.toString()
+    assertFalse("TranscribeOptions.toString() must never leak hints", optsStr.contains(secretHints))
+    assertTrue("TranscribeOptions.toString() should report hasHints=true", optsStr.contains("hasHints=true"))
+    val optsEmpty = TranscribeOptions(job = 101L, hints = null)
+    assertTrue("TranscribeOptions.toString() should report hasHints=false", optsEmpty.toString().contains("hasHints=false"))
+  }
+
+  @Test fun listenersMatchContractSignatures() {
+    val logMethod = LogListener::class.java.getMethod("onLog", LogLevel::class.java, String::class.java)
+    assertEquals(Void.TYPE, logMethod.returnType)
+    val txMethod = TranscribeListener::class.java.getMethod("onText", String::class.java, String::class.java)
+    assertEquals(java.lang.Boolean.TYPE, txMethod.returnType)
+    val hwMethod = HardwareListener::class.java.getMethod("onHardwareEvent", HardwareEvent::class.java)
+    assertEquals(Void.TYPE, hwMethod.returnType)
+  }
+
   @Test fun roarKtSourceDeclaresExactDraft7SurfaceAndLogTag() {
     val src = File(repoRoot(), "android-core/src/main/java/dev/azaeldrm/roar/Roar.kt").readText()
     val expectedSnippets = listOf(
+      ") : AutoCloseable {",
       "const val CURRENT_JOB: Long = 0L",
       "private const val LOG_TAG = \"Roar\"",
       "fun load(context: Context, model: File, options: RoarOptions = RoarOptions()): Roar",
+      "if (isAndroidMainThread()) {",
+      "throw RoarException.of(ErrorKind.INVALID_USE, \"Roar.load must not be called on the main thread\")",
       "fun verifyModel(model: File)",
       "fun isSupported(context: Context, route: Route): Boolean",
       "fun setLogger(logger: LogListener?)",
@@ -168,6 +209,8 @@ class SharedEngineContractTest {
       "options: TranscribeOptions = TranscribeOptions(),",
       "listener: TranscribeListener? = null,",
       "): TranscribeResult",
+      "if (isMainThread()) {",
+      "throw RoarException.of(ErrorKind.INVALID_USE, \"Roar.transcribe must not be called on the main thread\")",
       "val model: ModelInfo",
       "val route: Route",
       "fun cancel(job: Long = CURRENT_JOB)",
@@ -222,25 +265,25 @@ class SharedEngineContractTest {
       assertTrue("core/include/roar.h missing constant: $c", header.contains(c))
     }
 
-    val functions = listOf(
-      "roar_abi_version(",
-      "roar_status_name(",
-      "roar_log_set(",
-      "roar_options_init(",
-      "roar_transcribe_params_init(",
-      "roar_load(",
-      "roar_unload(",
-      "roar_verify_model(",
-      "roar_last_error(",
-      "roar_get_model_info(",
-      "roar_transcribe(",
-      "roar_cancel(",
-      "roar_yield(",
-      "roar_resume(",
-      "roar_hardware_listener_set(",
+    val signatures = listOf(
+      "ROAR_API int32_t roar_abi_version(void);",
+      "ROAR_API const char *roar_status_name(roar_status status);",
+      "ROAR_API void roar_log_set(roar_log_fn fn, void *user);",
+      "ROAR_API void roar_options_init(roar_options *p, size_t struct_size);",
+      "ROAR_API void roar_transcribe_params_init(roar_transcribe_params *p, size_t struct_size);",
+      "ROAR_API roar_status roar_load(const roar_options *p, roar_engine **out);",
+      "ROAR_API void roar_unload(roar_engine *engine);",
+      "ROAR_API roar_status roar_verify_model(const char *model);",
+      "ROAR_API const char *roar_last_error(void);",
+      "ROAR_API roar_status roar_get_model_info(const roar_engine *engine, roar_model_info *out);",
+      "ROAR_API roar_status roar_transcribe(roar_engine *engine, const roar_transcribe_params *p, roar_result *out);",
+      "ROAR_API void roar_cancel(roar_engine *engine, int64_t job);",
+      "ROAR_API roar_status roar_yield(roar_engine *engine, int32_t timeout_ms);",
+      "ROAR_API roar_status roar_resume(roar_engine *engine);",
+      "ROAR_API void roar_hardware_listener_set(roar_engine *engine, roar_hardware_fn fn, void *user);",
     )
-    for (fn in functions) {
-      assertTrue("core/include/roar.h missing function: $fn", header.contains(fn))
+    for (sig in signatures) {
+      assertTrue("core/include/roar.h missing exact signature: $sig", header.contains(sig))
     }
 
     assertEquals(1, Core.nativeAbiVersion())

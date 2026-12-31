@@ -214,7 +214,10 @@ data class TranscribeOptions @JvmOverloads constructor(
   val hints: String? = null,
   val language: String? = null,
   val strict: Boolean? = null,
-)
+) {
+  override fun toString(): String =
+    "TranscribeOptions(job=$job, hasHints=${hints != null}, language=$language, strict=$strict)"
+}
 
 /** Outcome of a single transcription job. */
 data class TranscribeResult @JvmOverloads constructor(
@@ -233,7 +236,13 @@ data class TranscribeResult @JvmOverloads constructor(
   val melMs: Double = 0.0,
   val encodeMs: Double = 0.0,
   val decodeMs: Double = 0.0,
-)
+) {
+  override fun toString(): String =
+    "TranscribeResult(job=$job, route=$route, fellBack=$fellBack, fallbackReason=$fallbackReason, " +
+      "hardwareWaitMs=$hardwareWaitMs, firstOutputMs=$firstOutputMs, totalMs=$totalMs, " +
+      "stopped=$stopped, textBytes=${text.length}, routeDetail=$routeDetail, language=$language, " +
+      "audioMs=$audioMs, melMs=$melMs, encodeMs=$encodeMs, decodeMs=$decodeMs)"
+}
 
 /** Error thrown by [RoarModelStore] for download, mirror, registration, and storage errors (kept separate from [ErrorKind]). */
 class ModelStoreException @JvmOverloads constructor(

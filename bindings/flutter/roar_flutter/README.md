@@ -187,17 +187,17 @@ Future<String> transcribeClip(String modelPath, Float32List samples) async {
 }
 ```
 
-> **Two models in memory:** Using Android's Kotlin engine (`RoarAndroid` / `RoarDictationController`) and a direct FFI `RoarEngine` (`RoarFlutter.loadEngine`) at the same time loads and holds **two separate models in memory**. Prefer `RoarAndroid` on Android unless you specifically need direct FFI.
+> **Two models in memory:** Using Android's Kotlin engine (`RoarAndroid` / `RoarDictationController`) and a direct FFI `RoarFfiEngine` (`RoarFlutter.loadEngine`) at the same time loads and holds **two separate models in memory**. Prefer `RoarAndroid` on Android unless you specifically need direct FFI.
 
 ### Primitives summary (`roar_dart`, re-exported)
 
 | Primitive | Purpose |
 |---|---|
 | `RoarFlutter.openLibrary({route, androidLibrary, path})` | Opens the native library (on Android opens the unified `libroar.so`). |
-| `RoarFlutter.loadEngine(modelPath, {options, dspLibDir, pipelineCacheDir, androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
+| `RoarFlutter.loadEngine(modelPath, {options, dspLibDir, pipelineCacheDir, androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarFfiEngine` typed with `roar_flutter`'s exported contract types. |
 | `library.abiVersion`, `library.models`, `library.findModel(id)` | Draft 7 ABI version (`1`) and catalog entries (`ModelInfo`: `id`, `name`, `family`, `license`, `memoryBytes`, `fileName`, `size`, `sha256`, `url`, `gpu`, `hints`, `strict`, `npu`). |
-| `RoarOptions` & `Route` | `auto`, `npu`, `gpu`, `cpu`; `threads` (`0`: engine picks), `lowPriority`, `npuWaitMs` (`250` default), `dspLibDir`, `pipelineCacheDir`. |
-| `engine.transcribe(samples, {options})` | Transcribes audio with optional listener returning `bool` and `engine.cancel(job)`. `hints` are `", "`-separated with most important last. |
+| `RoarOptions` & `Route` | `auto`, `npu`, `gpu`, `cpu`; `threads` (`0`: engine picks), `lowPriority`, `npuWaitMs` (`250` default), `strict`. Pass `dspLibDir`/`pipelineCacheDir` to `RoarFlutter.loadEngine(...)`. |
+| `engine.transcribe(samples, {options, cancelToken})` | Transcribes audio on the worker isolate using `TranscribeOptions` (`job`, `hints`, `language`, `strict`). `hints` are `", "`-separated with most important last. |
 | `TranscribeResult` | `job`, `route`, `fellBack`, `fallbackReason`, `hardwareWaitMs`, `firstOutputMs`, `totalMs`, `stopped`, `text`, `routeDetail`, `language`, `audioMs`, `melMs`, `encodeMs`, `decodeMs`. |
 | `library.split(samples, {strict})` | Offline splitter returning `RoarPieces` (`length`, `pieceAt(i)` with `.piece` and `.audio`, `dispose`). |
 | `library.createChunker([params])` | Live 50 ms chunker: `capture(pcm16)` (returns `RoarBlock` with `rms`, `level`, `muted`, `piece`), `finish(strict: ...)`, `pieceAudio(piece)`, `speechSpan`, `describe`, `dispose`. |

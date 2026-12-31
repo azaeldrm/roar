@@ -3,6 +3,9 @@ package dev.azaeldrm.roar
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.withLock
 
 /**
  * Pure-Kotlin wrapper around a single native `roar_engine` handle in `libroar.so`.
@@ -13,13 +16,16 @@ internal class RoarEngine private constructor(
   val model: ModelInfo,
   private val crashGuard: VulkanCrashGuard?,
 ) : AutoCloseable {
+  private val handleLock = ReentrantReadWriteLock()
   private val closed = AtomicBoolean(false)
-  private val listenerLock = Any()
+  private val deferredClose = AtomicBoolean(false)
+  private val transcribeThread = AtomicReference<Thread?>(null)
+  private val listenerGen = AtomicLong(0L)
 
   @Volatile private var _hardwareListener: HardwareListener? = null
   @Volatile private var hardwareBridge: NativeHardwareBridge? = null
 
-  private fun ensureNotClosed(): Long {
+  private fun ensureOpenLocked(): Long {
     if (closed.get()) throw RoarException.of(ErrorKind.INVALID_USE, "engine is closed")
     val h = handle.get()
     if (h == 0L) throw RoarException.of(ErrorKind.INVALID_USE, "engine is closed")
@@ -27,28 +33,36 @@ internal class RoarEngine private constructor(
   }
 
   val route: Route
-    get() = Route.fromNative(Core.nativeEngineRoute(ensureNotClosed()))
+    get() = handleLock.readLock().withLock {
+      Route.fromNative(Core.nativeEngineRoute(ensureOpenLocked()))
+    }
 
   val isHardwareYielded: Boolean
-    get() {
+    get() = handleLock.readLock().withLock {
       val h = handle.get()
       if (closed.get() || h == 0L) return false
-      return Core.nativeEngineIsHardwareYielded(h)
+      Core.nativeEngineIsHardwareYielded(h)
     }
 
   var hardwareListener: HardwareListener?
     get() = _hardwareListener
     set(value) {
-      synchronized(listenerLock) {
-        _hardwareListener = value
+      val gen = listenerGen.incrementAndGet()
+      handleLock.readLock().withLock {
         val h = handle.get()
         if (closed.get() || h == 0L) {
-          hardwareBridge = null
+          if (listenerGen.get() == gen) {
+            _hardwareListener = null
+            hardwareBridge = null
+          }
           return
         }
         if (value == null) {
-          hardwareBridge = null
           Core.nativeEngineSetHardwareListener(h, null)
+          if (listenerGen.get() == gen) {
+            _hardwareListener = null
+            hardwareBridge = null
+          }
         } else {
           val bridge = NativeHardwareBridge { type, routeCode, reasonCode, job, waitedMs ->
             val evType = HardwareEventType.entries.getOrNull(type) ?: return@NativeHardwareBridge
@@ -61,8 +75,11 @@ internal class RoarEngine private constructor(
             )
             runCatching { value.onHardwareEvent(ev) }
           }
-          hardwareBridge = bridge
           Core.nativeEngineSetHardwareListener(h, bridge)
+          if (listenerGen.get() == gen) {
+            _hardwareListener = value
+            hardwareBridge = bridge
+          }
         }
       }
     }
@@ -72,7 +89,6 @@ internal class RoarEngine private constructor(
     options: TranscribeOptions = TranscribeOptions(),
     listener: TranscribeListener? = null,
   ): TranscribeResult {
-    val h = ensureNotClosed()
     val strictFlag = when (options.strict) {
       null -> -1
       false -> 0
@@ -84,19 +100,35 @@ internal class RoarEngine private constructor(
     val outInts = IntArray(4)
     val normalizedLang = normalizeLanguage(options.language)
 
-    val status = Core.nativeEngineTranscribe(
-      handle = h,
-      samples = samples,
-      job = options.job,
-      hints = options.hints,
-      language = normalizedLang,
-      strict = strictFlag,
-      listener = listener,
-      outStrings = outStrings,
-      outLongs = outLongs,
-      outDoubles = outDoubles,
-      outInts = outInts,
-    )
+    val status: Int
+    val readLock = handleLock.readLock()
+    readLock.lock()
+    try {
+      val h = ensureOpenLocked()
+      transcribeThread.set(Thread.currentThread())
+      try {
+        status = Core.nativeEngineTranscribe(
+          handle = h,
+          samples = samples,
+          job = options.job,
+          hints = options.hints,
+          language = normalizedLang,
+          strict = strictFlag,
+          listener = listener,
+          outStrings = outStrings,
+          outLongs = outLongs,
+          outDoubles = outDoubles,
+          outInts = outInts,
+        )
+      } finally {
+        transcribeThread.set(null)
+      }
+    } finally {
+      readLock.unlock()
+    }
+    if (deferredClose.compareAndSet(true, false)) {
+      finishClose()
+    }
 
     if (status != 0) {
       val kind = ErrorKind.fromNativeStatus(status)
@@ -132,15 +164,18 @@ internal class RoarEngine private constructor(
   }
 
   fun cancel(job: Long = 0L) {
-    val h = handle.get()
-    if (closed.get() || h == 0L) return
-    Core.nativeEngineCancel(h, job)
+    handleLock.readLock().withLock {
+      val h = handle.get()
+      if (closed.get() || h == 0L) return
+      Core.nativeEngineCancel(h, job)
+    }
   }
 
   fun yieldHardware(timeoutMs: Int = 1000): Boolean {
-    val h = ensureNotClosed()
     val outError = arrayOfNulls<String>(1)
-    val status = Core.nativeEngineYield(h, timeoutMs, outError)
+    val status = handleLock.readLock().withLock {
+      Core.nativeEngineYield(ensureOpenLocked(), timeoutMs, outError)
+    }
     return when (status) {
       0 -> true
       ErrorKind.TIMEOUT.nativeStatus -> false
@@ -149,27 +184,46 @@ internal class RoarEngine private constructor(
   }
 
   fun resumeHardware() {
-    val h = ensureNotClosed()
     val outError = arrayOfNulls<String>(1)
-    val status = Core.nativeEngineResume(h, outError)
+    val status = handleLock.readLock().withLock {
+      Core.nativeEngineResume(ensureOpenLocked(), outError)
+    }
     if (status != 0) {
       throw RoarException.of(ErrorKind.fromNativeStatus(status), outError[0].orEmpty())
     }
   }
 
-  override fun close() {
-    if (!closed.compareAndSet(false, true)) return
+  private fun finishClose() {
     val h: Long
-    synchronized(listenerLock) {
-      _hardwareListener = null
-      hardwareBridge = null
+    handleLock.writeLock().withLock {
       h = handle.getAndSet(0L)
+      if (h != 0L) {
+        _hardwareListener = null
+        hardwareBridge = null
+        // nativeEngineUnload cancels active work, waits, joins the event thread, and frees listener GlobalRef.
+        Core.nativeEngineUnload(h)
+      }
     }
     if (h != 0L) {
-      // nativeEngineUnload cancels active work, waits, joins the event thread, and frees listener GlobalRef.
-      Core.nativeEngineUnload(h)
+      crashGuard?.onVulkanCancelled()
     }
-    crashGuard?.onVulkanCancelled()
+  }
+
+  override fun close() {
+    if (!closed.compareAndSet(false, true)) return
+    // Wake any active job or yield waiter before taking the write lock.
+    handleLock.readLock().withLock {
+      val h = handle.get()
+      if (h != 0L) {
+        Core.nativeEngineCancel(h, 0L)
+      }
+    }
+    if (transcribeThread.get() === Thread.currentThread()) {
+      // Cannot upgrade readLock to writeLock on the same thread; let transcribe()'s exit unload safely.
+      deferredClose.set(true)
+      return
+    }
+    finishClose()
   }
 
   companion object {

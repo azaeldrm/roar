@@ -227,10 +227,10 @@ pub enum Error {
     ChecksumMismatch { expected: str, actual: str },
 }
 
-/// True for errors that callers may retry (`NpuBusy`, `EngineBusy`, `Timeout`).
+/// True for errors that callers may retry (`NpuBusy`, `EngineBusy`).
 pub fn Error.retryable(e: Error) -> bool {
     match e {
-        .NpuBusy { .. } | .EngineBusy { .. } | .Timeout { .. } => true,
+        .NpuBusy { .. } | .EngineBusy { .. } => true,
         _ => false,
     }
 }
@@ -373,7 +373,9 @@ impl std.Show for LiveUpdate {
 }
 
 /// Work item returned by [[Live.next]] (`roar_live_job`).
-@derive(std.Eq, std.Show)
+///
+/// Privacy invariant: `std.Show` redacts `hints` so prompt words never leak into logs.
+@derive(std.Eq)
 pub struct LiveJob {
     pub final_phrase: bool,
     pub start: i32,
@@ -381,6 +383,14 @@ pub struct LiveJob {
     pub samples: u64,
     pub hints: Option<str>,
     pub language: Option<str>,
+}
+
+impl std.Show for LiveJob {
+    fn show(j: Self, mut s: str) {
+        let has_hints = if j.hints is .Some(_) { "true" } else { "false" }
+        let has_lang = if j.language is .Some(_) { "true" } else { "false" }
+        s.push("LiveJob { final_phrase: ${j.final_phrase}, start: ${j.start}, end: ${j.end}, samples: ${j.samples}, has_hints: $has_hints, has_language: $has_lang }")
+    }
 }
 
 /// Live text update emitted by [[DictationEvents.on_live_text]] when `DictationConfig.live` is `true`.
@@ -437,11 +447,21 @@ pub struct EngineConfig {
 /// `hints` is a `", "`-separated string ordered most important last (use [[Hints]]).
 /// `language` is an optional short BCP-47 code (e.g. `"en"`).
 /// `strict: -1` uses the engine default; `0` is false; `1` is true.
-@derive(std.Eq, std.Show)
+///
+/// Privacy invariant: `std.Show` redacts `hints` so prompt words never leak into logs.
+@derive(std.Eq)
 pub struct RunOptions {
     pub hints: Option<str> = .None,
     pub language: Option<str> = .None,
     pub strict: i32 = -1i32,
+}
+
+impl std.Show for RunOptions {
+    fn show(o: Self, mut s: str) {
+        let has_hints = if o.hints is .Some(_) { "true" } else { "false" }
+        let has_lang = if o.language is .Some(_) { "true" } else { "false" }
+        s.push("RunOptions { has_hints: $has_hints, has_language: $has_lang, strict: ${o.strict} }")
+    }
 }
 
 /// Breakdown of one transcription run in milliseconds.
@@ -523,7 +543,9 @@ impl std.Show for Transcript {
 pub const DICTATION_BLOCK_SAMPLES: u64 = 800u64
 
 /// Options for one-call [[transcribe_file]].
-@derive(std.Eq, std.Show)
+///
+/// Privacy invariant: `std.Show` redacts `hints` so prompt words never leak into logs.
+@derive(std.Eq)
 pub struct TranscribeFileOptions {
     pub model_id: Option<str> = .None,
     pub route: Route = .Auto,
@@ -539,6 +561,14 @@ pub struct TranscribeFileOptions {
     pub language: Option<str> = .None,
 }
 
+impl std.Show for TranscribeFileOptions {
+    fn show(o: Self, mut s: str) {
+        let has_hints = if o.hints is .Some(_) { "true" } else { "false" }
+        let has_lang = if o.language is .Some(_) { "true" } else { "false" }
+        s.push("TranscribeFileOptions { route: ${o.route}, threads: ${o.threads}, low_priority: ${o.low_priority}, npu_wait_ms: ${o.npu_wait_ms}, disable_vulkan: ${o.disable_vulkan}, strict: ${o.strict}, accepts_hints: ${o.accepts_hints}, has_hints: $has_hints, has_language: $has_lang }")
+    }
+}
+
 /// Configuration for a streaming [[Dictation]] session.
 ///
 /// - When `model_id` is `.Some(id)`, `strict` and `accepts_hints` come from the
@@ -548,7 +578,9 @@ pub struct TranscribeFileOptions {
 /// - `min_ms` defaults to `30000` when `Roar.route() == Route.Cpu`, otherwise `12000`
 ///   (when `live` is `false`). When `live` is `true`, `None` keeps the core's `2000` ms default.
 /// - `live` opts in to incremental `committed + partial` updates through [[DictationEvents.on_live_text]].
-@derive(std.Eq, std.Show)
+///
+/// Privacy invariant: `std.Show` redacts `hints` so prompt words never leak into logs.
+@derive(std.Eq)
 pub struct DictationConfig {
     pub model_id: Option<str> = .None,
     pub strict: bool = false,
@@ -557,6 +589,14 @@ pub struct DictationConfig {
     pub hints: Option<str> = .None,
     pub language: Option<str> = .None,
     pub live: bool = false,
+}
+
+impl std.Show for DictationConfig {
+    fn show(c: Self, mut s: str) {
+        let has_hints = if c.hints is .Some(_) { "true" } else { "false" }
+        let has_lang = if c.language is .Some(_) { "true" } else { "false" }
+        s.push("DictationConfig { strict: ${c.strict}, accepts_hints: ${c.accepts_hints}, has_hints: $has_hints, has_language: $has_lang, live: ${c.live} }")
+    }
 }
 
 /// Metadata emitted when one streaming piece finishes transcribing (never holds spoken words).

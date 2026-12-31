@@ -25,6 +25,7 @@ class RoarRecorder @JvmOverloads constructor(
   private var activeChunkWorker: ChunkWorker? = null
   private var activeHints: String? = null
   private var activeLanguage: String? = null
+  private var stopping = false
   private var closed = false
 
   /**
@@ -47,7 +48,7 @@ class RoarRecorder @JvmOverloads constructor(
 
     synchronized(stateLock) {
       if (closed) throw RoarException.of(ErrorKind.INVALID_USE, "RoarRecorder is closed")
-      if (activeRecorder != null) throw RoarException.of(ErrorKind.ENGINE_BUSY, "recording is already active")
+      if (activeRecorder != null || stopping) throw RoarException.of(ErrorKind.ENGINE_BUSY, "recording is already active")
       activeHints = hints
       activeLanguage = normalizeLanguage(language)
 
@@ -81,6 +82,7 @@ class RoarRecorder @JvmOverloads constructor(
           activeRecorder = null
           activeChunkWorker = null
           activeLiveSession = null
+          rec.cancel(awaitReleaseMs = 500L)
           worker.cancel()
           liveSession.close()
           if (t is RoarException) throw t
@@ -108,6 +110,7 @@ class RoarRecorder @JvmOverloads constructor(
         } catch (t: Throwable) {
           activeRecorder = null
           activeChunkWorker = null
+          rec.cancel(awaitReleaseMs = 500L)
           worker.cancel()
           if (t is RoarException) throw t
           throw RoarException.of(ErrorKind.HARDWARE_FAILED, t.message ?: "failed to start microphone", t)
@@ -124,18 +127,18 @@ class RoarRecorder @JvmOverloads constructor(
     val liveSession: LiveSession?
     val effectiveHints: String?
     synchronized(stateLock) {
+      if (stopping) throw RoarException.of(ErrorKind.INVALID_USE, "stop already in progress")
       rec = activeRecorder ?: throw RoarException.of(ErrorKind.INVALID_USE, "no active recording")
       worker = activeChunkWorker ?: throw RoarException.of(ErrorKind.INVALID_USE, "no active recording")
       liveSession = activeLiveSession
       effectiveHints = hints ?: activeHints
-      activeRecorder = null
-      activeChunkWorker = null
-      activeLiveSession = null
+      // Keep active references intact while stopping so concurrent cancel()/close() can interrupt
+      // rec.finish() and worker drain, and start() cannot overlap an in-flight stop().
+      stopping = true
     }
-    rec.requestFinish()
-    val take = rec.finish()
     return try {
-      when (take) {
+      rec.requestFinish()
+      when (val take = rec.finish()) {
         Take.Cancelled -> {
           worker.cancel()
           throw RoarException.of(ErrorKind.CANCELLED, "recording cancelled")
@@ -154,6 +157,14 @@ class RoarRecorder @JvmOverloads constructor(
       }
     } finally {
       liveSession?.close()
+      synchronized(stateLock) {
+        if (activeRecorder === rec) {
+          activeRecorder = null
+          activeChunkWorker = null
+          activeLiveSession = null
+        }
+        stopping = false
+      }
     }
   }
 

@@ -206,9 +206,19 @@ class RoarFlutterPlugin :
             storeToClose = modelStore
             modelStore = null
         }
-        runCatching { recorderToClose?.close() }
-        runCatching { roarToClose?.close() }
-        runCatching { storeToClose?.close() }
+        // Cancel immediately without blocking the Android main thread on joins/closes.
+        runCatching { roarToClose?.cancel(Roar.CURRENT_JOB) }
+        runCatching { roarToClose?.hardwareListener = null }
+        if (recorderToClose != null || roarToClose != null || storeToClose != null) {
+            Thread({
+                runCatching { recorderToClose?.close() }
+                runCatching { roarToClose?.close() }
+                runCatching { storeToClose?.close() }
+            }, "roar-flutter-teardown").apply {
+                isDaemon = true
+                start()
+            }
+        }
 
         dictationExecutor?.shutdown()
         dictationExecutor = null

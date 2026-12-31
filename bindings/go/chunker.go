@@ -66,8 +66,16 @@ func NewChunker(opts *ChunkerOptions) (*Chunker, error) {
 		return nil, err
 	}
 	var raw *C.roar_chunker
+	var lastErr string
 	if opts == nil {
+		runtime.LockOSThread()
 		raw = C.roar_chunker_create(nil)
+		if raw == nil {
+			if ep := C.roar_last_error(); ep != nil {
+				lastErr = C.GoString(ep)
+			}
+		}
+		runtime.UnlockOSThread()
 	} else {
 		var p C.roar_chunker_params
 		C.roar_chunker_params_init(&p, C.sizeof_roar_chunker_params)
@@ -78,10 +86,20 @@ func NewChunker(opts *ChunkerOptions) (*Chunker, error) {
 		p.fallback_window_ms = C.int32_t(opts.FallbackWindowMs)
 		p.fallback_overlap_ms = C.int32_t(opts.FallbackOverlapMs)
 		p.voice_rms = C.double(opts.VoiceRMS)
+		runtime.LockOSThread()
 		raw = C.roar_chunker_create(&p)
+		if raw == nil {
+			if ep := C.roar_last_error(); ep != nil {
+				lastErr = C.GoString(ep)
+			}
+		}
+		runtime.UnlockOSThread()
 	}
 	if raw == nil {
-		return nil, newError(ErrorInvalidUse, "chunker_create", "invalid chunker options or out of memory", nil)
+		if lastErr == "" {
+			lastErr = "invalid chunker options or out of memory"
+		}
+		return nil, newError(ErrorInvalidUse, "chunker_create", lastErr, nil)
 	}
 	h := &chunkerHandle{ptr: raw}
 	c := &Chunker{h: h}

@@ -176,8 +176,16 @@ func NewLive(opts *LiveOptions) (*Live, error) {
 		return nil, err
 	}
 	var raw *C.roar_live
+	var lastErr string
 	if opts == nil {
+		runtime.LockOSThread()
 		raw = C.roar_live_create(nil)
+		if raw == nil {
+			if p := C.roar_last_error(); p != nil {
+				lastErr = C.GoString(p)
+			}
+		}
+		runtime.UnlockOSThread()
 	} else {
 		cHints, err := cStringOptionalChecked("live_create", "hints", opts.Hints)
 		if err != nil {
@@ -211,10 +219,20 @@ func NewLive(opts *LiveOptions) (*Live, error) {
 		}
 		p.hints = cHints
 		p.language = cLang
+		runtime.LockOSThread()
 		raw = C.roar_live_create(p)
+		if raw == nil {
+			if ep := C.roar_last_error(); ep != nil {
+				lastErr = C.GoString(ep)
+			}
+		}
+		runtime.UnlockOSThread()
 	}
 	if raw == nil {
-		return nil, newError(ErrorInvalidUse, "live_create", "invalid live options or out of memory", nil)
+		if lastErr == "" {
+			lastErr = "invalid live options or out of memory"
+		}
+		return nil, newError(ErrorInvalidUse, "live_create", lastErr, nil)
 	}
 	h := &liveHandle{ptr: raw}
 	l := &Live{h: h}

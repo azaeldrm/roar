@@ -231,7 +231,6 @@ final class RoarEngine {
   bool _disposeSent = false;
   bool _workerDead = false;
   Completer<void>? _disposeCompleter;
-  HardwareListener? _hardwareListener;
 
   _PendingTask? _activeJob;
   final Queue<_PendingTask> _queue = Queue<_PendingTask>();
@@ -307,12 +306,6 @@ final class RoarEngine {
       );
     }
   }
-
-  set hardwareListener(HardwareListener? listener) {
-    _hardwareListener = listener;
-  }
-
-  HardwareListener? get hardwareListener => _hardwareListener;
 
   Future<TranscribeResult> transcribe(
     Float32List samples, {
@@ -696,7 +689,6 @@ final class RoarEngine {
 
   void _finishDisposal() {
     _engineAddress = 0;
-    _hardwareListener = null;
     unawaited(_responseSub.cancel());
     unawaited(_errorSub.cancel());
     unawaited(_exitSub.cancel());

@@ -392,7 +392,7 @@ Cancellable `Engine` call signatures:
 | `NpuBusy { detail }` | NPU busy (retryable) |
 | `EngineBusy { detail }` | Engine already running a job (retryable) |
 | `Cancelled { detail }` | Cancelled before start or mid-run |
-| `Timeout { detail }` | Operation timed out (retryable) |
+| `Timeout { detail }` | Operation timed out (not retryable) |
 | `Input { detail }` | Invalid audio or WAV input |
 | `InputTooLong { detail }` | Input exceeded limit |
 | `Permission { detail }` | Permission denied |

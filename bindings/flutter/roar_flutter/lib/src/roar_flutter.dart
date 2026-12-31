@@ -1,11 +1,112 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 import 'package:roar_dart/roar_dart.dart' as dart_ffi
-    show RoarEngine, RoarLibrary, RoarOptions, Route;
+    show
+        HardwareReason,
+        RoarCancelToken,
+        RoarEngine,
+        RoarException,
+        RoarLibrary,
+        RoarModelInfo,
+        RoarOptions,
+        Route,
+        StoredModel,
+        TranscribeResult,
+        currentJob;
 
 import 'android_environment.dart';
 import 'android_types.dart';
+
+/// Direct-FFI engine wrapper typed exclusively in `roar_flutter`'s exported
+/// contract types ([Route], [TranscribeOptions], [TranscribeResult],
+/// [HardwareReason], and [RoarVoiceError]).
+final class RoarFfiEngine {
+  RoarFfiEngine._(this._inner);
+
+  final dart_ffi.RoarEngine _inner;
+
+  dart_ffi.RoarLibrary get library => _inner.library;
+  dart_ffi.RoarModelInfo get modelInfo => _inner.modelInfo;
+  dart_ffi.StoredModel? get storedModel => _inner.storedModel;
+  bool get isDisposed => _inner.isDisposed;
+
+  Route get route => Route.values[_inner.route.index];
+
+  bool get isHardwareYielded => _inner.isHardwareYielded;
+
+  void cancel([int job = dart_ffi.currentJob]) => _inner.cancel(job);
+
+  bool yieldHardware({int timeoutMs = 1000}) {
+    try {
+      return _inner.yieldHardware(timeoutMs: timeoutMs);
+    } on dart_ffi.RoarException catch (e) {
+      throw _mapError(e);
+    }
+  }
+
+  void resumeHardware() {
+    try {
+      _inner.resumeHardware();
+    } on dart_ffi.RoarException catch (e) {
+      throw _mapError(e);
+    }
+  }
+
+  Future<TranscribeResult> transcribe(
+    Float32List samples, {
+    TranscribeOptions? options,
+    dart_ffi.RoarCancelToken? cancelToken,
+  }) async {
+    try {
+      final res = await _inner.transcribe(
+        samples,
+        job: options?.job,
+        hints: options?.hints,
+        language: options?.language,
+        strict: options?.strict,
+        cancelToken: cancelToken,
+      );
+      return _mapResult(res);
+    } on dart_ffi.RoarException catch (e) {
+      throw _mapError(e);
+    }
+  }
+
+  Future<void> dispose() => _inner.dispose();
+
+  static RoarVoiceError _mapError(dart_ffi.RoarException e) =>
+      RoarVoiceError.core(ErrorKind.fromNativeStatus(e.kind.code), e.detail);
+
+  static HardwareReason? _mapReason(dart_ffi.HardwareReason? reason) =>
+      switch (reason) {
+        null || dart_ffi.HardwareReason.none => null,
+        dart_ffi.HardwareReason.npuBusy => HardwareReason.npuBusy,
+        dart_ffi.HardwareReason.npuFailed => HardwareReason.npuFailed,
+        dart_ffi.HardwareReason.notSupported => HardwareReason.notSupported,
+        dart_ffi.HardwareReason.appRequest => HardwareReason.appRequest,
+      };
+
+  static TranscribeResult _mapResult(dart_ffi.TranscribeResult res) =>
+      TranscribeResult(
+        job: res.job,
+        route: Route.values[res.route.index],
+        fellBack: res.fellBack,
+        fallbackReason: _mapReason(res.fallbackReason),
+        hardwareWaitMs: res.hardwareWaitMs,
+        firstOutputMs: res.firstOutputMs,
+        totalMs: res.totalMs,
+        stopped: res.stopped,
+        text: res.text,
+        routeDetail: res.routeDetail,
+        language: res.language,
+        audioMs: res.audioMs,
+        melMs: res.melMs,
+        encodeMs: res.encodeMs,
+        decodeMs: res.decodeMs,
+      );
+}
 
 /// Android native library selector for Roar's Draft 7 C ABI.
 ///
@@ -143,11 +244,11 @@ abstract final class RoarFlutter {
   }
 
   /// Prepares platform directories (DSP skeleton and Vulkan cache on Android),
-  /// opens the native library, and loads a [dart_ffi.RoarEngine].
+  /// opens the native library, and loads a [RoarFfiEngine].
   ///
   /// When `options.route` is explicitly [Route.npu] and no `dspLibDir` is available on
   /// Android, throws [RoarVoiceError] with [ErrorKind.hardwareFailed].
-  static Future<dart_ffi.RoarEngine> loadEngine(
+  static Future<RoarFfiEngine> loadEngine(
     String modelPath, {
     RoarOptions options = const RoarOptions(),
     String? dspLibDir,
@@ -159,7 +260,7 @@ abstract final class RoarFlutter {
     final ffiRoute = dart_ffi.Route.values[route.index];
     if (!_isAndroid) {
       final lib = openLibrary(path: libraryPath);
-      return dart_ffi.RoarEngine.load(
+      final inner = await dart_ffi.RoarEngine.load(
         dart_ffi.RoarOptions(
           modelPath: modelPath,
           route: ffiRoute,
@@ -172,6 +273,7 @@ abstract final class RoarFlutter {
         ),
         library: lib,
       );
+      return RoarFfiEngine._(inner);
     }
 
     final env = await RoarPlatformChannel.getEnvironment();
@@ -215,7 +317,8 @@ abstract final class RoarFlutter {
       androidLibrary: desired,
       path: libraryPath,
     );
-    return dart_ffi.RoarEngine.load(effectiveOptions, library: lib);
+    final inner = await dart_ffi.RoarEngine.load(effectiveOptions, library: lib);
+    return RoarFfiEngine._(inner);
   }
 
   /// Resets the cached Android library handle and test overrides.

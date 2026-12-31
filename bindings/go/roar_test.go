@@ -651,6 +651,22 @@ func TestTranscribeResultPrivacyFormatting(t *testing.T) {
 			t.Errorf("format variant #%d leaked transcript text: %q", i, s)
 		}
 	}
+
+	const secretHints = "PRIVATE_HINTS_CANARY_55123"
+	opts := TranscribeOptions{Job: 7, Hints: secretHints, Language: "en"}
+	optFormatted := []string{
+		opts.String(),
+		(&opts).String(),
+		fmt.Sprintf("%s", opts),
+		fmt.Sprintf("%v", opts),
+		fmt.Sprintf("%+v", opts),
+		fmt.Sprintf("%#v", opts),
+	}
+	for i, s := range optFormatted {
+		if strings.Contains(s, secretHints) {
+			t.Errorf("TranscribeOptions format variant #%d leaked hints: %q", i, s)
+		}
+	}
 }
 
 func TestNextJob(t *testing.T) {

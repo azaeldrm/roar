@@ -13,10 +13,14 @@ export 'package:roar_dart/roar_dart.dart'
         ErrorKind,
         HardwareEvent,
         HardwareEventType,
+        HardwareListener,
         HardwareReason,
+        RoarEngine,
         RoarOptions,
         Route,
-        TranscribeResult;
+        TranscribeListener,
+        TranscribeResult,
+        transcribeFile;
 
 export 'src/android_environment.dart'
     show RoarAndroidEnvironment, RoarPlatformChannel;
@@ -54,4 +58,5 @@ export 'src/model_states_controller.dart' show RoarModelStatesController;
 export 'src/roar_android.dart' show RoarAndroid;
 export 'src/roar_android_platform.dart'
     show MethodChannelRoarAndroidPlatform, RoarAndroidPlatform;
-export 'src/roar_flutter.dart' show RoarAndroidLibrary, RoarFlutter;
+export 'src/roar_flutter.dart'
+    show RoarAndroidLibrary, RoarFfiEngine, RoarFlutter;

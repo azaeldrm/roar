@@ -285,8 +285,10 @@ type Options struct {
 	Threads int
 	// LowPriority requests low GPU priority (default true when nil).
 	LowPriority *bool
-	// NPUWaitMs is how long a job waits for a busy NPU (0 uses default 250 ms).
+	// NPUWaitMs is how long a job waits for a busy NPU (0 uses default 250 ms unless NoNPUWait is true).
 	NPUWaitMs int
+	// NoNPUWait disables waiting for a busy NPU by passing npu_wait_ms = 0 explicitly.
+	NoNPUWait bool
 	// DSPLibDir is an optional path to libroar_dsp_skel_v*.so.
 	DSPLibDir string
 	// PipelineCacheDir is an optional directory for the Vulkan pipeline cache.
@@ -309,6 +311,18 @@ type TranscribeOptions struct {
 	Strict *bool
 	// Listener optionally receives progress updates; returning false stops early.
 	Listener TranscribeListener
+}
+
+// String formats metadata only and never includes hint words.
+func (o TranscribeOptions) String() string {
+	return fmt.Sprintf("TranscribeOptions{job:%d, hasHints:%t, hintsBytes:%d, language:%q, hasStrict:%t}",
+		o.Job, o.Hints != "", len(o.Hints), o.Language, o.Strict != nil)
+}
+
+// GoString formats metadata only so %#v never includes hint words.
+func (o TranscribeOptions) GoString() string {
+	return fmt.Sprintf("roar.TranscribeOptions{Job:%d, Hints:<redacted %d bytes>, Language:%q, HasStrict:%t}",
+		o.Job, len(o.Hints), o.Language, o.Strict != nil)
 }
 
 func pieceFromC(p C.roar_piece) Piece {

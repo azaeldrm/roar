@@ -876,6 +876,16 @@ test "service Roar works with Fake and Failing layers without Native FFI, and Tr
     assert !shown.contains("canary")
     assert shown.contains("bytes: ${secret.len()}")
 
+    // Privacy: Show must redact hints in option/job structs, and Timeout must not be retryable.
+    let secret_hints = "canary-hints-do-not-print"
+    assert !std.text.show(LiveJob { final_phrase: true, start: 0i32, end: 16000i32, samples: 17600u64, hints: .Some(secret_hints), language: .Some("en") }).contains(secret_hints)
+    assert !std.text.show(RunOptions { hints: .Some(secret_hints), language: .Some("en"), strict: 0i32 }).contains(secret_hints)
+    assert !std.text.show(TranscribeFileOptions { hints: .Some(secret_hints), language: .Some("en") }).contains(secret_hints)
+    assert !std.text.show(DictationConfig { hints: .Some(secret_hints), language: .Some("en") }).contains(secret_hints)
+    assert Error.NpuBusy { detail: "busy" }.retryable()
+    assert Error.EngineBusy { detail: "busy" }.retryable()
+    assert !Error.Timeout { detail: "timeout" }.retryable()
+
     let samples: Vec<f32> = [0.0f32, 0.1f32]
     let (b, len) = provide { Roar.Fake(canned, .Cpu) } {
         run_with_service(samples)?

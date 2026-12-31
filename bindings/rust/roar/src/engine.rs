@@ -214,12 +214,24 @@ impl RoarOptions {
 }
 
 /// Per-call options for [`Engine::transcribe`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TranscribeOptions {
     job: i64,
     hints: Option<String>,
     language: Option<String>,
     strict: Option<bool>,
+}
+
+impl fmt::Debug for TranscribeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscribeOptions")
+            .field("job", &self.job)
+            .field("has_hints", &self.hints.is_some())
+            .field("hints_bytes", &self.hints.as_ref().map_or(0, String::len))
+            .field("language", &self.language)
+            .field("strict", &self.strict)
+            .finish()
+    }
 }
 
 impl Default for TranscribeOptions {
@@ -797,5 +809,32 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcribe_options_debug_redacts_hints() {
+        let secret = "top-secret-vocabulary-phrase-9911";
+        let opts = TranscribeOptions::new()
+            .job(42)
+            .hints(secret)
+            .language("en")
+            .strict(true);
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains(secret), "Debug output leaked hints: {dbg}");
+        assert!(dbg.contains("has_hints: true"), "missing has_hints: {dbg}");
+        assert!(
+            dbg.contains(&format!("hints_bytes: {}", secret.len())),
+            "missing hints_bytes: {dbg}"
+        );
+
+        let empty = TranscribeOptions::new().job(43);
+        let empty_dbg = format!("{empty:?}");
+        assert!(empty_dbg.contains("has_hints: false"));
+        assert!(empty_dbg.contains("hints_bytes: 0"));
     }
 }

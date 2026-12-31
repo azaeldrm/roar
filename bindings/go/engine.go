@@ -243,7 +243,9 @@ func Load(opts Options) (*Engine, error) {
 			params.low_priority = 0
 		}
 	}
-	if opts.NPUWaitMs > 0 {
+	if opts.NoNPUWait {
+		params.npu_wait_ms = 0
+	} else if opts.NPUWaitMs > 0 {
 		params.npu_wait_ms = C.int32_t(opts.NPUWaitMs)
 	}
 	params.dsp_lib_dir = cDSPDir
@@ -448,27 +450,43 @@ func (e *Engine) IsHardwareYielded() bool {
 }
 
 // SetHardwareListener installs or clears the hardware lifecycle listener.
-// Safe from any goroutine.
+// Safe from any goroutine, including from inside the listener callback.
 func (e *Engine) SetHardwareListener(fn HardwareListener) {
 	if e == nil {
 		return
 	}
-	e.hwMu.Lock()
-	defer e.hwMu.Unlock()
+	var newID uintptr
+	if fn != nil {
+		newID = registerHardwareListener(fn)
+	}
+	// Never hold e.hwMu across the native call so a callback invoking
+	// SetHardwareListener or Close cannot deadlock.
 	e.mu.RLock()
-	defer e.mu.RUnlock()
 	if e.closed.Load() || e.h.ptr == nil {
+		e.mu.RUnlock()
+		if newID != 0 {
+			unregisterHardwareListener(newID)
+		}
+		return
+	}
+	if newID == 0 {
+		C.roar_go_clear_hw_listener(e.h.ptr)
+	} else {
+		C.roar_go_set_hw_listener(e.h.ptr, unsafe.Pointer(newID))
+	}
+	e.mu.RUnlock()
+
+	e.hwMu.Lock()
+	if e.closed.Load() {
+		e.hwMu.Unlock()
+		if newID != 0 {
+			unregisterHardwareListener(newID)
+		}
 		return
 	}
 	oldID := e.hwID
-	if fn == nil {
-		e.hwID = 0
-		C.roar_go_clear_hw_listener(e.h.ptr)
-	} else {
-		newID := registerHardwareListener(fn)
-		e.hwID = newID
-		C.roar_go_set_hw_listener(e.h.ptr, unsafe.Pointer(newID))
-	}
+	e.hwID = newID
+	e.hwMu.Unlock()
 	if oldID != 0 {
 		unregisterHardwareListener(oldID)
 	}
@@ -477,6 +495,8 @@ func (e *Engine) SetHardwareListener(fn HardwareListener) {
 
 // Close cancels any active job, waits for in-flight calls to finish, clears
 // the hardware listener, and unloads the native engine. Idempotent.
+// Must not be called from inside a TranscribeListener callback on the same
+// goroutine (Transcribe holds e.mu.RLock).
 func (e *Engine) Close() error {
 	if e == nil {
 		return nil

@@ -309,15 +309,36 @@ class RoarVoiceModule : Module() {
 
     OnDestroy {
       val st: RoarModelStore?
+      val rec: RoarRecorder?
+      val cur: Roar?
       synchronized(stateLock) {
         destroyed = true
         st = storeInstance
         storeInstance = null
+        rec = recorderInstance
+        recorderInstance = null
+        activeModelId = null
+        cur = roarInstance
+        roarInstance = null
+        loadedModelId = null
+        loadedOptions = null
+        lastLoadMs = 0L
       }
-      unloadCurrent()
-      st?.close()
+      // Cancel immediately on the main thread, then run blocking joins/closes off-thread.
+      cur?.cancel(Roar.CURRENT_JOB)
+      cur?.hardwareListener = null
       jobExecutor.shutdownNow()
       controlExecutor.shutdownNow()
+      if (rec != null || cur != null || st != null) {
+        Thread({
+          runCatching { rec?.close() }
+          runCatching { cur?.close() }
+          runCatching { st?.close() }
+        }, "roar-expo-teardown").apply {
+          isDaemon = true
+          start()
+        }
+      }
     }
 
     Function("isSupported") { route: String ->
@@ -480,10 +501,18 @@ class RoarVoiceModule : Module() {
 
     Function("cancel") { job: Double? ->
       val targetJob = job?.toLong() ?: Roar.CURRENT_JOB
+      val roar = roarInstance
+      roar?.cancel(targetJob)
       if (targetJob == Roar.CURRENT_JOB) {
-        synchronized(stateLock) { recorderInstance }?.cancel()
+        val rec = synchronized(stateLock) { recorderInstance }
+        if (rec != null && !controlExecutor.isShutdown) {
+          runCatching {
+            controlExecutor.execute {
+              runCatching { rec.cancel() }
+            }
+          }
+        }
       }
-      roarInstance?.cancel(targetJob)
       Unit
     }
 
