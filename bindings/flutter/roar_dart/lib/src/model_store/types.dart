@@ -75,7 +75,7 @@ final class ModelDownloadProgress {
 /// A verified model on disk paired with its catalog or custom flags.
 ///
 /// Returned by [ModelStore.ensureModel] and accepted directly by
-/// [RoarEngine.openModel], [RoarEngineOptions.forModel], [transcribeFile], and
+/// [RoarEngine.openModel], [RoarOptions.forModel], [transcribeFile], and
 /// [DictationSession] so `strict` and `hints` stay in sync with the model file.
 final class StoredModel {
   /// Creates a [StoredModel].

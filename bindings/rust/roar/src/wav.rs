@@ -24,10 +24,10 @@ pub fn samples(bytes: &[u8]) -> Result<usize> {
     if n < 0 {
         // SAFETY: `roar_wav_samples` always NUL-terminates `err_buf` when `error_size > 0`.
         let detail = unsafe { opt_cstr_to_string(err_buf.as_ptr()) };
-        return Err(Error::new(ErrorKind::Format, detail));
+        return Err(Error::new(ErrorKind::Input, detail));
     }
     usize::try_from(n)
-        .map_err(|_| Error::new(ErrorKind::Format, Some("sample count overflow".into())))
+        .map_err(|_| Error::new(ErrorKind::Input, Some("sample count overflow".into())))
 }
 
 /// Decodes a 16 kHz mono WAV buffer (16-bit PCM or 32-bit float) into normalized `f32` samples.
@@ -49,7 +49,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<f32>> {
     if status != roar_sys::ROAR_OK {
         // SAFETY: `roar_wav_read` always NUL-terminates `err_buf` when `error_size > 0`.
         let detail = unsafe { opt_cstr_to_string(err_buf.as_ptr()) };
-        return Err(Error::from_status(status, detail));
+        return Err(Error::from_status_with_detail(status, detail));
     }
     Ok(out)
 }
@@ -60,7 +60,7 @@ pub fn size_pcm16(count: usize) -> Result<usize> {
     // SAFETY: `roar_wav_size_pcm16` is a pure size calculation.
     let size = unsafe { roar_sys::roar_wav_size_pcm16(count) };
     if size == 0 {
-        return Err(Error::invalid_arg("WAV size exceeds 4 GiB format limit"));
+        return Err(Error::invalid_use("WAV size exceeds 4 GiB format limit"));
     }
     Ok(size)
 }
@@ -74,7 +74,7 @@ pub fn write_pcm16(samples: &[f32]) -> Result<Vec<u8>> {
         roar_sys::roar_wav_write_pcm16(samples.as_ptr(), samples.len(), out.as_mut_ptr(), out.len())
     };
     if status != roar_sys::ROAR_OK {
-        return Err(Error::from_status(status, None));
+        return Err(Error::from_status(status));
     }
     Ok(out)
 }

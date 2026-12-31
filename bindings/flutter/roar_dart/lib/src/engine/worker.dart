@@ -23,7 +23,6 @@ sealed class _PendingTask {
 final class _PendingTranscribeTask extends _PendingTask {
   _PendingTranscribeTask({
     required super.jobId,
-    required this.isLong,
     required this.strict,
     required this.transferableAudio,
     required this.sampleCount,
@@ -33,13 +32,12 @@ final class _PendingTranscribeTask extends _PendingTask {
     required this.completer,
   });
 
-  final bool isLong;
-  final bool strict;
+  final bool? strict;
   final TransferableTypedData? transferableAudio;
   final int sampleCount;
   final String? hints;
   final String? language;
-  final Completer<Transcript> completer;
+  final Completer<TranscribeResult> completer;
 
   @override
   bool get isCompleted => completer.isCompleted;
@@ -78,23 +76,27 @@ final class _WorkerInit {
   const _WorkerInit({
     required this.libraryPath,
     required this.modelPath,
-    required this.backendCode,
+    required this.routeCode,
     required this.threads,
-    required this.decoderBackendCode,
+    required this.lowPriority,
+    required this.npuWaitMs,
     required this.dspLibDir,
     required this.pipelineCacheDir,
-    required this.lowPriority,
+    required this.strict,
+    required this.disableVulkan,
     required this.replyPort,
   });
 
   final String libraryPath;
   final String modelPath;
-  final int backendCode;
+  final int routeCode;
   final int threads;
-  final int decoderBackendCode;
+  final bool lowPriority;
+  final int npuWaitMs;
   final String? dspLibDir;
   final String? pipelineCacheDir;
-  final bool lowPriority;
+  final bool? strict;
+  final bool disableVulkan;
   final SendPort replyPort;
 }
 
@@ -105,28 +107,25 @@ sealed class _InitReply {
 final class _InitSuccess extends _InitReply {
   const _InitSuccess({
     required this.workerPort,
-    required this.cancellerAddress,
-    required this.backendCode,
-    required this.decoderBackendCode,
+    required this.engineAddress,
+    required this.modelInfo,
   });
 
   final SendPort workerPort;
-  final int cancellerAddress;
-  final int backendCode;
-  final int decoderBackendCode;
+  final int engineAddress;
+  final RoarModelInfo modelInfo;
 }
 
 final class _InitFailure extends _InitReply {
   const _InitFailure({required this.statusCode, required this.detail});
 
   final int statusCode;
-  final String? detail;
+  final String detail;
 }
 
 final class _RunJobCmd {
   const _RunJobCmd({
     required this.jobId,
-    required this.isLong,
     required this.strict,
     required this.transferableAudio,
     required this.sampleCount,
@@ -135,8 +134,7 @@ final class _RunJobCmd {
   });
 
   final int jobId;
-  final bool isLong;
-  final bool strict;
+  final bool? strict;
   final TransferableTypedData? transferableAudio;
   final int sampleCount;
   final String? hints;
@@ -147,24 +145,40 @@ final class _JobReply {
   const _JobReply({
     required this.jobId,
     required this.statusCode,
+    required this.detail,
+    required this.routeCode,
+    required this.fellBack,
+    required this.fallbackReasonCode,
+    required this.hardwareWaitMs,
+    required this.firstOutputMs,
+    required this.totalMs,
+    required this.stopped,
     required this.text,
     required this.language,
-    required this.detail,
+    required this.routeDetail,
+    required this.audioMs,
     required this.melMs,
     required this.encodeMs,
     required this.decodeMs,
-    required this.totalMs,
   });
 
   final int jobId;
   final int statusCode;
-  final String? text;
+  final String detail;
+  final int routeCode;
+  final bool fellBack;
+  final int fallbackReasonCode;
+  final double hardwareWaitMs;
+  final double firstOutputMs;
+  final double totalMs;
+  final bool stopped;
+  final String text;
   final String? language;
-  final String? detail;
+  final String routeDetail;
+  final int audioMs;
   final double melMs;
   final double encodeMs;
   final double decodeMs;
-  final double totalMs;
 }
 
 final class _LiveStepCmd {
@@ -200,7 +214,7 @@ final class _LiveStepReply {
 
   final int jobId;
   final int statusCode;
-  final String? detail;
+  final String detail;
   final String committed;
   final String partial;
   final String? language;
@@ -226,27 +240,17 @@ void _workerMain(_WorkerInit init) {
   final dylib = DynamicLibrary.open(init.libraryPath);
   final bindings = RoarBindings(dylib);
 
-  final canceller = bindings.cancellerCreate();
-  if (canceller == nullptr) {
-    init.replyPort.send(
-      _InitFailure(
-        statusCode: RoarStatus.oom.code,
-        detail: 'roar_canceller_create returned null',
-      ),
-    );
-    return;
-  }
-
-  final paramsPtr = calloc<RoarEngineParamsNative>();
+  final paramsPtr = calloc<RoarOptionsNative>();
   final engineOut = calloc<Pointer<RoarEngineOpaque>>();
-  final detailOut = calloc<Pointer<Utf8>>();
+  final infoPtr = calloc<RoarModelInfoNative>();
   Pointer<Utf8> modelPathPtr = nullptr;
   Pointer<Utf8> dspLibDirPtr = nullptr;
   Pointer<Utf8> pipelineCacheDirPtr = nullptr;
 
   Pointer<RoarEngineOpaque> engine = nullptr;
+  late final RoarModelInfo modelInfo;
   try {
-    bindings.engineParamsInitSized(paramsPtr, sizeOf<RoarEngineParamsNative>());
+    bindings.optionsInit(paramsPtr, sizeOf<RoarOptionsNative>());
     modelPathPtr = init.modelPath.toNativeUtf8();
     if (init.dspLibDir != null) {
       dspLibDirPtr = init.dspLibDir!.toNativeUtf8();
@@ -257,29 +261,54 @@ void _workerMain(_WorkerInit init) {
 
     final ref = paramsPtr.ref;
     ref.modelPath = modelPathPtr;
-    ref.backend = init.backendCode;
+    ref.route = init.routeCode;
     ref.threads = init.threads;
-    ref.decoderBackend = init.decoderBackendCode;
+    ref.lowPriority = init.lowPriority ? 1 : 0;
+    ref.npuWaitMs = init.npuWaitMs;
     ref.dspLibDir = dspLibDirPtr;
     ref.pipelineCacheDir = pipelineCacheDirPtr;
-    ref.lowPriority = init.lowPriority ? 1 : 0;
+    ref.strict = init.strict == null ? -1 : (init.strict! ? 1 : 0);
+    ref.disableVulkan = init.disableVulkan ? 1 : 0;
 
-    final status = bindings.engineLoad(paramsPtr, engineOut, detailOut);
-    if (status != RoarStatus.ok.code || engineOut.value == nullptr) {
-      final detail = fromNullableNativeUtf8(
-        detailOut.value,
-        allowMalformed: true,
-      );
-      bindings.cancellerFree(canceller);
+    final status = bindings.load(paramsPtr, engineOut);
+    if (status != 0 || engineOut.value == nullptr) {
+      final detail = bindings.lastError().toDartString();
       init.replyPort.send(_InitFailure(statusCode: status, detail: detail));
       return;
     }
     engine = engineOut.value;
+
+    bindings.modelInfoInit(infoPtr, sizeOf<RoarModelInfoNative>());
+    final infoStatus = bindings.getModelInfo(engine, infoPtr);
+    if (infoStatus != 0) {
+      final detail = bindings.lastError().toDartString();
+      bindings.unload(engine);
+      init.replyPort.send(
+        _InitFailure(statusCode: infoStatus, detail: detail),
+      );
+      return;
+    }
+    final mRef = infoPtr.ref;
+    modelInfo = RoarModelInfo(
+      id: fromNullableNativeUtf8(mRef.id) ?? '',
+      name: fromNullableNativeUtf8(mRef.name) ?? '',
+      family: fromNullableNativeUtf8(mRef.family) ?? '',
+      license: fromNullableNativeUtf8(mRef.license) ?? '',
+      memoryBytes: mRef.memoryBytes,
+      fileName: fromNullableNativeUtf8(mRef.fileName) ?? '',
+      size: mRef.size,
+      sha256: fromNullableNativeUtf8(mRef.sha256) ?? '',
+      url: fromNullableNativeUtf8(mRef.url) ?? '',
+      gpu: mRef.gpu != 0,
+      hints: mRef.hints != 0,
+      strict: mRef.strict != 0,
+      npu: mRef.npu != 0,
+    );
   } finally {
     if (modelPathPtr != nullptr) malloc.free(modelPathPtr);
     if (dspLibDirPtr != nullptr) malloc.free(dspLibDirPtr);
     if (pipelineCacheDirPtr != nullptr) malloc.free(pipelineCacheDirPtr);
-    calloc.free(detailOut);
+    calloc.free(infoPtr);
     calloc.free(engineOut);
     calloc.free(paramsPtr);
   }
@@ -288,29 +317,27 @@ void _workerMain(_WorkerInit init) {
   init.replyPort.send(
     _InitSuccess(
       workerPort: cmdPort.sendPort,
-      cancellerAddress: canceller.address,
-      backendCode: bindings.engineBackend(engine),
-      decoderBackendCode: bindings.engineDecoderBackend(engine),
+      engineAddress: engine.address,
+      modelInfo: modelInfo,
     ),
   );
 
   cmdPort.listen((message) {
     if (message is _DisposeCmd) {
-      bindings.engineFree(engine);
-      bindings.cancellerFree(canceller);
+      bindings.unload(engine);
       init.replyPort.send(const _DisposedAck());
       cmdPort.close();
       return;
     }
 
     if (message is _RunJobCmd) {
-      final reply = _executeJob(bindings, engine, canceller, message);
+      final reply = _executeJob(bindings, engine, message);
       init.replyPort.send(reply);
       return;
     }
 
     if (message is _LiveStepCmd) {
-      final reply = _executeLiveStep(bindings, engine, canceller, message);
+      final reply = _executeLiveStep(bindings, engine, message);
       init.replyPort.send(reply);
       return;
     }
@@ -327,14 +354,13 @@ void _workerMain(_WorkerInit init) {
 _JobReply _executeJob(
   RoarBindings bindings,
   Pointer<RoarEngineOpaque> engine,
-  Pointer<RoarCancellerOpaque> canceller,
   _RunJobCmd cmd,
 ) {
   Pointer<Float> samplesPtr = nullptr;
   Pointer<Utf8> hintsPtr = nullptr;
   Pointer<Utf8> langPtr = nullptr;
-  final runParamsPtr = calloc<RoarRunParamsNative>();
-  final resultOut = calloc<Pointer<RoarResultOpaque>>();
+  final paramsPtr = calloc<RoarTranscribeParamsNative>();
+  final resultPtr = calloc<RoarResultNative>();
 
   try {
     if (cmd.sampleCount > 0 && cmd.transferableAudio != null) {
@@ -346,113 +372,98 @@ _JobReply _executeJob(
       samplesPtr.asTypedList(cmd.sampleCount).setAll(0, audio);
     }
 
-    bindings.runParamsInit(runParamsPtr);
+    bindings.transcribeParamsInit(
+      paramsPtr,
+      sizeOf<RoarTranscribeParamsNative>(),
+    );
     if (cmd.hints != null) {
       hintsPtr = cmd.hints!.toNativeUtf8();
     }
     if (cmd.language != null) {
       langPtr = cmd.language!.toNativeUtf8();
     }
-    final runRef = runParamsPtr.ref;
-    runRef.hints = hintsPtr;
-    runRef.language = langPtr;
-    runRef.canceller = canceller;
-    runRef.job = cmd.jobId;
+    final pRef = paramsPtr.ref;
+    pRef.samples = samplesPtr;
+    pRef.sampleCount = cmd.sampleCount;
+    pRef.job = cmd.jobId;
+    pRef.hints = hintsPtr;
+    pRef.language = langPtr;
+    pRef.strict = cmd.strict == null ? -1 : (cmd.strict! ? 1 : 0);
 
-    final int status;
-    if (cmd.isLong) {
-      status = bindings.transcribeLong(
-        engine,
-        samplesPtr,
-        cmd.sampleCount,
-        cmd.strict ? 1 : 0,
-        runParamsPtr,
-        resultOut,
-      );
-    } else {
-      status = bindings.transcribe(
-        engine,
-        samplesPtr,
-        cmd.sampleCount,
-        runParamsPtr,
-        resultOut,
-      );
-    }
-
-    final resultPtr = resultOut.value;
-    try {
-      String? text;
-      String? language;
-      String? detail;
-      var melMs = 0.0;
-      var encodeMs = 0.0;
-      var decodeMs = 0.0;
-      var totalMs = 0.0;
-
-      if (resultPtr != nullptr) {
-        text = fromNullableNativeUtf8(
-          bindings.resultText(resultPtr),
-          allowMalformed: true,
-        );
-        language = fromNullableNativeUtf8(
-          bindings.resultLanguage(resultPtr),
-          allowMalformed: true,
-        );
-        detail = fromNullableNativeUtf8(
-          bindings.resultDetail(resultPtr),
-          allowMalformed: true,
-        );
-        final timings = bindings.resultTimings(resultPtr);
-        melMs = timings.melMs;
-        encodeMs = timings.encodeMs;
-        decodeMs = timings.decodeMs;
-        totalMs = timings.totalMs;
-      }
-
+    bindings.resultInit(resultPtr, sizeOf<RoarResultNative>());
+    final status = bindings.transcribe(engine, paramsPtr, resultPtr);
+    if (status != 0) {
+      final detail = bindings.lastError().toDartString();
       return _JobReply(
         jobId: cmd.jobId,
         statusCode: status,
-        text: text,
-        language: language,
         detail: detail,
-        melMs: melMs,
-        encodeMs: encodeMs,
-        decodeMs: decodeMs,
-        totalMs: totalMs,
+        routeCode: 0,
+        fellBack: false,
+        fallbackReasonCode: 0,
+        hardwareWaitMs: 0.0,
+        firstOutputMs: 0.0,
+        totalMs: 0.0,
+        stopped: false,
+        text: '',
+        language: null,
+        routeDetail: '',
+        audioMs: 0,
+        melMs: 0.0,
+        encodeMs: 0.0,
+        decodeMs: 0.0,
       );
-    } finally {
-      if (resultPtr != nullptr) {
-        bindings.resultFree(resultPtr);
-      }
     }
+
+    final rRef = resultPtr.ref;
+    return _JobReply(
+      jobId: rRef.job,
+      statusCode: 0,
+      detail: '',
+      routeCode: rRef.route,
+      fellBack: rRef.fellBack != 0,
+      fallbackReasonCode: rRef.fallbackReason,
+      hardwareWaitMs: rRef.hardwareWaitMs,
+      firstOutputMs: rRef.firstOutputMs,
+      totalMs: rRef.totalMs,
+      stopped: rRef.stopped != 0,
+      text: fromNullableNativeUtf8(rRef.text, allowMalformed: true) ?? '',
+      language: fromNullableNativeUtf8(rRef.language, allowMalformed: true),
+      routeDetail:
+          fromNullableNativeUtf8(rRef.routeDetail, allowMalformed: true) ?? '',
+      audioMs: rRef.audioMs,
+      melMs: rRef.melMs,
+      encodeMs: rRef.encodeMs,
+      decodeMs: rRef.decodeMs,
+    );
   } finally {
+    bindings.resultFree(resultPtr);
     if (samplesPtr != nullptr) malloc.free(samplesPtr);
     if (hintsPtr != nullptr) malloc.free(hintsPtr);
     if (langPtr != nullptr) malloc.free(langPtr);
-    calloc.free(runParamsPtr);
-    calloc.free(resultOut);
+    calloc.free(paramsPtr);
+    calloc.free(resultPtr);
   }
 }
 
 _LiveStepReply _executeLiveStep(
   RoarBindings bindings,
   Pointer<RoarEngineOpaque> engine,
-  Pointer<RoarCancellerOpaque> canceller,
   _LiveStepCmd cmd,
 ) {
   final live = Pointer<RoarLiveOpaque>.fromAddress(cmd.liveAddress);
   final jobPtr = calloc<RoarLiveJobNative>();
   final updatePtr = calloc<RoarLiveUpdateNative>();
+  final paramsPtr = calloc<RoarTranscribeParamsNative>();
+  final resultPtr = calloc<RoarResultNative>();
   Pointer<Float> samplesPtr = nullptr;
-  final runParamsPtr = calloc<RoarRunParamsNative>();
-  final resultOut = calloc<Pointer<RoarResultOpaque>>();
 
   try {
-    bindings.liveJobInit(jobPtr);
+    bindings.liveJobInit(jobPtr, sizeOf<RoarLiveJobNative>());
     var ran = false;
     var isFinalPhrase = false;
-    var status = RoarStatus.ok.code;
-    String? detail;
+    var status = 0;
+    var detail = '';
     var melMs = 0.0;
     var encodeMs = 0.0;
     var decodeMs = 0.0;
@@ -466,44 +477,38 @@ _LiveStepReply _executeLiveStep(
       if (sampleCount > 0) {
         samplesPtr = malloc.allocate<Float>(sampleCount * sizeOf<Float>());
         final audioStatus = bindings.liveAudio(live, samplesPtr, sampleCount);
-        if (audioStatus != RoarStatus.ok.code) {
+        if (audioStatus != 0) {
           status = audioStatus;
-          detail = 'roar_live_audio';
+          detail = bindings.lastError().toDartString();
         }
       }
-      if (status == RoarStatus.ok.code) {
-        bindings.runParamsInit(runParamsPtr);
-        final runRef = runParamsPtr.ref;
-        runRef.hints = jobRef.hints;
-        runRef.language = jobRef.language;
-        runRef.canceller = canceller;
-        runRef.job = cmd.jobId;
-
-        final txStatus = bindings.transcribe(
-          engine,
-          samplesPtr,
-          sampleCount,
-          runParamsPtr,
-          resultOut,
+      if (status == 0) {
+        bindings.transcribeParamsInit(
+          paramsPtr,
+          sizeOf<RoarTranscribeParamsNative>(),
         );
-        final resultPtr = resultOut.value;
+        final pRef = paramsPtr.ref;
+        pRef.samples = samplesPtr;
+        pRef.sampleCount = sampleCount;
+        pRef.job = cmd.jobId;
+        pRef.hints = jobRef.hints;
+        pRef.language = jobRef.language;
+        pRef.strict = -1;
+
+        bindings.resultInit(resultPtr, sizeOf<RoarResultNative>());
+        final txStatus = bindings.transcribe(engine, paramsPtr, resultPtr);
         try {
-          if (resultPtr != nullptr) {
-            detail = fromNullableNativeUtf8(
-              bindings.resultDetail(resultPtr),
-              allowMalformed: true,
-            );
-            final timings = bindings.resultTimings(resultPtr);
-            melMs = timings.melMs;
-            encodeMs = timings.encodeMs;
-            decodeMs = timings.decodeMs;
-            totalMs = timings.totalMs;
-          }
-          if (txStatus == RoarStatus.cancelled.code) {
+          final rRef = resultPtr.ref;
+          melMs = rRef.melMs;
+          encodeMs = rRef.encodeMs;
+          decodeMs = rRef.decodeMs;
+          totalMs = rRef.totalMs;
+
+          if (txStatus == ErrorKind.cancelled.code) {
             return _LiveStepReply(
               jobId: cmd.jobId,
               statusCode: txStatus,
-              detail: detail ?? 'cancelled',
+              detail: bindings.lastError().toDartString(),
               committed: '',
               partial: '',
               language: null,
@@ -517,38 +522,38 @@ _LiveStepReply _executeLiveStep(
               totalMs: totalMs,
             );
           }
-          final textPtr =
-              (txStatus == RoarStatus.ok.code && resultPtr != nullptr)
-              ? bindings.resultText(resultPtr)
-              : nullptr;
-          final langPtr = resultPtr != nullptr
-              ? bindings.resultLanguage(resultPtr)
-              : nullptr;
+
+          if (txStatus != 0) {
+            detail = bindings.lastError().toDartString();
+          }
+          final textPtr = txStatus == 0 ? rRef.text : nullptr;
+          final langPtr = txStatus == 0 ? rRef.language : nullptr;
+          final routeCode =
+              txStatus == 0 ? rRef.route : bindings.engineRoute(engine);
           final accepted = bindings.liveAccept(
             live,
             textPtr,
             langPtr,
             totalMs,
-            bindings.engineBackend(engine),
+            routeCode,
           );
-          status = (txStatus != RoarStatus.ok.code && isFinalPhrase)
-              ? txStatus
-              : accepted;
-        } finally {
-          if (resultPtr != nullptr) {
-            bindings.resultFree(resultPtr);
+          status = (txStatus != 0 && isFinalPhrase) ? txStatus : accepted;
+          if (status != 0 && detail.isEmpty) {
+            detail = bindings.lastError().toDartString();
           }
+        } finally {
+          bindings.resultFree(resultPtr);
         }
       }
     }
 
-    bindings.liveUpdateInit(updatePtr);
+    bindings.liveUpdateInit(updatePtr, sizeOf<RoarLiveUpdateNative>());
     final textStatus = bindings.liveText(live, updatePtr);
-    if (textStatus != RoarStatus.ok.code && status == RoarStatus.ok.code) {
+    if (textStatus != 0 && status == 0) {
       status = textStatus;
+      detail = bindings.lastError().toDartString();
     }
     final uRef = updatePtr.ref;
-    // Copy UTF-8 text views before returning or making another call on live.
     final committed =
         fromNullableNativeUtf8(uRef.committed, allowMalformed: true) ?? '';
     final partial =
@@ -576,8 +581,8 @@ _LiveStepReply _executeLiveStep(
     );
   } finally {
     if (samplesPtr != nullptr) malloc.free(samplesPtr);
-    calloc.free(resultOut);
-    calloc.free(runParamsPtr);
+    calloc.free(resultPtr);
+    calloc.free(paramsPtr);
     calloc.free(updatePtr);
     calloc.free(jobPtr);
   }

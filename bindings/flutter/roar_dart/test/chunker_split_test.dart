@@ -29,9 +29,9 @@ void main() {
         () => lib.createChunker(params: const RoarChunkerParams(rate: 0)),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -41,9 +41,9 @@ void main() {
         ),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -221,9 +221,9 @@ void main() {
             () => chunker.feed(block, rms: 0.2),
             throwsA(
               isA<RoarException>().having(
-                (e) => e.status,
+                (e) => e.kind,
                 'status',
-                RoarStatus.invalidArg,
+                ErrorKind.invalidUse,
               ),
             ),
           );
@@ -231,9 +231,9 @@ void main() {
             () => chunker.capture(block),
             throwsA(
               isA<RoarException>().having(
-                (e) => e.status,
+                (e) => e.kind,
                 'status',
-                RoarStatus.invalidArg,
+                ErrorKind.invalidUse,
               ),
             ),
           );

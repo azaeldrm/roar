@@ -40,7 +40,7 @@ func (s *ModelStore) Ensure(ctx context.Context, id string, progress ProgressFun
 		return nil, err
 	}
 	if spec.localPath == "" && s.dir == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "ensure", Detail: "store directory is required"}
+		return nil, newError(ErrorInvalidUse, "ensure", "store directory is required", nil)
 	}
 
 	sem := s.lockForSpec(spec)

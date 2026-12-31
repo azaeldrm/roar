@@ -5,8 +5,20 @@ use std::sync::{mpsc, Arc};
 
 use crate::catalog::ModelInfo;
 use crate::chunker::CutReason;
-use crate::engine::Timings;
 use crate::error::Error;
+
+/// Stage timing breakdown in milliseconds for a dictation piece or session.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Timings {
+    /// Log-mel spectrogram computation time in milliseconds.
+    pub mel_ms: f64,
+    /// Encoder execution time in milliseconds.
+    pub encode_ms: f64,
+    /// Decoder execution time in milliseconds.
+    pub decode_ms: f64,
+    /// End-to-end wall-clock time in milliseconds.
+    pub total_ms: f64,
+}
 
 /// Event emitted during a [`DictationSession`].
 ///
@@ -41,12 +53,6 @@ pub enum DictationEvent {
         language: Option<String>,
     },
     /// Incremental live text update when [`DictationOptions::live`] is `true`.
-    ///
-    /// `committed + partial`, joined directly with no separator, is the text so far.
-    /// `partial` brings its own leading space when one belongs there (it may also start
-    /// with `". "`). `committed` only ever grows; `partial` is a guess that may change,
-    /// shrink, or become empty. At the end, `partial` is empty and `committed` equals
-    /// [`DictationResult::text`].
     Transcript {
         /// Confirmed text that will not change during this dictation.
         committed: String,
@@ -96,21 +102,18 @@ impl fmt::Debug for DictationEvent {
 
 /// Final result returned by [`DictationSession::finish`].
 ///
-/// To avoid accidentally leaking spoken words into logs, [`fmt::Debug`] omits `text` and reports
-/// only `text_len`.
+/// [`fmt::Debug`] omits `text` and reports only `text_len`.
 #[derive(Clone, PartialEq)]
 pub struct DictationResult {
     /// Final merged UTF-8 transcript.
     pub text: String,
-    /// Language used for the session (the caller's explicit language, or the language detected
-    /// in the first piece that reported one).
+    /// Language used for the session.
     pub language: Option<String>,
     /// Speech duration (with margins) in milliseconds.
     pub audio_ms: u64,
     /// Total number of transcribed pieces.
     pub pieces: usize,
-    /// Summed stage timings across all transcribed pieces in milliseconds
-    /// (including intermediate guesses when `live` is `true`).
+    /// Summed stage timings across all transcribed pieces in milliseconds.
     pub timings: Timings,
     /// Wall-clock milliseconds waited after `finish()` was called.
     pub wait_after_stop_ms: f64,
@@ -132,10 +135,6 @@ impl fmt::Debug for DictationResult {
 pub(super) type EventCallback = Arc<dyn Fn(DictationEvent) + Send + Sync + 'static>;
 
 /// Builder for [`DictationSession::start`] and [`DictationSession::start_with_events`].
-///
-/// Use [`DictationOptions::for_model`] for built-in catalog models so `strict` and
-/// `accepts_hints` match the catalog entry. For custom models, [`DictationOptions::new`]
-/// defaults to `strict = false` and `accepts_hints = true`.
 pub struct DictationOptions {
     pub(super) strict: bool,
     pub(super) accepts_hints: bool,
@@ -204,24 +203,19 @@ impl DictationOptions {
         self
     }
 
-    /// Enables incremental [`DictationEvent::Transcript`] updates using `roar_live`
-    /// instead of the chunker (`false` by default).
+    /// Enables incremental [`DictationEvent::Transcript`] updates using `roar_live`.
     pub fn live(mut self, live: bool) -> Self {
         self.live = live;
         self
     }
 
     /// Overrides the minimum piece length in milliseconds before a pause cut may fire.
-    ///
-    /// Defaults to `30_000` when the engine encodes on CPU, and `12_000` on GPU or NPU.
     pub fn min_ms(mut self, min_ms: i32) -> Self {
         self.min_ms = Some(min_ms);
         self
     }
 
     /// Sets `", "`-separated hints (most important last).
-    ///
-    /// Hints are forwarded to the engine only when `accepts_hints` is `true`.
     pub fn hints(mut self, hints: impl Into<String>) -> Self {
         self.hints = Some(hints.into());
         self
@@ -234,10 +228,6 @@ impl DictationOptions {
     }
 
     /// Installs an event callback invoked outside every internal lock.
-    ///
-    /// `Level` and `Muted` run on the feeding thread; `PieceDone` and `Error` run on the worker
-    /// thread. Panics inside the callback are caught and do not break the session, and the
-    /// callback may safely call [`DictationCancelHandle::cancel`] without deadlocking.
     pub fn on_event<F>(mut self, callback: F) -> Self
     where
         F: Fn(DictationEvent) + Send + Sync + 'static,

@@ -194,10 +194,10 @@ pub fn split<'a>(samples: &'a [f32], strict: bool) -> Result<Pieces<'a>> {
         roar_sys::roar_split(samples.as_ptr(), samples.len(), i32::from(strict), &mut raw)
     };
     if status != roar_sys::ROAR_OK {
-        return Err(Error::from_status(status, None));
+        return Err(Error::from_status(status));
     }
-    let ptr =
-        NonNull::new(raw).ok_or_else(|| Error::failed("roar_split succeeded but returned null"))?;
+    let ptr = NonNull::new(raw)
+        .ok_or_else(|| Error::internal("roar_split succeeded but returned null"))?;
     Ok(Pieces {
         ptr,
         _samples: PhantomData,

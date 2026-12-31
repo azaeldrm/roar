@@ -11,8 +11,8 @@ import (
 // This file holds the state a Session shares with its worker goroutine, and that worker.
 
 type sessionTranscriber interface {
-	transcribe(ctx context.Context, samples []float32, opts *RunOptions) (*Transcript, error)
-	backend() Backend
+	transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (*TranscribeResult, error)
+	route() Route
 	strictDefault() bool
 	acceptsHintsDefault() bool
 	isClosed() bool
@@ -22,11 +22,11 @@ type engineTranscriber struct {
 	eng *Engine
 }
 
-func (e engineTranscriber) transcribe(ctx context.Context, samples []float32, opts *RunOptions) (*Transcript, error) {
+func (e engineTranscriber) transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (*TranscribeResult, error) {
 	return e.eng.Transcribe(ctx, samples, opts)
 }
 
-func (e engineTranscriber) backend() Backend          { return e.eng.Backend() }
+func (e engineTranscriber) route() Route              { return e.eng.Route() }
 func (e engineTranscriber) strictDefault() bool       { return e.eng.Strict() }
 func (e engineTranscriber) acceptsHintsDefault() bool { return e.eng.AcceptsHints() }
 func (e engineTranscriber) isClosed() bool            { return e.eng == nil || e.eng.closed.Load() }
@@ -339,7 +339,7 @@ func (c *sessionCore) runWorker() {
 		if c.acceptsHints {
 			runHints = c.hints
 		}
-		tr, err := c.transcriber.transcribe(c.workerCtx, job.audio, &RunOptions{
+		tr, err := c.transcriber.transcribe(c.workerCtx, job.audio, &TranscribeOptions{
 			Hints:    runHints,
 			Language: lockedLang,
 		})
@@ -368,10 +368,10 @@ func (c *sessionCore) runWorker() {
 			assembled = merged
 		}
 		pieces++
-		timings.MelMs += tr.Timings.MelMs
-		timings.EncodeMs += tr.Timings.EncodeMs
-		timings.DecodeMs += tr.Timings.DecodeMs
-		timings.TotalMs += tr.Timings.TotalMs
+		timings.MelMs += tr.MelMs
+		timings.EncodeMs += tr.EncodeMs
+		timings.DecodeMs += tr.DecodeMs
+		timings.TotalMs += tr.TotalMs
 	}
 
 	c.mu.Lock()
@@ -432,7 +432,7 @@ func (c *sessionCore) drainLive(st *liveStepState) (bool, error) {
 		if c.acceptsHints {
 			runHints = job.Hints
 		}
-		tr, err := c.transcriber.transcribe(c.workerCtx, st.audioBuf, &RunOptions{
+		tr, err := c.transcriber.transcribe(c.workerCtx, st.audioBuf, &TranscribeOptions{
 			Hints:    runHints,
 			Language: job.Language,
 		})
@@ -441,20 +441,20 @@ func (c *sessionCore) drainLive(st *liveStepState) (bool, error) {
 				return true, nil
 			}
 			if !job.FinalPhrase {
-				_ = c.live.Accept(nil, "", 0, c.transcriber.backend())
+				_ = c.live.Accept(nil, "", 0, c.transcriber.route())
 				continue
 			}
 			return true, err
 		}
 
 		text := tr.Text
-		if err := c.live.Accept(&text, tr.Language, tr.Timings.TotalMs, c.transcriber.backend()); err != nil {
+		if err := c.live.Accept(&text, tr.Language, tr.TotalMs, tr.Route); err != nil {
 			return true, err
 		}
-		st.timings.MelMs += tr.Timings.MelMs
-		st.timings.EncodeMs += tr.Timings.EncodeMs
-		st.timings.DecodeMs += tr.Timings.DecodeMs
-		st.timings.TotalMs += tr.Timings.TotalMs
+		st.timings.MelMs += tr.MelMs
+		st.timings.EncodeMs += tr.EncodeMs
+		st.timings.DecodeMs += tr.DecodeMs
+		st.timings.TotalMs += tr.TotalMs
 		if job.FinalPhrase {
 			st.pieces++
 		}

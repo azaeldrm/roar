@@ -213,23 +213,13 @@ Stream<Int16List> decodePcm16Stream(Stream<List<int>> bytes) async* {
 /// a real [RoarEngine] or a fast fake transcriber in concurrency tests.
 @visibleForTesting
 abstract interface class DictationTranscriber {
-  /// Encoder backend used for chunker `minMs` defaulting.
-  RoarBackend get backend;
+  Route get route;
 
-  /// Transcribes one piece (at most 30 s).
-  Future<Transcript> transcribe(
+  Future<TranscribeResult> transcribe(
     Float32List samples, {
     String? hints,
     String? language,
-    RoarCancelToken? cancelToken,
-  });
-
-  /// Transcribes audio of any length.
-  Future<Transcript> transcribeLong(
-    Float32List samples, {
-    bool strict = false,
-    String? hints,
-    String? language,
+    bool? strict,
     RoarCancelToken? cancelToken,
   });
 
@@ -250,33 +240,20 @@ final class _EngineTranscriber implements DictationTranscriber {
   final RoarEngine _engine;
 
   @override
-  RoarBackend get backend => _engine.backend;
+  Route get route => _engine.route;
 
   @override
-  Future<Transcript> transcribe(
+  Future<TranscribeResult> transcribe(
     Float32List samples, {
     String? hints,
     String? language,
+    bool? strict,
     RoarCancelToken? cancelToken,
   }) => _engine.transcribe(
     samples,
     hints: hints,
     language: language,
-    cancelToken: cancelToken,
-  );
-
-  @override
-  Future<Transcript> transcribeLong(
-    Float32List samples, {
-    bool strict = false,
-    String? hints,
-    String? language,
-    RoarCancelToken? cancelToken,
-  }) => _engine.transcribeLong(
-    samples,
     strict: strict,
-    hints: hints,
-    language: language,
     cancelToken: cancelToken,
   );
 
@@ -413,7 +390,7 @@ final class DictationSession {
     final effectiveMinMs =
         minMs ??
         chunkerParams?.minMs ??
-        (transcriber.backend == RoarBackend.cpu ? 30000 : 12000);
+        (transcriber.route == Route.cpu ? 30000 : 12000);
 
     final effectiveParams = RoarChunkerParams(
       rate: chunkerParams?.rate,

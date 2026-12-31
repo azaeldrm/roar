@@ -17,23 +17,7 @@ import 'utf8_utils.dart';
 
 part 'engine/worker.dart';
 
-/// Asynchronous speech-to-text engine backed by a dedicated long-lived worker
-/// [Isolate].
-///
-/// The worker isolate owns the native `roar_engine` and `roar_canceller`
-/// handles and runs blocking C transcription calls off the calling isolate so
-/// UI timers and event loops remain responsive.
-///
-/// - Audio is sent across isolates with [TransferableTypedData].
-/// - Queued jobs run strictly in FIFO order; cancelling a queued job completes
-///   immediately without ever entering C.
-/// - Cancelling the currently running job invokes `roar_cancel` directly from
-///   the calling isolate on the shared native canceller address.
-/// - [dispose] cancels any in-flight job, waits for the worker to finish it,
-///   then frees the engine and canceller. Calling [dispose] multiple times is
-///   safe.
-/// - If the worker isolate dies unexpectedly, all pending futures complete
-///   with a [StateError].
+/// Asynchronous speech-to-text engine implementing the Draft 7 shared engine contract.
 final class RoarEngine {
   RoarEngine._({
     required RoarLibrary library,
@@ -45,9 +29,8 @@ final class RoarEngine {
     required StreamSubscription<Object?> responseSub,
     required StreamSubscription<Object?> exitSub,
     required StreamSubscription<Object?> errorSub,
-    required int cancellerAddress,
-    required this.backend,
-    required this.decoderBackend,
+    required int engineAddress,
+    required this.modelInfo,
     this.storedModel,
   }) : _library = library,
        _isolate = isolate,
@@ -58,47 +41,61 @@ final class RoarEngine {
        _responseSub = responseSub,
        _exitSub = exitSub,
        _errorSub = errorSub,
-       _cancellerAddress = cancellerAddress;
+       _engineAddress = engineAddress;
 
-  /// Loads a [StoredModel] returned by [ModelStore.ensureModel] on a dedicated
-  /// worker isolate, attaching its `strict` and `hints` flags to the engine so
-  /// [transcribeFile] and [DictationSession] inherit them automatically.
   static Future<RoarEngine> openModel(
     StoredModel model, {
     RoarLibrary? library,
-    RoarBackend backend = RoarBackend.auto,
-    int threads = 4,
-    RoarBackend decoderBackend = RoarBackend.auto,
+    Route route = Route.auto,
+    int threads = 0,
+    bool lowPriority = true,
+    int npuWaitMs = 250,
     String? dspLibDir,
     String? pipelineCacheDir,
-    bool lowPriority = false,
+    bool disableVulkan = false,
   }) {
     return _loadInternal(
-      RoarEngineOptions.forModel(
+      RoarOptions.forModel(
         model,
-        backend: backend,
+        route: route,
         threads: threads,
-        decoderBackend: decoderBackend,
+        lowPriority: lowPriority,
+        npuWaitMs: npuWaitMs,
         dspLibDir: dspLibDir,
         pipelineCacheDir: pipelineCacheDir,
-        lowPriority: lowPriority,
+        disableVulkan: disableVulkan,
       ),
       library: library,
       storedModel: model,
     );
   }
 
-  /// Loads a Roar model on a dedicated worker isolate.
-  ///
-  /// Uses [library] if provided, or opens one via [RoarLibrary.open].
-  /// Rejects interior NUL bytes in [options] strings before spawning.
   static Future<RoarEngine> load(
-    RoarEngineOptions options, {
+    RoarOptions options, {
     RoarLibrary? library,
   }) => _loadInternal(options, library: library);
 
+  static void verifyModel(String modelPath, {RoarLibrary? library}) {
+    final lib = library ?? RoarLibrary.open();
+    lib.verifyModel(modelPath);
+  }
+
+  static bool isSupported(
+    Route route, {
+    String? dspLibDir,
+    RoarLibrary? library,
+  }) {
+    final lib = library ?? RoarLibrary.open();
+    return lib.isSupported(route, dspLibDir: dspLibDir);
+  }
+
+  static int nextJob({RoarLibrary? library}) {
+    final lib = library ?? RoarLibrary.open();
+    return lib.nextJob();
+  }
+
   static Future<RoarEngine> _loadInternal(
-    RoarEngineOptions options, {
+    RoarOptions options, {
     RoarLibrary? library,
     StoredModel? storedModel,
   }) async {
@@ -158,12 +155,14 @@ final class RoarEngine {
         _WorkerInit(
           libraryPath: lib.libraryPath,
           modelPath: options.modelPath,
-          backendCode: options.backend.code,
+          routeCode: options.route.code,
           threads: options.threads,
-          decoderBackendCode: options.decoderBackend.code,
+          lowPriority: options.lowPriority,
+          npuWaitMs: options.npuWaitMs,
           dspLibDir: options.dspLibDir,
           pipelineCacheDir: options.pipelineCacheDir,
-          lowPriority: options.lowPriority,
+          strict: options.strict,
+          disableVulkan: options.disableVulkan,
           replyPort: responsePort.sendPort,
         ),
         onExit: exitPort.sendPort,
@@ -187,11 +186,11 @@ final class RoarEngine {
 
     if (reply is _InitFailure) {
       await cleanupPorts();
-      final status = RoarStatus.fromCode(reply.statusCode);
-      if (status == RoarStatus.cancelled) {
+      final kind = ErrorKind.fromCode(reply.statusCode);
+      if (kind == ErrorKind.cancelled) {
         throw RoarCancelledException(reply.detail);
       }
-      throw RoarException(status, reply.detail);
+      throw RoarException(kind, reply.detail);
     }
 
     final success = reply as _InitSuccess;
@@ -205,9 +204,8 @@ final class RoarEngine {
       responseSub: responseSub,
       exitSub: exitSub,
       errorSub: errorSub,
-      cancellerAddress: success.cancellerAddress,
-      backend: RoarBackend.fromCode(success.backendCode),
-      decoderBackend: RoarBackend.fromCode(success.decoderBackendCode),
+      engineAddress: success.engineAddress,
+      modelInfo: success.modelInfo,
       storedModel: storedModel,
     );
     liveEngine = engine;
@@ -224,64 +222,109 @@ final class RoarEngine {
   final StreamSubscription<Object?> _exitSub;
   final StreamSubscription<Object?> _errorSub;
 
-  /// Native library opened for this engine.
   RoarLibrary get library => _library;
-
-  /// Actual encoder backend loaded by Roar (`roar_engine_backend`).
-  final RoarBackend backend;
-
-  /// Actual decoder backend loaded by Roar (`roar_engine_decoder_backend`).
-  final RoarBackend decoderBackend;
-
-  /// Optional [StoredModel] this engine was opened with via [RoarEngine.openModel].
+  final RoarModelInfo modelInfo;
   final StoredModel? storedModel;
 
-  int _cancellerAddress;
-  int _nextJobId = 1;
+  int _engineAddress;
   bool _disposed = false;
   bool _disposeSent = false;
   bool _workerDead = false;
   Completer<void>? _disposeCompleter;
+  HardwareListener? _hardwareListener;
 
   _PendingTask? _activeJob;
   final Queue<_PendingTask> _queue = Queue<_PendingTask>();
 
-  /// Whether [dispose] has been called or the worker has terminated.
   bool get isDisposed => _disposed;
 
-  /// Transcribes a single audio piece (at most 30 seconds /
-  /// [roarMaxPieceSamples] samples at 16 kHz mono).
-  ///
-  /// Passing more than 30 seconds of audio silently loses speech; use
-  /// [transcribeLong] for longer recordings.
-  Future<Transcript> transcribe(
-    Float32List samples, {
-    String? hints,
-    String? language,
-    RoarCancelToken? cancelToken,
-  }) {
-    return _enqueue(
-      samples: samples,
-      isLong: false,
-      strict: false,
-      hints: hints,
-      language: language,
-      cancelToken: cancelToken,
+  Route get route {
+    final addr = _engineAddress;
+    if (addr == 0) {
+      return Route.cpu;
+    }
+    return Route.fromCode(
+      _library.bindings.engineRoute(
+        Pointer<RoarEngineOpaque>.fromAddress(addr),
+      ),
     );
   }
 
-  /// Transcribes an audio recording of any length by splitting and merging
-  /// pieces (`roar_transcribe_long`).
-  Future<Transcript> transcribeLong(
+  bool get isHardwareYielded {
+    final addr = _engineAddress;
+    if (addr == 0) {
+      return false;
+    }
+    return _library.bindings.isHardwareYielded(
+          Pointer<RoarEngineOpaque>.fromAddress(addr),
+        ) !=
+        0;
+  }
+
+  void cancel([int job = currentJob]) {
+    final addr = _engineAddress;
+    if (addr != 0) {
+      _library.bindings.cancel(
+        Pointer<RoarEngineOpaque>.fromAddress(addr),
+        job,
+      );
+    }
+  }
+
+  bool yieldHardware({int timeoutMs = 1000}) {
+    final addr = _engineAddress;
+    if (addr == 0) {
+      throw RoarException(ErrorKind.invalidUse, 'engine is disposed');
+    }
+    final status = _library.bindings.yieldHardware(
+      Pointer<RoarEngineOpaque>.fromAddress(addr),
+      timeoutMs,
+    );
+    if (status == 0) {
+      return true;
+    }
+    if (status == ErrorKind.timeout.code) {
+      return false;
+    }
+    throw RoarException(
+      ErrorKind.fromCode(status),
+      _library.lastError(),
+    );
+  }
+
+  void resumeHardware() {
+    final addr = _engineAddress;
+    if (addr == 0) {
+      throw RoarException(ErrorKind.invalidUse, 'engine is disposed');
+    }
+    final status = _library.bindings.resumeHardware(
+      Pointer<RoarEngineOpaque>.fromAddress(addr),
+    );
+    if (status != 0) {
+      throw RoarException(
+        ErrorKind.fromCode(status),
+        _library.lastError(),
+      );
+    }
+  }
+
+  set hardwareListener(HardwareListener? listener) {
+    _hardwareListener = listener;
+  }
+
+  HardwareListener? get hardwareListener => _hardwareListener;
+
+  Future<TranscribeResult> transcribe(
     Float32List samples, {
-    bool strict = false,
+    int? job,
     String? hints,
     String? language,
+    bool? strict,
     RoarCancelToken? cancelToken,
   }) {
     return _enqueue(
       samples: samples,
-      isLong: true,
+      jobId: job ?? _library.nextJob(),
       strict: strict,
       hints: hints,
       language: language,
@@ -289,17 +332,7 @@ final class RoarEngine {
     );
   }
 
-  /// Reads a 16 kHz mono WAV file at [wavPath] and transcribes it.
-  ///
-  /// Audio up to 30 seconds ([roarMaxPieceSamples] samples) uses single-piece
-  /// [transcribe]; longer audio uses [transcribeLong].
-  ///
-  /// Speech-detection strictness and hint support come from [storedModel],
-  /// [model], [modelId] (looked up in the C catalog), or [RoarEngine.storedModel]
-  /// (when loaded with [RoarEngine.openModel]). For custom models, set [strict]
-  /// (defaults to `false`) and [acceptsHints] (defaults to `true`). Hints are
-  /// omitted automatically for models that do not take them.
-  Future<Transcript> transcribeFile(
+  Future<TranscribeResult> transcribeFile(
     String wavPath, {
     StoredModel? storedModel,
     RoarModelInfo? model,
@@ -308,10 +341,11 @@ final class RoarEngine {
     bool? acceptsHints,
     String? hints,
     String? language,
+    int? job,
     RoarCancelToken? cancelToken,
   }) async {
     if (_disposed) {
-      throw StateError('RoarEngine has been disposed');
+      throw RoarException(ErrorKind.invalidUse, 'RoarEngine has been disposed');
     }
     assertNoInteriorNul(wavPath, 'wavPath');
     if (modelId != null) {
@@ -328,33 +362,26 @@ final class RoarEngine {
         model ?? (modelId != null ? _library.findModel(modelId) : null);
     final effectiveStored = storedModel ?? this.storedModel;
     final effectiveStrict =
-        strict ?? resolvedModel?.strict ?? effectiveStored?.strict ?? false;
+        strict ?? resolvedModel?.strict ?? effectiveStored?.strict ?? modelInfo.strict;
     final effectiveAcceptsHints =
-        acceptsHints ?? resolvedModel?.hints ?? effectiveStored?.hints ?? true;
+        acceptsHints ?? resolvedModel?.hints ?? effectiveStored?.hints ?? modelInfo.hints;
 
     if (cancelToken != null && cancelToken.isCancelled) {
-      throw const RoarCancelledException('cancelled before start');
+      throw RoarCancelledException('cancelled before start');
     }
 
     final bytes = await File(wavPath).readAsBytes();
     if (cancelToken != null && cancelToken.isCancelled) {
-      throw const RoarCancelledException('cancelled before start');
+      throw RoarCancelledException('cancelled before start');
     }
 
     final samples = _library.readWav(bytes);
     final effectiveHints = (effectiveAcceptsHints && hints != null)
         ? hints
         : null;
-    if (samples.length <= roarMaxPieceSamples) {
-      return transcribe(
-        samples,
-        hints: effectiveHints,
-        language: language,
-        cancelToken: cancelToken,
-      );
-    }
-    return transcribeLong(
+    return transcribe(
       samples,
+      job: job,
       strict: effectiveStrict,
       hints: effectiveHints,
       language: language,
@@ -362,16 +389,16 @@ final class RoarEngine {
     );
   }
 
-  Future<Transcript> _enqueue({
+  Future<TranscribeResult> _enqueue({
     required Float32List samples,
-    required bool isLong,
-    required bool strict,
+    required int jobId,
+    required bool? strict,
     required String? hints,
     required String? language,
     required RoarCancelToken? cancelToken,
   }) async {
     if (_disposed) {
-      throw StateError('RoarEngine has been disposed');
+      throw RoarException(ErrorKind.invalidUse, 'RoarEngine has been disposed');
     }
     if (hints != null) {
       assertNoInteriorNul(hints, 'hints');
@@ -380,19 +407,15 @@ final class RoarEngine {
       assertNoInteriorNul(language, 'language');
     }
     if (cancelToken != null && cancelToken.isCancelled) {
-      throw const RoarCancelledException('cancelled before start');
+      throw RoarCancelledException('cancelled before start');
     }
 
-    final jobId = _nextJobId++;
-    // Snapshot the caller's audio immediately at enqueue so reusing/mutating
-    // the Float32List while this job is queued cannot alter what C transcribes.
     final transferableAudio = samples.isEmpty
         ? null
         : TransferableTypedData.fromList([samples]);
-    final completer = Completer<Transcript>();
-    final job = _PendingTranscribeTask(
+    final completer = Completer<TranscribeResult>();
+    final task = _PendingTranscribeTask(
       jobId: jobId,
-      isLong: isLong,
       strict: strict,
       transferableAudio: transferableAudio,
       sampleCount: samples.length,
@@ -404,38 +427,37 @@ final class RoarEngine {
 
     if (cancelToken != null) {
       void onCancel() {
-        _onJobCancelRequested(job);
+        _onJobCancelRequested(task);
       }
 
-      job.cancelListener = onCancel;
+      task.cancelListener = onCancel;
       cancelToken.addListener(onCancel);
     }
 
     if (_activeJob == null) {
-      _dispatch(job);
+      _dispatch(task);
     } else {
-      _queue.addLast(job);
+      _queue.addLast(task);
     }
 
     return completer.future;
   }
 
-  /// Runs one `roar_live` step on the worker isolate against [liveAddress].
   @internal
   Future<RoarLiveStepResult> runLiveStep({
     required int liveAddress,
     RoarCancelToken? cancelToken,
   }) async {
     if (_disposed) {
-      throw StateError('RoarEngine has been disposed');
+      throw RoarException(ErrorKind.invalidUse, 'RoarEngine has been disposed');
     }
     if (cancelToken != null && cancelToken.isCancelled) {
-      throw const RoarCancelledException('cancelled before start');
+      throw RoarCancelledException('cancelled before start');
     }
 
-    final jobId = _nextJobId++;
+    final jobId = _library.nextJob();
     final completer = Completer<RoarLiveStepResult>();
-    final job = _PendingLiveStepTask(
+    final task = _PendingLiveStepTask(
       jobId: jobId,
       liveAddress: liveAddress,
       cancelToken: cancelToken,
@@ -444,27 +466,22 @@ final class RoarEngine {
 
     if (cancelToken != null) {
       void onCancel() {
-        _onJobCancelRequested(job);
+        _onJobCancelRequested(task);
       }
 
-      job.cancelListener = onCancel;
+      task.cancelListener = onCancel;
       cancelToken.addListener(onCancel);
     }
 
     if (_activeJob == null) {
-      _dispatch(job);
+      _dispatch(task);
     } else {
-      _queue.addLast(job);
+      _queue.addLast(task);
     }
 
     return completer.future;
   }
 
-  /// Transfers ownership of a native `roar_live` handle to the worker isolate
-  /// so it is freed only after any queued/in-flight step finishes.
-  ///
-  /// Returns `false` if the worker is already disposed or dead, in which case
-  /// the caller must free [liveAddress] itself.
   @internal
   bool releaseLive(int liveAddress) {
     if (_disposeSent || _workerDead) {
@@ -479,22 +496,12 @@ final class RoarEngine {
       return;
     }
     if (identical(_activeJob, job)) {
-      _cancelActiveNative(job.jobId);
+      cancel(job.jobId);
       return;
     }
     if (_queue.remove(job)) {
       job.detachCancelListener();
-      job.completeError(const RoarCancelledException('cancelled while queued'));
-    }
-  }
-
-  void _cancelActiveNative(int jobId) {
-    final addr = _cancellerAddress;
-    if (addr != 0) {
-      _library.bindings.cancel(
-        Pointer<RoarCancellerOpaque>.fromAddress(addr),
-        jobId,
-      );
+      job.completeError(RoarCancelledException('cancelled while queued'));
     }
   }
 
@@ -505,7 +512,6 @@ final class RoarEngine {
         _workerPort.send(
           _RunJobCmd(
             jobId: job.jobId,
-            isLong: job.isLong,
             strict: job.strict,
             transferableAudio: job.transferableAudio,
             sampleCount: job.sampleCount,
@@ -527,25 +533,37 @@ final class RoarEngine {
       if (job is _PendingTranscribeTask) {
         job.detachCancelListener();
         if (!job.completer.isCompleted) {
-          final status = RoarStatus.fromCode(message.statusCode);
-          if (status == RoarStatus.ok) {
+          if (message.statusCode == 0) {
             job.completer.complete(
-              Transcript(
-                text: message.text ?? '',
+              TranscribeResult(
+                job: message.jobId,
+                route: Route.fromCode(message.routeCode),
+                fellBack: message.fellBack,
+                fallbackReason: message.fallbackReasonCode == 0
+                    ? null
+                    : HardwareReason.fromCode(message.fallbackReasonCode),
+                hardwareWaitMs: message.hardwareWaitMs,
+                firstOutputMs: message.firstOutputMs,
+                totalMs: message.totalMs,
+                stopped: message.stopped,
+                text: message.text,
                 language: message.language,
-                detail: message.detail,
-                timings: RoarTimings(
-                  melMs: message.melMs,
-                  encodeMs: message.encodeMs,
-                  decodeMs: message.decodeMs,
-                  totalMs: message.totalMs,
-                ),
+                routeDetail: message.routeDetail,
+                audioMs: message.audioMs,
+                melMs: message.melMs,
+                encodeMs: message.encodeMs,
+                decodeMs: message.decodeMs,
               ),
             );
-          } else if (status == RoarStatus.cancelled) {
+          } else if (message.statusCode == ErrorKind.cancelled.code) {
             job.completer.completeError(RoarCancelledException(message.detail));
           } else {
-            job.completer.completeError(RoarException(status, message.detail));
+            job.completer.completeError(
+              RoarException(
+                ErrorKind.fromCode(message.statusCode),
+                message.detail,
+              ),
+            );
           }
         }
       }
@@ -553,8 +571,7 @@ final class RoarEngine {
       if (_disposed) {
         _sendDisposeToWorker();
       } else if (_queue.isNotEmpty) {
-        final next = _queue.removeFirst();
-        _dispatch(next);
+        _dispatch(_queue.removeFirst());
       }
       return;
     }
@@ -565,11 +582,10 @@ final class RoarEngine {
       if (job is _PendingLiveStepTask) {
         job.detachCancelListener();
         if (!job.completer.isCompleted) {
-          final status = RoarStatus.fromCode(message.statusCode);
-          if (status == RoarStatus.ok) {
+          if (message.statusCode == 0) {
             job.completer.complete(
               RoarLiveStepResult(
-                status: status,
+                statusCode: 0,
                 detail: message.detail,
                 committed: message.committed,
                 partial: message.partial,
@@ -586,10 +602,15 @@ final class RoarEngine {
                 ),
               ),
             );
-          } else if (status == RoarStatus.cancelled) {
+          } else if (message.statusCode == ErrorKind.cancelled.code) {
             job.completer.completeError(RoarCancelledException(message.detail));
           } else {
-            job.completer.completeError(RoarException(status, message.detail));
+            job.completer.completeError(
+              RoarException(
+                ErrorKind.fromCode(message.statusCode),
+                message.detail,
+              ),
+            );
           }
         }
       }
@@ -597,8 +618,7 @@ final class RoarEngine {
       if (_disposed) {
         _sendDisposeToWorker();
       } else if (_queue.isNotEmpty) {
-        final next = _queue.removeFirst();
-        _dispatch(next);
+        _dispatch(_queue.removeFirst());
       }
       return;
     }
@@ -608,11 +628,6 @@ final class RoarEngine {
     }
   }
 
-  /// Cancels any active or queued jobs, waits for the worker to finish any
-  /// in-flight C call, frees the native engine and canceller, and stops the
-  /// worker isolate.
-  ///
-  /// Safe to call multiple times.
   Future<void> dispose() {
     if (_disposeCompleter != null) {
       return _disposeCompleter!.future;
@@ -621,14 +636,11 @@ final class RoarEngine {
     final completer = Completer<void>();
     _disposeCompleter = completer;
 
-    // Immediately cancel all queued jobs so they never enter C.
     while (_queue.isNotEmpty) {
       final job = _queue.removeFirst();
       job.detachCancelListener();
       if (!job.isCompleted) {
-        job.completeError(
-          const RoarCancelledException('engine disposed while queued'),
-        );
+        job.completeError(RoarCancelledException('engine disposed while queued'));
       }
     }
 
@@ -637,10 +649,8 @@ final class RoarEngine {
       return completer.future;
     }
 
-    final active = _activeJob;
-    if (active != null) {
-      // Cancel in-flight C call; _onWorkerMessage will send _DisposeCmd once it returns.
-      _cancelActiveNative(active.jobId);
+    if (_activeJob != null) {
+      cancel(currentJob);
     } else {
       _sendDisposeToWorker();
     }
@@ -652,8 +662,7 @@ final class RoarEngine {
       return;
     }
     _disposeSent = true;
-    // Clear canceller address BEFORE telling the worker to free it.
-    _cancellerAddress = 0;
+    _engineAddress = 0;
     _workerPort.send(const _DisposeCmd());
   }
 
@@ -663,7 +672,7 @@ final class RoarEngine {
     }
     _workerDead = true;
     _disposed = true;
-    _cancellerAddress = 0;
+    _engineAddress = 0;
 
     final active = _activeJob;
     _activeJob = null;
@@ -686,7 +695,8 @@ final class RoarEngine {
   }
 
   void _finishDisposal() {
-    _cancellerAddress = 0;
+    _engineAddress = 0;
+    _hardwareListener = null;
     unawaited(_responseSub.cancel());
     unawaited(_errorSub.cancel());
     unawaited(_exitSub.cancel());
@@ -699,18 +709,16 @@ final class RoarEngine {
     }
   }
 
-  /// Force-kills the worker isolate to test abnormal termination recovery.
   @visibleForTesting
   void killWorkerForTesting() {
     _isolate.kill(priority: Isolate.immediate);
   }
 }
 
-/// Outcome of one `roar_live` step run on [RoarEngine]'s worker isolate.
 @internal
 final class RoarLiveStepResult {
   const RoarLiveStepResult({
-    required this.status,
+    required this.statusCode,
     required this.detail,
     required this.committed,
     required this.partial,
@@ -722,8 +730,8 @@ final class RoarLiveStepResult {
     required this.timings,
   });
 
-  final RoarStatus status;
-  final String? detail;
+  final int statusCode;
+  final String detail;
   final String committed;
   final String partial;
   final String? language;
@@ -734,35 +742,25 @@ final class RoarLiveStepResult {
   final RoarTimings timings;
 }
 
-/// One-call helper that loads a temporary [RoarEngine] for [storedModel] or
-/// [modelPath], transcribes the 16 kHz mono WAV file at [wavPath], and disposes
-/// the engine.
-///
-/// Provide either [storedModel] (preferred, from [ModelStore.ensureModel], so
-/// `strict` and `hints` match the file automatically) or [modelPath] (with
-/// optional [model] / [modelId] or custom [strict] / [acceptsHints]).
-///
-/// Audio up to 30 seconds uses single-piece transcription; longer recordings use
-/// long-form splitting and merging. For transcribing multiple files, load one
-/// [RoarEngine] (via [RoarEngine.openModel] or [RoarEngine.load]) and call
-/// [RoarEngine.transcribeFile] to avoid reloading the model each time.
-Future<Transcript> transcribeFile(
+Future<TranscribeResult> transcribeFile(
   String wavPath, {
   String? modelPath,
   StoredModel? storedModel,
   RoarLibrary? library,
   RoarModelInfo? model,
   String? modelId,
-  RoarBackend backend = RoarBackend.auto,
-  int threads = 4,
-  RoarBackend decoderBackend = RoarBackend.auto,
+  Route route = Route.auto,
+  int threads = 0,
+  bool lowPriority = true,
+  int npuWaitMs = 250,
   String? dspLibDir,
   String? pipelineCacheDir,
-  bool lowPriority = false,
+  bool disableVulkan = false,
   bool? strict,
   bool? acceptsHints,
   String? hints,
   String? language,
+  int? job,
   RoarCancelToken? cancelToken,
 }) async {
   final resolvedPath = storedModel?.path ?? modelPath;
@@ -770,28 +768,31 @@ Future<Transcript> transcribeFile(
     throw ArgumentError('Provide either storedModel or a non-empty modelPath');
   }
   if (cancelToken != null && cancelToken.isCancelled) {
-    throw const RoarCancelledException('cancelled before start');
+    throw RoarCancelledException('cancelled before start');
   }
   final engine = storedModel != null
       ? await RoarEngine.openModel(
           storedModel,
           library: library,
-          backend: backend,
+          route: route,
           threads: threads,
-          decoderBackend: decoderBackend,
+          lowPriority: lowPriority,
+          npuWaitMs: npuWaitMs,
           dspLibDir: dspLibDir,
           pipelineCacheDir: pipelineCacheDir,
-          lowPriority: lowPriority,
+          disableVulkan: disableVulkan,
         )
       : await RoarEngine.load(
-          RoarEngineOptions(
+          RoarOptions(
             modelPath: resolvedPath,
-            backend: backend,
+            route: route,
             threads: threads,
-            decoderBackend: decoderBackend,
+            lowPriority: lowPriority,
+            npuWaitMs: npuWaitMs,
             dspLibDir: dspLibDir,
             pipelineCacheDir: pipelineCacheDir,
-            lowPriority: lowPriority,
+            strict: strict,
+            disableVulkan: disableVulkan,
           ),
           library: library,
         );
@@ -805,6 +806,7 @@ Future<Transcript> transcribeFile(
       acceptsHints: acceptsHints,
       hints: hints,
       language: language,
+      job: job,
       cancelToken: cancelToken,
     );
   } finally {

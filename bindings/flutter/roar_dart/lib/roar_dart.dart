@@ -1,5 +1,5 @@
 /// Pure Dart FFI bindings, async worker-isolate engine, streaming dictation,
-/// model store, and prompt hints for Roar on-device speech-to-text.
+/// model store, and prompt hints for Roar on-device speech-to-text (Draft 7, ABI-1).
 library;
 
 export 'src/chunker.dart' show RoarChunker;
@@ -26,13 +26,16 @@ export 'src/model_store.dart'
 export 'src/pieces.dart' show RoarPieces;
 export 'src/types.dart'
     show
-        RoarBackend,
+        ErrorKind,
+        HardwareEvent,
+        HardwareEventType,
+        HardwareListener,
+        HardwareReason,
         RoarBlock,
         RoarCancelToken,
         RoarCancelledException,
         RoarChunkerParams,
         RoarCutReason,
-        RoarEngineOptions,
         RoarException,
         RoarFinish,
         RoarFinishKind,
@@ -40,13 +43,16 @@ export 'src/types.dart'
         RoarLogLevel,
         RoarModelInfo,
         RoarMutedException,
+        RoarOptions,
         RoarPiece,
         RoarSilentException,
         RoarSpan,
         RoarSplitPiece,
-        RoarStatus,
         RoarTimings,
-        Transcript,
+        Route,
+        TranscribeListener,
+        TranscribeResult,
+        currentJob,
         roarAbiVersion,
         roarMaxPieceSamples,
         roarMinPieceSamples,

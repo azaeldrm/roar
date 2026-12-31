@@ -13,25 +13,11 @@ import 'types.dart';
 import 'utf8_utils.dart';
 
 /// Entry point for the Roar native library (`libroar`).
-///
-/// Opens the dynamic library, verifies that its C ABI version matches
-/// [roarAbiVersion], and exposes synchronous wrappers for the model catalog,
-/// WAV I/O, live chunking, offline splitting, text merging, thread sizing,
-/// PCM conversion, and logging.
 final class RoarLibrary {
   RoarLibrary._(this.libraryPath, this.bindings)
     : _chunkerFinalizer = NativeFinalizer(bindings.chunkerFreePtr.cast()),
       _piecesFinalizer = NativeFinalizer(bindings.piecesFreePtr.cast());
 
-  /// Opens the Roar shared library and verifies ABI compatibility.
-  ///
-  /// Lookup order:
-  /// 1. Explicit [path], when non-null and non-empty.
-  /// 2. `ROAR_LIB_DIR` environment variable + platform library name.
-  /// 3. Platform default library name (`libroar.so`, `libroar.dylib`, or `roar.dll`).
-  ///
-  /// Throws [UnsupportedError] if `roar_abi_version()` does not equal
-  /// [roarAbiVersion].
   factory RoarLibrary.open({String? path, Map<String, String>? environment}) {
     final resolved = resolveLibraryPath(path: path, environment: environment);
     final dylib = DynamicLibrary.open(resolved);
@@ -46,8 +32,6 @@ final class RoarLibrary {
     return RoarLibrary._(resolved, bindings);
   }
 
-  /// Resolves the library path or name that [RoarLibrary.open] will pass to
-  /// [DynamicLibrary.open].
   static String resolveLibraryPath({
     String? path,
     Map<String, String>? environment,
@@ -70,7 +54,6 @@ final class RoarLibrary {
     return defaultName;
   }
 
-  /// Returns the default shared library filename for the current platform.
   static String defaultLibraryName() {
     if (Platform.isWindows) {
       return 'roar.dll';
@@ -81,49 +64,62 @@ final class RoarLibrary {
     return 'libroar.so';
   }
 
-  /// Resolved library path or name passed to [DynamicLibrary.open].
   final String libraryPath;
-
-  /// Low-level C ABI bindings.
   final RoarBindings bindings;
 
   final NativeFinalizer _chunkerFinalizer;
   final NativeFinalizer _piecesFinalizer;
 
-  /// Returns the library's C ABI version (`roar_abi_version`).
   int get abiVersion => bindings.abiVersion();
 
-  /// Returns the C status name for [status] (`roar_status_name`).
-  String statusName(RoarStatus status) => statusNameFromCode(status.code);
+  int nextJob() => bindings.nextJob();
 
-  /// Returns the C status name for raw status code [code] (`roar_status_name`).
-  String statusNameFromCode(int code) {
-    final ptr = bindings.statusName(code);
-    return ptr == nullptr ? 'unknown' : ptr.toDartString();
+  String lastError() {
+    final ptr = bindings.lastError();
+    return ptr == nullptr ? '' : ptr.toDartString();
   }
 
-  /// Installs a process-global log callback, or disables logging when `null`.
-  ///
-  /// Passing a non-null [callback] requires the native C log shim built by
-  /// `hook/build.dart`. Passing `null` works even without the shim.
+  String statusName(int code) {
+    final ptr = bindings.statusName(code);
+    return ptr == nullptr ? 'UNKNOWN' : ptr.toDartString();
+  }
+
+  void verifyModel(String modelPath) {
+    final pathPtr = toNativeUtf8Checked(modelPath, 'modelPath');
+    try {
+      final status = bindings.verifyModel(pathPtr);
+      if (status != 0) {
+        throw RoarException(ErrorKind.fromCode(status), lastError());
+      }
+    } finally {
+      malloc.free(pathPtr);
+    }
+  }
+
+  bool isSupported(Route route, {String? dspLibDir}) {
+    final dspPtr = toNullableNativeUtf8Checked(dspLibDir, 'dspLibDir');
+    try {
+      return bindings.isSupported(route.code, dspPtr) != 0;
+    } finally {
+      if (dspPtr != nullptr) {
+        malloc.free(dspPtr);
+      }
+    }
+  }
+
   void setLogCallback(RoarLogCallback? callback) {
     RoarLogBridge.setCallback(bindings, callback);
   }
 
-  /// Number of models in Roar's built-in catalog (`roar_model_count`).
   int get modelCount => bindings.modelCount();
 
-  /// Returns the catalog entry at [index] (`roar_model_at`).
   RoarModelInfo modelAt(int index) {
     final infoPtr = calloc<RoarModelInfoNative>();
     try {
-      bindings.modelInfoInitSized(infoPtr, sizeOf<RoarModelInfoNative>());
+      bindings.modelInfoInit(infoPtr, sizeOf<RoarModelInfoNative>());
       final status = bindings.modelAt(index, infoPtr);
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(
-          RoarStatus.fromCode(status),
-          'roar_model_at($index)',
-        );
+      if (status != 0) {
+        throw RoarException(ErrorKind.fromCode(status), lastError());
       }
       return _readModelInfo(infoPtr.ref);
     } finally {
@@ -131,21 +127,14 @@ final class RoarLibrary {
     }
   }
 
-  /// Finds a catalog entry by [id] (`roar_model_find`).
-  ///
-  /// Throws [RoarException] with [RoarStatus.invalidArg] if [id] is unknown or
-  /// contains interior NUL bytes.
   RoarModelInfo findModel(String id) {
     final idPtr = toNativeUtf8Checked(id, 'id');
     final infoPtr = calloc<RoarModelInfoNative>();
     try {
-      bindings.modelInfoInitSized(infoPtr, sizeOf<RoarModelInfoNative>());
+      bindings.modelInfoInit(infoPtr, sizeOf<RoarModelInfoNative>());
       final status = bindings.modelFind(idPtr, infoPtr);
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(
-          RoarStatus.fromCode(status),
-          'unknown model id: $id',
-        );
+      if (status != 0) {
+        throw RoarException(ErrorKind.fromCode(status), lastError());
       }
       return _readModelInfo(infoPtr.ref);
     } finally {
@@ -154,16 +143,11 @@ final class RoarLibrary {
     }
   }
 
-  /// Returns all catalog entries in `models.json` order.
   List<RoarModelInfo> get models {
     final count = modelCount;
     return [for (var i = 0; i < count; i++) modelAt(i)];
   }
 
-  /// Returns the number of mono 16 kHz samples in a WAV file (`roar_wav_samples`).
-  ///
-  /// Throws [RoarException] with [RoarStatus.format] and Roar's error message
-  /// if [bytes] is not a valid 16 kHz mono WAV.
   int wavSampleCount(Uint8List bytes) {
     final bytesPtr = bytes.isEmpty
         ? nullptr
@@ -185,7 +169,7 @@ final class RoarLibrary {
           allowMalformed: true,
         );
         throw RoarException(
-          RoarStatus.format,
+          ErrorKind.input,
           (detail != null && detail.isNotEmpty) ? detail : 'invalid WAV',
         );
       }
@@ -198,11 +182,6 @@ final class RoarLibrary {
     }
   }
 
-  /// Reads a 16 kHz mono WAV (16-bit PCM or 32-bit float) into float samples
-  /// (`roar_wav_read`).
-  ///
-  /// Throws [RoarException] with [RoarStatus.format] and Roar's error message
-  /// if [bytes] cannot be parsed.
   Float32List readWav(Uint8List bytes) {
     final bytesPtr = bytes.isEmpty
         ? nullptr
@@ -225,7 +204,7 @@ final class RoarLibrary {
           allowMalformed: true,
         );
         throw RoarException(
-          RoarStatus.format,
+          ErrorKind.input,
           (detail != null && detail.isNotEmpty) ? detail : 'invalid WAV',
         );
       }
@@ -241,14 +220,14 @@ final class RoarLibrary {
         errPtr.cast(),
         256,
       );
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         final detail = fromNullableNativeUtf8(
           errPtr.cast(),
           allowMalformed: true,
         );
         throw RoarException(
-          RoarStatus.fromCode(status),
-          (detail != null && detail.isNotEmpty) ? detail : 'roar_wav_read',
+          ErrorKind.fromCode(status),
+          (detail != null && detail.isNotEmpty) ? detail : lastError(),
         );
       }
       return Float32List.fromList(outPtr.asTypedList(count));
@@ -263,26 +242,20 @@ final class RoarLibrary {
     }
   }
 
-  /// Returns the byte length of a 16-bit PCM WAV holding [sampleCount] samples
-  /// (`roar_wav_size_pcm16`). Returns `0` if it would exceed WAV's 4 GB limit.
   int wavSizePcm16(int sampleCount) {
     if (sampleCount < 0) {
-      throw const RoarException(
-        RoarStatus.invalidArg,
+      throw RoarException(
+        ErrorKind.invalidUse,
         'sampleCount must be non-negative',
       );
     }
     return bindings.wavSizePcm16(sampleCount);
   }
 
-  /// Encodes mono 16 kHz float [samples] into a 16-bit PCM WAV (`roar_wav_write_pcm16`).
   Uint8List writeWavPcm16(Float32List samples) {
     final byteCount = bindings.wavSizePcm16(samples.length);
     if (byteCount == 0) {
-      throw const RoarException(
-        RoarStatus.invalidArg,
-        'WAV size exceeds 4 GB limit',
-      );
+      throw RoarException(ErrorKind.invalidUse, 'WAV size exceeds 4 GB limit');
     }
     final samplesPtr = samples.isEmpty
         ? nullptr
@@ -298,11 +271,8 @@ final class RoarLibrary {
         outPtr,
         byteCount,
       );
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(
-          RoarStatus.fromCode(status),
-          'roar_wav_write_pcm16',
-        );
+      if (status != 0) {
+        throw RoarException(ErrorKind.fromCode(status), lastError());
       }
       return Uint8List.fromList(outPtr.asTypedList(byteCount));
     } finally {
@@ -313,12 +283,10 @@ final class RoarLibrary {
     }
   }
 
-  /// Creates a live [RoarChunker] owning its native PCM16 buffer.
   RoarChunker createChunker({RoarChunkerParams? params}) {
     return RoarChunker.create(bindings, _chunkerFinalizer, params: params);
   }
 
-  /// Splits a finished recording into pieces of at most 30 seconds (`roar_split`).
   RoarPieces split(Float32List samples, {bool strict = false}) {
     return RoarPieces.split(
       bindings,
@@ -328,15 +296,8 @@ final class RoarLibrary {
     );
   }
 
-  /// Returns the float sample count for `[start, end)`, padded to at least
-  /// [roarMinPieceSamples] (`roar_piece_samples`).
   int pieceSamples(int start, int end) => bindings.pieceSamples(start, end);
 
-  /// Converts `pcm[start, end)` to normalized floats (`[-1, 1]`) and pads with
-  /// trailing zeros up to [capacity] (`roar_pcm16_to_float`).
-  ///
-  /// When [capacity] is omitted, uses `pieceSamples(start, end)`, which pads
-  /// short pieces up to [roarMinPieceSamples].
   Float32List pcm16ToFloat(
     Int16List pcm, {
     int start = 0,
@@ -346,14 +307,14 @@ final class RoarLibrary {
     final sliceEnd = end ?? pcm.length;
     if (start < 0 || sliceEnd < start || sliceEnd > pcm.length) {
       throw RoarException(
-        RoarStatus.invalidArg,
+        ErrorKind.invalidUse,
         'slice [$start, $sliceEnd) out of bounds for ${pcm.length} samples',
       );
     }
     final outLen = capacity ?? bindings.pieceSamples(start, sliceEnd);
     if (outLen < 0) {
-      throw const RoarException(
-        RoarStatus.invalidArg,
+      throw RoarException(
+        ErrorKind.invalidUse,
         'capacity must be non-negative',
       );
     }
@@ -374,8 +335,8 @@ final class RoarLibrary {
         outPtr,
         outLen,
       );
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(RoarStatus.fromCode(status), 'roar_pcm16_to_float');
+      if (status != 0) {
+        throw RoarException(ErrorKind.fromCode(status), lastError());
       }
       if (outLen == 0 || outPtr == nullptr) {
         return Float32List(0);
@@ -391,9 +352,6 @@ final class RoarLibrary {
     }
   }
 
-  /// Merges the transcribed text of two consecutive pieces (`roar_merge_texts`).
-  ///
-  /// Rejects interior NUL bytes in [prev], [next], or [hints].
   String mergeTexts(
     String prev,
     String next, {
@@ -411,7 +369,7 @@ final class RoarLibrary {
         hintsPtr,
       );
       if (mergedPtr == nullptr) {
-        throw const RoarException(RoarStatus.oom, 'roar_merge_texts');
+        throw RoarException(ErrorKind.outOfMemory, 'roar_merge_texts');
       }
       try {
         return fromNativeUtf8(mergedPtr, allowMalformed: true);
@@ -427,8 +385,6 @@ final class RoarLibrary {
     }
   }
 
-  /// Recommends a thread count (`2..6`) from per-core maximum frequencies and
-  /// total core count (`roar_threads_for`).
   int threadsFor({List<int>? maxFreqs, required int cores}) {
     final freqs = maxFreqs;
     final freqsPtr = (freqs == null || freqs.isEmpty)
@@ -451,6 +407,9 @@ RoarModelInfo _readModelInfo(RoarModelInfoNative native) {
   return RoarModelInfo(
     id: fromNullableNativeUtf8(native.id) ?? '',
     name: fromNullableNativeUtf8(native.name) ?? '',
+    family: fromNullableNativeUtf8(native.family) ?? '',
+    license: fromNullableNativeUtf8(native.license) ?? '',
+    memoryBytes: native.memoryBytes,
     fileName: fromNullableNativeUtf8(native.fileName) ?? '',
     size: native.size,
     sha256: fromNullableNativeUtf8(native.sha256) ?? '',
@@ -459,7 +418,5 @@ RoarModelInfo _readModelInfo(RoarModelInfoNative native) {
     hints: native.hints != 0,
     strict: native.strict != 0,
     npu: native.npu != 0,
-    npuDecoder: RoarBackend.fromCode(native.npuDecoder),
-    gpuBackend: RoarBackend.fromCode(native.gpuBackend),
   );
 }

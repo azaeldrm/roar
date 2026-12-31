@@ -4,15 +4,12 @@ use core::ptr::{self, NonNull};
 use std::fmt;
 use std::sync::Mutex;
 
-use crate::cancel::Canceller;
 use crate::check_abi;
 use crate::chunker::{Finish, FinishKind, Piece};
-use crate::engine::{Backend, Engine};
+use crate::engine::{Engine, Route};
 use crate::error::{opt_cstr_to_string, to_cstring, Error, Result};
 
 /// Builder for custom [`Live`] parameters.
-///
-/// Unspecified fields inherit the native library's defaults from `roar_live_params_init_sized`.
 #[derive(Clone, Default)]
 pub struct LiveOptions {
     first_ms: Option<i32>,
@@ -118,11 +115,6 @@ impl LiveFed {
 
 /// State returned by [`Live::step`] or [`Live::text`].
 ///
-/// `committed + partial`, joined directly with no separator, is the text so far.
-/// `partial` brings its own leading space when one belongs there (it may also start
-/// with `". "`). `committed` only ever grows; `partial` is a guess that may change,
-/// shrink, or become empty.
-///
 /// [`fmt::Debug`] omits spoken text and reports only `committed_len` and `partial_len`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LiveUpdate {
@@ -156,8 +148,7 @@ impl fmt::Debug for LiveUpdate {
 impl LiveUpdate {
     fn from_raw(raw: &roar_sys::roar_live_update) -> Self {
         // SAFETY: `roar_live_step` and `roar_live_text` populate valid NUL-terminated
-        // UTF-8 pointers (or NULL for `language`) that remain valid until the worker's
-        // next call on this `roar_live`, while we hold `worker_mu`.
+        // UTF-8 pointers (or NULL for `language`) valid while `worker_mu` is held.
         unsafe {
             let committed = if raw.committed.is_null() {
                 String::new()
@@ -215,24 +206,14 @@ impl fmt::Debug for LiveJob {
 }
 
 /// Safe wrapper over `roar_live` for incremental speech-to-text while speaking.
-///
-/// One thread may call [`Live::feed_pcm`], [`Live::feed_float`], and [`Live::finish`]
-/// while another calls [`Live::step`], [`Live::next`], [`Live::audio`],
-/// [`Live::audio_into`], [`Live::accept`], and [`Live::text`]. Two separate mutexes
-/// enforce this rule so feeding never waits for a transcription.
-///
-/// Calling [`Live::close`] (or dropping the handle) requires unique ownership (`&mut self`),
-/// ensuring neither thread is using the native handle when `roar_live_free` runs.
 pub struct Live {
     ptr: Option<NonNull<roar_sys::roar_live>>,
     feed_mu: Mutex<()>,
     worker_mu: Mutex<()>,
 }
 
-// SAFETY: `roar.h` explicitly allows one thread to call `roar_live_feed` / `roar_live_finish`
-// while another calls the worker functions (`step`, `next`, `audio`, `accept`, `text`).
-// `feed_mu` serializes all feeding/finish calls and `worker_mu` serializes all worker calls,
-// while `close(&mut self)` / `Drop` require exclusive access.
+// SAFETY: `roar.h` allows one feeding thread and one worker thread concurrently;
+// `feed_mu` and `worker_mu` serialize each side, and `close(&mut self)` requires unique access.
 unsafe impl Send for Live {}
 unsafe impl Sync for Live {}
 
@@ -265,9 +246,9 @@ impl Live {
         let c_lang = options.language.as_deref().map(to_cstring).transpose()?;
 
         let mut params = MaybeUninit::<roar_sys::roar_live_params>::uninit();
-        // SAFETY: `roar_live_params_init_sized` initializes every field of `roar_live_params`.
+        // SAFETY: `roar_live_params_init` initializes every field of `roar_live_params`.
         let mut params = unsafe {
-            roar_sys::roar_live_params_init_sized(
+            roar_sys::roar_live_params_init(
                 params.as_mut_ptr(),
                 size_of::<roar_sys::roar_live_params>(),
             );
@@ -297,7 +278,7 @@ impl Live {
         // SAFETY: `params` is initialized and any CString pointers outlive `roar_live_create`.
         let raw = unsafe { roar_sys::roar_live_create(&params) };
         let ptr = NonNull::new(raw)
-            .ok_or_else(|| Error::invalid_arg("invalid live parameters or allocation failed"))?;
+            .ok_or_else(|| Error::invalid_use("invalid live parameters or allocation failed"))?;
         Ok(Self {
             ptr: Some(ptr),
             feed_mu: Mutex::new(()),
@@ -322,7 +303,7 @@ impl Live {
     fn raw_ptr(&self) -> Result<*mut roar_sys::roar_live> {
         self.ptr
             .map(NonNull::as_ptr)
-            .ok_or_else(|| Error::closed("live handle is closed"))
+            .ok_or_else(|| Error::invalid_use("live handle is closed"))
     }
 
     /// Appends 16 kHz mono `i16` PCM samples of any length. Never waits for a transcription.
@@ -332,7 +313,10 @@ impl Live {
         let mut raw_fed = MaybeUninit::<roar_sys::roar_live_fed>::uninit();
         // SAFETY: `roar_live_fed_init` initializes `raw_fed` and sets `struct_size`.
         let mut raw_fed = unsafe {
-            roar_sys::roar_live_fed_init(raw_fed.as_mut_ptr());
+            roar_sys::roar_live_fed_init(
+                raw_fed.as_mut_ptr(),
+                size_of::<roar_sys::roar_live_fed>(),
+            );
             raw_fed.assume_init()
         };
         let data = if samples.is_empty() {
@@ -343,7 +327,7 @@ impl Live {
         // SAFETY: `ptr` is valid, `feed_mu` serializes feeding, and `data` has `samples.len()` items.
         let status = unsafe { roar_sys::roar_live_feed(ptr, data, samples.len(), &mut raw_fed) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(LiveFed::from_raw(raw_fed))
     }
@@ -355,7 +339,10 @@ impl Live {
         let mut raw_fed = MaybeUninit::<roar_sys::roar_live_fed>::uninit();
         // SAFETY: `roar_live_fed_init` initializes `raw_fed` and sets `struct_size`.
         let mut raw_fed = unsafe {
-            roar_sys::roar_live_fed_init(raw_fed.as_mut_ptr());
+            roar_sys::roar_live_fed_init(
+                raw_fed.as_mut_ptr(),
+                size_of::<roar_sys::roar_live_fed>(),
+            );
             raw_fed.assume_init()
         };
         let data = if samples.is_empty() {
@@ -367,14 +354,12 @@ impl Live {
         let status =
             unsafe { roar_sys::roar_live_feed_float(ptr, data, samples.len(), &mut raw_fed) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(LiveFed::from_raw(raw_fed))
     }
 
-    /// Marks the end of input audio. If `hints` is `Some`, it replaces earlier hints for what
-    /// remains; `None` keeps them. Keep stepping until `update.done` is `true`, even when
-    /// `kind` is [`FinishKind::Silent`]. `start`, `end`, and `tail` are unused for `Live`.
+    /// Marks the end of input audio.
     pub fn finish(&self, hints: Option<&str>) -> Result<Finish> {
         let _guard = self.feed_mu.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = self.raw_ptr()?;
@@ -384,13 +369,13 @@ impl Live {
         let mut raw_finish = MaybeUninit::<roar_sys::roar_finish>::uninit();
         // SAFETY: `roar_finish_init` initializes `raw_finish` and sets `struct_size`.
         let mut raw_finish = unsafe {
-            roar_sys::roar_finish_init(raw_finish.as_mut_ptr());
+            roar_sys::roar_finish_init(raw_finish.as_mut_ptr(), size_of::<roar_sys::roar_finish>());
             raw_finish.assume_init()
         };
         // SAFETY: `ptr` is valid, `feed_mu` serializes finish, and `hints_ptr` outlives the call.
         let status = unsafe { roar_sys::roar_live_finish(ptr, hints_ptr, &mut raw_finish) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(Finish {
             kind: match raw_finish.kind {
@@ -412,49 +397,41 @@ impl Live {
 
     /// Transcribes the next due job on `engine`, if any, and returns the latest [`LiveUpdate`].
     ///
-    /// A failed guess is skipped; a failed or cancelled final phrase returns its error while
-    /// staying due. When `canceller` is `Some`, `job` must be non-zero.
-    pub fn step(
-        &self,
-        engine: &mut Engine,
-        canceller: Option<&Canceller>,
-        job: i64,
-    ) -> Result<LiveUpdate> {
-        if canceller.is_some() && job == 0 {
-            return Err(Error::invalid_arg(
-                "Live::step with a canceller requires a non-zero job id",
-            ));
-        }
+    /// Pass `job` from [`next_job()`](crate::next_job) to enable cancellation via
+    /// [`Engine::cancel`], or `0` to let the engine allocate a job ID.
+    pub fn step(&self, engine: &Engine, job: i64) -> Result<LiveUpdate> {
         let _guard = self.worker_mu.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = self.raw_ptr()?;
-        let eng_ptr = engine.raw_ptr()?;
-        let canc_ptr = canceller.map_or(ptr::null_mut(), Canceller::as_raw);
-
         let mut raw_update = MaybeUninit::<roar_sys::roar_live_update>::uninit();
         // SAFETY: `roar_live_update_init` initializes `raw_update` and sets `struct_size`.
         let mut raw_update = unsafe {
-            roar_sys::roar_live_update_init(raw_update.as_mut_ptr());
+            roar_sys::roar_live_update_init(
+                raw_update.as_mut_ptr(),
+                size_of::<roar_sys::roar_live_update>(),
+            );
             raw_update.assume_init()
         };
-        // SAFETY: `ptr` and `eng_ptr` are valid, `worker_mu` serializes worker calls,
-        // `&mut Engine` guarantees exclusive engine access, and `canc_ptr` outlives the call.
-        let status =
-            unsafe { roar_sys::roar_live_step(ptr, eng_ptr, canc_ptr, job, &mut raw_update) };
-        if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
-        }
-        Ok(LiveUpdate::from_raw(&raw_update))
+        engine.with_raw_ptr(|eng_ptr| {
+            // SAFETY: `ptr` and `eng_ptr` are valid and `worker_mu` serializes worker calls.
+            let status = unsafe { roar_sys::roar_live_step(ptr, eng_ptr, job, &mut raw_update) };
+            if status != roar_sys::ROAR_OK {
+                return Err(Error::from_status(status));
+            }
+            Ok(LiveUpdate::from_raw(&raw_update))
+        })
     }
 
-    /// Returns the next pending job, if any. A job not answered via [`Live::accept`] is dropped
-    /// if it was a guess, and offered again if it was a final phrase.
+    /// Returns the next pending job, if any.
     pub fn next(&self) -> Result<Option<LiveJob>> {
         let _guard = self.worker_mu.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = self.raw_ptr()?;
         let mut raw_job = MaybeUninit::<roar_sys::roar_live_job>::uninit();
         // SAFETY: `roar_live_job_init` initializes `raw_job` and sets `struct_size`.
         let mut raw_job = unsafe {
-            roar_sys::roar_live_job_init(raw_job.as_mut_ptr());
+            roar_sys::roar_live_job_init(
+                raw_job.as_mut_ptr(),
+                size_of::<roar_sys::roar_live_job>(),
+            );
             raw_job.assume_init()
         };
         // SAFETY: `ptr` is valid and `worker_mu` serializes worker calls.
@@ -480,12 +457,12 @@ impl Live {
         let _guard = self.worker_mu.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = self.raw_ptr()?;
         if out.is_empty() {
-            return Err(Error::invalid_arg("output buffer must not be empty"));
+            return Err(Error::invalid_use("output buffer must not be empty"));
         }
         // SAFETY: `ptr` is valid, `worker_mu` serializes worker calls, and `out` is writable.
         let status = unsafe { roar_sys::roar_live_audio(ptr, out.as_mut_ptr(), out.len()) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(())
     }
@@ -498,15 +475,12 @@ impl Live {
     }
 
     /// Records the outcome of the current job returned by [`Live::next`].
-    ///
-    /// Pass `text: None` when transcription failed. `ms` is the duration in milliseconds and
-    /// `backend` is the encoder backend that ran the job.
     pub fn accept(
         &self,
         text: Option<&str>,
         language: Option<&str>,
         ms: f64,
-        backend: Backend,
+        route: Route,
     ) -> Result<()> {
         let _guard = self.worker_mu.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = self.raw_ptr()?;
@@ -516,9 +490,9 @@ impl Live {
         let lang_ptr = c_lang.as_ref().map_or(ptr::null(), |c| c.as_ptr());
         // SAFETY: `ptr` is valid, `worker_mu` serializes worker calls, and C strings outlive the call.
         let status =
-            unsafe { roar_sys::roar_live_accept(ptr, text_ptr, lang_ptr, ms, backend.to_raw()) };
+            unsafe { roar_sys::roar_live_accept(ptr, text_ptr, lang_ptr, ms, route.to_raw()) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(())
     }
@@ -530,13 +504,16 @@ impl Live {
         let mut raw_update = MaybeUninit::<roar_sys::roar_live_update>::uninit();
         // SAFETY: `roar_live_update_init` initializes `raw_update` and sets `struct_size`.
         let mut raw_update = unsafe {
-            roar_sys::roar_live_update_init(raw_update.as_mut_ptr());
+            roar_sys::roar_live_update_init(
+                raw_update.as_mut_ptr(),
+                size_of::<roar_sys::roar_live_update>(),
+            );
             raw_update.assume_init()
         };
         // SAFETY: `ptr` is valid and `worker_mu` serializes worker calls.
         let status = unsafe { roar_sys::roar_live_text(ptr, &mut raw_update) };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
         Ok(LiveUpdate::from_raw(&raw_update))
     }

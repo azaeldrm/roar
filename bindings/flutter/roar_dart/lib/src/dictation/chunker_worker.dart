@@ -108,7 +108,7 @@ void _chunkerWorkerMain(_ChunkerInit init) {
       ),
     );
   } on RoarException catch (e) {
-    init.replyPort.send(_ChunkerErrorMsg(e.status.code, e.detail));
+    init.replyPort.send(_ChunkerErrorMsg(e.kind.code, e.detail));
     return;
   }
 
@@ -266,10 +266,10 @@ void _chunkerWorkerMain(_ChunkerInit init) {
         shutdown();
       }
     } on RoarException catch (e) {
-      init.replyPort.send(_ChunkerErrorMsg(e.status.code, e.detail));
+      init.replyPort.send(_ChunkerErrorMsg(e.kind.code, e.detail));
       shutdown();
     } catch (e) {
-      init.replyPort.send(_ChunkerErrorMsg(RoarStatus.failed.code, '$e'));
+      init.replyPort.send(_ChunkerErrorMsg(ErrorKind.internal.code, '$e'));
       shutdown();
     }
   });

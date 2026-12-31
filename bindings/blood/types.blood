@@ -1,8 +1,11 @@
-/// Public types, constants, and errors for the `roar` speech-to-text connector.
+/// Public types, constants, and errors for the `roar` speech-to-text connector (Draft 7, ABI 1).
 namespace roar
 
 /// C ABI revision this connector targets (`ROAR_ABI_VERSION`).
-pub const ABI_VERSION: i32 = 2i32
+pub const ABI_VERSION: i32 = 1i32
+
+/// Sentinel job id meaning "auto-allocate via `roar_next_job()`" (or "no job" in hardware events).
+pub const CURRENT_JOB: i64 = 0i64
 
 /// Required audio sample rate in Hz (`ROAR_SAMPLE_RATE`).
 pub const SAMPLE_RATE: i32 = 16000i32
@@ -18,54 +21,103 @@ pub const DEFAULT_LOG_CAPACITY: u64 = 1024u64
 
 /// Raw status codes from `roar.h` (`roar_status`).
 pub const STATUS_OK: i32 = 0i32
-pub const STATUS_INVALID_ARG: i32 = 1i32
-pub const STATUS_OOM: i32 = 2i32
-pub const STATUS_LOAD: i32 = 3i32
-pub const STATUS_BACKEND: i32 = 4i32
-pub const STATUS_CANCELLED: i32 = 5i32
-pub const STATUS_FAILED: i32 = 6i32
-pub const STATUS_FORMAT: i32 = 7i32
+pub const STATUS_INVALID_USE: i32 = 1i32
+pub const STATUS_OUT_OF_MEMORY: i32 = 2i32
+pub const STATUS_MODEL_INVALID: i32 = 3i32
+pub const STATUS_HARDWARE_FAILED: i32 = 4i32
+pub const STATUS_NPU_BUSY: i32 = 5i32
+pub const STATUS_ENGINE_BUSY: i32 = 6i32
+pub const STATUS_CANCELLED: i32 = 7i32
+pub const STATUS_TIMEOUT: i32 = 8i32
+pub const STATUS_INPUT: i32 = 9i32
+pub const STATUS_INPUT_TOO_LONG: i32 = 10i32
+pub const STATUS_PERMISSION: i32 = 11i32
+pub const STATUS_INTERNAL: i32 = 12i32
 
-/// Execution backend (`roar_backend`).
-///
-/// `Backend.OpenCl` (value `3`) is deprecated: OpenCL was removed from Roar,
-/// so loading an engine with it fails with `Error.Backend`. Use `Backend.Vulkan`
-/// instead.
+/// Hardware execution route (`roar_route`).
 @derive(Copy, std.Eq, std.Hash, std.Show)
-pub enum Backend {
-    Cpu,
-    Gpu,
-    Hexagon,
-    /// Deprecated: OpenCL was removed from Roar; loading fails with `Error.Backend`.
-    /// Use `Backend.Vulkan` instead.
-    OpenCl,
-    Vulkan,
+pub enum Route {
     Auto,
+    Npu,
+    Gpu,
+    Cpu,
     Unknown { code: i32 },
 }
 
-pub fn Backend.from_i32(code: i32) -> Backend {
+pub fn Route.from_i32(code: i32) -> Route {
     match code {
-        0i32 => .Cpu,
-        1i32 => .Gpu,
-        2i32 => .Hexagon,
-        3i32 => .OpenCl,
-        4i32 => .Vulkan,
-        5i32 => .Auto,
+        0i32 => .Auto,
+        1i32 => .Npu,
+        2i32 => .Gpu,
+        3i32 => .Cpu,
         _ => .Unknown { code },
     }
 }
 
-pub fn Backend.to_i32(b: Backend) -> i32 {
-    match b {
-        .Cpu => 0i32,
-        .Gpu => 1i32,
-        .Hexagon => 2i32,
-        .OpenCl => 3i32,
-        .Vulkan => 4i32,
-        .Auto => 5i32,
+pub fn Route.to_i32(r: Route) -> i32 {
+    match r {
+        .Auto => 0i32,
+        .Npu => 1i32,
+        .Gpu => 2i32,
+        .Cpu => 3i32,
         .Unknown { code } => code,
     }
+}
+
+/// Hardware lifecycle event kind (`roar_hardware_event_type`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum HardwareEventType {
+    Yielded,
+    Resumed,
+    Waiting,
+    FellBack,
+    Returned,
+    NpuDropped,
+    Unknown { code: i32 },
+}
+
+pub fn HardwareEventType.from_i32(code: i32) -> HardwareEventType {
+    match code {
+        0i32 => .Yielded,
+        1i32 => .Resumed,
+        2i32 => .Waiting,
+        3i32 => .FellBack,
+        4i32 => .Returned,
+        5i32 => .NpuDropped,
+        _ => .Unknown { code },
+    }
+}
+
+/// Reason attached to a hardware event or fallback (`roar_hardware_reason`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum HardwareReason {
+    None,
+    NpuBusy,
+    NpuFailed,
+    NotSupported,
+    AppRequest,
+    Unknown { code: i32 },
+}
+
+pub fn HardwareReason.from_i32(code: i32) -> HardwareReason {
+    match code {
+        0i32 => .None,
+        1i32 => .NpuBusy,
+        2i32 => .NpuFailed,
+        3i32 => .NotSupported,
+        4i32 => .AppRequest,
+        _ => .Unknown { code },
+    }
+}
+
+/// Hardware event emitted by the engine (`roar_hardware_event`).
+@derive(Copy, std.Eq, std.Show)
+pub struct HardwareEvent {
+    pub event_type: HardwareEventType,
+    pub route: Route,
+    pub reason: HardwareReason,
+    pub job: i64,
+    pub waited_ms: f64,
 }
 
 /// Why a live chunker cut a piece (`roar_cut_reason`).
@@ -138,18 +190,24 @@ pub struct LogEntry {
 
 /// Recoverable errors returned by `roar` operations.
 ///
-/// Error details never contain spoken words; they hold only Roar status names,
-/// WAV format diagnostics, I/O or checksum verification details, or argument/ABI
-/// validation context.
+/// The 12 Draft 7 status codes map directly onto `InvalidUse` .. `Internal`.
+/// Error details never contain spoken words; they hold only Roar `roar_last_error()`
+/// details, status names, WAV format diagnostics, I/O or checksum verification details,
+/// or argument/ABI validation context.
 @derive(std.Eq, std.Show)
 pub enum Error {
-    InvalidArg { detail: str },
+    InvalidUse { detail: str },
     OutOfMemory { detail: str },
-    Load { detail: str },
-    Backend { detail: str },
+    ModelInvalid { detail: str },
+    HardwareFailed { detail: str },
+    NpuBusy { detail: str },
+    EngineBusy { detail: str },
     Cancelled { detail: str },
-    Failed { detail: str },
-    Format { detail: str },
+    Timeout { detail: str },
+    Input { detail: str },
+    InputTooLong { detail: str },
+    Permission { detail: str },
+    Internal { detail: str },
     InteriorNul,
     InvalidUtf8 { at: u64 },
     AbiMismatch { expected: i32, actual: i32 },
@@ -169,11 +227,22 @@ pub enum Error {
     ChecksumMismatch { expected: str, actual: str },
 }
 
+/// True for errors that callers may retry (`NpuBusy`, `EngineBusy`, `Timeout`).
+pub fn Error.retryable(e: Error) -> bool {
+    match e {
+        .NpuBusy { .. } | .EngineBusy { .. } | .Timeout { .. } => true,
+        _ => false,
+    }
+}
+
 /// One entry from Roar's compiled model catalog (`roar_model_info`).
 @derive(std.Eq, std.Show)
 pub struct ModelInfo {
     pub id: str,
     pub name: str,
+    pub family: str,
+    pub license: str,
+    pub memory_bytes: u64,
     pub file_name: str,
     pub size: u64,
     pub sha256: str,
@@ -182,8 +251,6 @@ pub struct ModelInfo {
     pub hints: bool,
     pub strict: bool,
     pub npu: bool,
-    pub npu_decoder: Backend,
-    pub gpu_backend: Backend,
 }
 
 /// One chunk boundary `[start, end)` in 16 kHz samples (`roar_piece`).
@@ -318,11 +385,6 @@ pub struct LiveJob {
 
 /// Live text update emitted by [[DictationEvents.on_live_text]] when `DictationConfig.live` is `true`.
 ///
-/// `committed + partial`, joined exactly as they are, is the text so far. `committed` only
-/// ever grows during a dictation. `partial` is a guess that may change, shrink, or become empty,
-/// and brings its own leading space when one belongs there (it may also start with `". "`).
-/// At the end, `committed` equals the final result's text and `partial` is `""`.
-///
 /// Privacy invariant: `std.Show` prints only byte lengths and flags, never spoken words.
 @derive(std.Eq)
 pub struct LiveText {
@@ -353,31 +415,36 @@ impl std.Show for LiveText {
     }
 }
 
-/// Parameters for loading a transcription [[Engine]] (`roar_engine_params`).
+/// Parameters for loading a transcription [[Engine]] (`roar_options`).
 ///
-/// `threads` should be in `1..=8` (the C core silently raises `0` to `1`).
+/// `threads: 0` lets the engine pick.
+/// `strict: -1` uses auto from the model/catalog; `0` is false; `1` is true.
 @derive(std.Eq, std.Show)
 pub struct EngineConfig {
     pub model_path: str,
-    pub backend: Backend = .Cpu,
-    pub threads: i32 = 4i32,
-    pub decoder_backend: Backend = .Cpu,
+    pub route: Route = .Auto,
+    pub threads: i32 = 0i32,
+    pub low_priority: bool = true,
+    pub npu_wait_ms: i32 = 250i32,
     pub dsp_lib_dir: Option<str> = .None,
     pub pipeline_cache_dir: Option<str> = .None,
-    pub low_priority: bool = false,
+    pub strict: i32 = -1i32,
+    pub disable_vulkan: bool = false,
 }
 
-/// Per-call transcription options (`roar_run_params`).
+/// Per-call transcription options (`roar_transcribe_params`).
 ///
 /// `hints` is a `", "`-separated string ordered most important last (use [[Hints]]).
 /// `language` is an optional short BCP-47 code (e.g. `"en"`).
+/// `strict: -1` uses the engine default; `0` is false; `1` is true.
 @derive(std.Eq, std.Show)
 pub struct RunOptions {
     pub hints: Option<str> = .None,
     pub language: Option<str> = .None,
+    pub strict: i32 = -1i32,
 }
 
-/// Breakdown of one transcription run in milliseconds (`roar_timings`).
+/// Breakdown of one transcription run in milliseconds.
 @derive(Copy, std.Eq, std.Show)
 pub struct Timings {
     pub mel_ms: f64,
@@ -386,24 +453,44 @@ pub struct Timings {
     pub total_ms: f64,
 }
 
-/// Result of a primitive transcription run (`roar_result`).
+/// Result of a transcription run (`roar_result`).
 ///
 /// `language` is the language detected by the model, or the explicit language
 /// passed in [[RunOptions]] when the model used it, and `.None` when neither.
 ///
-/// Privacy invariant: `Transcript` intentionally has NO `std.Show` implementation
-/// that exposes spoken words; `std.Show` prints only metadata (byte length,
-/// language presence, detail, timings).
+/// Privacy invariant: `std.Show` prints only metadata (byte length, route,
+/// fallback info, timings), never spoken words.
 @derive(std.Eq)
 pub struct Transcript {
     priv text: str,
     pub language: Option<str>,
-    pub detail: str,
+    pub route_detail: str,
+    pub job: i64,
+    pub route: Route,
+    pub fell_back: bool,
+    pub fallback_reason: HardwareReason,
+    pub hardware_wait_ms: f64,
+    pub first_output_ms: f64,
+    pub stopped: bool,
+    pub audio_ms: i64,
     pub timings: Timings,
 }
 
-pub fn Transcript.new(text: str, language: Option<str>, detail: str, timings: Timings) -> Transcript {
-    Transcript { text: text.clone(), language: language.clone(), detail: detail.clone(), timings }
+pub fn Transcript.new(text: str, language: Option<str>, route_detail: str, timings: Timings) -> Transcript {
+    Transcript {
+        text: text.clone(),
+        language: language.clone(),
+        route_detail: route_detail.clone(),
+        job: 0i64,
+        route: Route.Auto,
+        fell_back: false,
+        fallback_reason: HardwareReason.None,
+        hardware_wait_ms: 0.0,
+        first_output_ms: 0.0,
+        stopped: false,
+        audio_ms: 0i64,
+        timings,
+    }
 }
 
 /// Owned copy of the transcribed text.
@@ -424,7 +511,7 @@ pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() }
 impl std.Show for Transcript {
     fn show(t: Self, mut s: str) {
         let has_lang = if t.language is .Some(_) { "true" } else { "false" }
-        s.push("Transcript { bytes: ${t.text.len()}, has_language: $has_lang, detail: \"${t.detail}\", total_ms: ${t.timings.total_ms} }")
+        s.push("Transcript { bytes: ${t.text.len()}, has_language: $has_lang, route_detail: \"${t.route_detail}\", fell_back: ${t.fell_back}, stopped: ${t.stopped}, total_ms: ${t.timings.total_ms} }")
     }
 }
 
@@ -436,21 +523,16 @@ impl std.Show for Transcript {
 pub const DICTATION_BLOCK_SAMPLES: u64 = 800u64
 
 /// Options for one-call [[transcribe_file]].
-///
-/// When `model_id` is `.Some(id)`, `strict` and `accepts_hints` are read from
-/// Roar's catalog entry (`find_model(id)`), never guessed. When `model_id` is
-/// `.None` (custom GGUF model), `strict` (default `false`) and `accepts_hints`
-/// (default `true`) are used. Hints are never sent to a model that does not
-/// accept them.
 @derive(std.Eq, std.Show)
 pub struct TranscribeFileOptions {
     pub model_id: Option<str> = .None,
-    pub backend: Backend = .Auto,
-    pub threads: i32 = 4i32,
-    pub decoder_backend: Backend = .Auto,
+    pub route: Route = .Auto,
+    pub threads: i32 = 0i32,
+    pub low_priority: bool = true,
+    pub npu_wait_ms: i32 = 250i32,
     pub dsp_lib_dir: Option<str> = .None,
     pub pipeline_cache_dir: Option<str> = .None,
-    pub low_priority: bool = false,
+    pub disable_vulkan: bool = false,
     pub strict: bool = false,
     pub accepts_hints: bool = true,
     pub hints: Option<str> = .None,
@@ -463,7 +545,7 @@ pub struct TranscribeFileOptions {
 ///   compiled catalog entry (`find_model(id)`).
 /// - When `model_id` is `.None` (custom model), `strict` (default `false`) and
 ///   `accepts_hints` (default `true`) apply.
-/// - `min_ms` defaults to `30000` when `Roar.backend() == Backend.Cpu`, otherwise `12000`
+/// - `min_ms` defaults to `30000` when `Roar.route() == Route.Cpu`, otherwise `12000`
 ///   (when `live` is `false`). When `live` is `true`, `None` keeps the core's `2000` ms default.
 /// - `live` opts in to incremental `committed + partial` updates through [[DictationEvents.on_live_text]].
 @derive(std.Eq, std.Show)
@@ -501,12 +583,7 @@ pub enum DictationEvent {
 
 /// Final result of a completed streaming [[Dictation]] session.
 ///
-/// `language` reports the language used (the caller's explicit language, or the
-/// language detected in the first piece that reported one).
-///
-/// Privacy invariant: `std.Show` prints only metadata (byte length, language
-/// presence, audio duration, piece count, wait time after stop, total timings)
-/// and never exposes spoken words.
+/// Privacy invariant: `std.Show` prints only metadata, never spoken words.
 @derive(std.Eq)
 pub struct DictationResult {
     priv text: str,

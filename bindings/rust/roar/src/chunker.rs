@@ -1,4 +1,4 @@
-use core::mem::MaybeUninit;
+use core::mem::{size_of, MaybeUninit};
 use core::ptr::{self, NonNull};
 
 use crate::check_abi;
@@ -174,9 +174,6 @@ impl ChunkerOptions {
 }
 
 /// Live audio chunker that owns its 16-bit PCM recording buffer.
-///
-/// Roar's native chunker indexes back into the full recording buffer across calls, so
-/// `Chunker` owns a `Vec<i16>` internally to guarantee every offset passed to C remains valid.
 pub struct Chunker {
     ptr: Option<NonNull<roar_sys::roar_chunker>>,
     pcm: Vec<i16>,
@@ -214,7 +211,10 @@ impl Chunker {
         let mut params = MaybeUninit::<roar_sys::roar_chunker_params>::uninit();
         // SAFETY: `roar_chunker_params_init` initializes every field of `roar_chunker_params`.
         let mut params = unsafe {
-            roar_sys::roar_chunker_params_init(params.as_mut_ptr());
+            roar_sys::roar_chunker_params_init(
+                params.as_mut_ptr(),
+                size_of::<roar_sys::roar_chunker_params>(),
+            );
             params.assume_init()
         };
         if let Some(v) = options.rate {
@@ -242,7 +242,7 @@ impl Chunker {
         // SAFETY: `params` was initialized via `roar_chunker_params_init`.
         let raw = unsafe { roar_sys::roar_chunker_create(&params) };
         let ptr = NonNull::new(raw)
-            .ok_or_else(|| Error::invalid_arg("invalid chunker parameters or allocation failed"))?;
+            .ok_or_else(|| Error::invalid_use("invalid chunker parameters or allocation failed"))?;
         Ok(Self {
             ptr: Some(ptr),
             pcm: Vec::new(),
@@ -270,7 +270,7 @@ impl Chunker {
     fn raw_ptr(&self) -> Result<*mut roar_sys::roar_chunker> {
         self.ptr
             .map(NonNull::as_ptr)
-            .ok_or_else(|| Error::closed("chunker is closed"))
+            .ok_or_else(|| Error::invalid_use("chunker is closed"))
     }
 
     /// Appends `samples` with a precomputed `rms` in `0.0..=1.0`, returning a [`Piece`] if a cut fires.
@@ -282,13 +282,13 @@ impl Chunker {
         let offset = self.pcm.len();
         let new_len = offset
             .checked_add(samples.len())
-            .ok_or_else(|| Error::invalid_arg("PCM buffer length overflow"))?;
+            .ok_or_else(|| Error::invalid_use("PCM buffer length overflow"))?;
         let offset_i32 =
-            i32::try_from(offset).map_err(|_| Error::invalid_arg("PCM offset exceeds i32::MAX"))?;
+            i32::try_from(offset).map_err(|_| Error::invalid_use("PCM offset exceeds i32::MAX"))?;
         let count_i32 = i32::try_from(samples.len())
-            .map_err(|_| Error::invalid_arg("sample count exceeds i32::MAX"))?;
+            .map_err(|_| Error::invalid_use("sample count exceeds i32::MAX"))?;
         if new_len > i32::MAX as usize {
-            return Err(Error::invalid_arg("total PCM length exceeds i32::MAX"));
+            return Err(Error::invalid_use("total PCM length exceeds i32::MAX"));
         }
 
         self.pcm.extend_from_slice(samples);
@@ -320,20 +320,20 @@ impl Chunker {
         let prev_len = self.pcm.len();
         let new_len = prev_len
             .checked_add(samples.len())
-            .ok_or_else(|| Error::invalid_arg("PCM buffer length overflow"))?;
+            .ok_or_else(|| Error::invalid_use("PCM buffer length overflow"))?;
         let offset_i32 = i32::try_from(prev_len)
-            .map_err(|_| Error::invalid_arg("PCM offset exceeds i32::MAX"))?;
+            .map_err(|_| Error::invalid_use("PCM offset exceeds i32::MAX"))?;
         let count_i32 = i32::try_from(samples.len())
-            .map_err(|_| Error::invalid_arg("sample count exceeds i32::MAX"))?;
+            .map_err(|_| Error::invalid_use("sample count exceeds i32::MAX"))?;
         if new_len > i32::MAX as usize {
-            return Err(Error::invalid_arg("total PCM length exceeds i32::MAX"));
+            return Err(Error::invalid_use("total PCM length exceeds i32::MAX"));
         }
 
         self.pcm.extend_from_slice(samples);
         let mut raw_block = MaybeUninit::<roar_sys::roar_block>::uninit();
         // SAFETY: `roar_block_init` initializes `raw_block` and sets `struct_size`.
         let mut raw_block = unsafe {
-            roar_sys::roar_block_init(raw_block.as_mut_ptr());
+            roar_sys::roar_block_init(raw_block.as_mut_ptr(), size_of::<roar_sys::roar_block>());
             raw_block.assume_init()
         };
 
@@ -350,12 +350,11 @@ impl Chunker {
         };
         if status != roar_sys::ROAR_OK {
             self.pcm.truncate(prev_len);
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
 
         let muted = raw_block.muted != 0;
         if muted {
-            // Muted blocks are not fed into the native chunker, so keep the owned buffer aligned.
             self.pcm.truncate(prev_len);
         }
 
@@ -372,16 +371,12 @@ impl Chunker {
     }
 
     /// Finalizes the recording and reports whether it was silent, a single piece, or streamed.
-    ///
-    /// `strict` requires a sustained stretch of voiced audio before treating the recording as
-    /// speech (match [`ModelInfo::strict`](crate::ModelInfo::strict): `false` for Whisper,
-    /// `true` for Cohere models).
     pub fn finish(&mut self, strict: bool) -> Result<Finish> {
         let ptr = self.raw_ptr()?;
         let mut raw_finish = MaybeUninit::<roar_sys::roar_finish>::uninit();
         // SAFETY: `roar_finish_init` initializes `raw_finish` and sets `struct_size`.
         let mut raw_finish = unsafe {
-            roar_sys::roar_finish_init(raw_finish.as_mut_ptr());
+            roar_sys::roar_finish_init(raw_finish.as_mut_ptr(), size_of::<roar_sys::roar_finish>());
             raw_finish.assume_init()
         };
 
@@ -395,7 +390,7 @@ impl Chunker {
             )
         };
         if status != roar_sys::ROAR_OK {
-            return Err(Error::from_status(status, None));
+            return Err(Error::from_status(status));
         }
 
         Ok(Finish {
@@ -412,8 +407,6 @@ impl Chunker {
     }
 
     /// Returns the speech span `[start, end)` across the recording, or `None` if nothing was recorded.
-    ///
-    /// `strict` enables stricter speech gating matching [`ModelInfo::strict`](crate::ModelInfo::strict).
     pub fn speech_span(&self, strict: bool) -> Result<Option<(usize, usize)>> {
         let ptr = self.raw_ptr()?;
         let mut start = 0_i32;
@@ -464,10 +457,10 @@ impl Drop for Chunker {
 pub fn piece_samples(start: usize, end: usize) -> Result<usize> {
     check_abi()?;
     let start_i32 =
-        i32::try_from(start).map_err(|_| Error::invalid_arg("start exceeds i32::MAX"))?;
-    let end_i32 = i32::try_from(end).map_err(|_| Error::invalid_arg("end exceeds i32::MAX"))?;
+        i32::try_from(start).map_err(|_| Error::invalid_use("start exceeds i32::MAX"))?;
+    let end_i32 = i32::try_from(end).map_err(|_| Error::invalid_use("end exceeds i32::MAX"))?;
     if end_i32 < start_i32 {
-        return Err(Error::invalid_arg("end must be >= start"));
+        return Err(Error::invalid_use("end must be >= start"));
     }
     // SAFETY: `roar_piece_samples` is a pure range-length calculation.
     Ok(unsafe { roar_sys::roar_piece_samples(start_i32, end_i32) })
@@ -486,13 +479,13 @@ pub fn pcm16_to_float(pcm: &[i16], start: usize, end: usize) -> Result<Vec<f32>>
 pub fn pcm16_to_float_into(pcm: &[i16], start: usize, end: usize, out: &mut [f32]) -> Result<()> {
     check_abi()?;
     if start > end || end > pcm.len() {
-        return Err(Error::invalid_arg("PCM slice range out of bounds"));
+        return Err(Error::invalid_use("PCM slice range out of bounds"));
     }
     let start_i32 =
-        i32::try_from(start).map_err(|_| Error::invalid_arg("start exceeds i32::MAX"))?;
-    let end_i32 = i32::try_from(end).map_err(|_| Error::invalid_arg("end exceeds i32::MAX"))?;
+        i32::try_from(start).map_err(|_| Error::invalid_use("start exceeds i32::MAX"))?;
+    let end_i32 = i32::try_from(end).map_err(|_| Error::invalid_use("end exceeds i32::MAX"))?;
     if end - start > out.len() {
-        return Err(Error::invalid_arg("output buffer smaller than piece range"));
+        return Err(Error::invalid_use("output buffer smaller than piece range"));
     }
     // SAFETY: `start..end` is verified in-bounds of `pcm`, and `out` has capacity >= `end - start`.
     let status = unsafe {
@@ -505,7 +498,7 @@ pub fn pcm16_to_float_into(pcm: &[i16], start: usize, end: usize, out: &mut [f32
         )
     };
     if status != roar_sys::ROAR_OK {
-        return Err(Error::from_status(status, None));
+        return Err(Error::from_status(status));
     }
     Ok(())
 }

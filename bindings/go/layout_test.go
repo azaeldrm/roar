@@ -94,13 +94,11 @@ func TestStructLayoutsLP64(t *testing.T) {
 	}
 }
 
-func TestSymbolCoverageAndNoUnsizedInits(t *testing.T) {
+func TestSymbolCoverage(t *testing.T) {
 	required := []string{
 		"roar_abi_version",
 		"roar_block_init",
 		"roar_cancel",
-		"roar_canceller_create",
-		"roar_canceller_free",
 		"roar_chunker_capture",
 		"roar_chunker_create",
 		"roar_chunker_describe",
@@ -109,12 +107,13 @@ func TestSymbolCoverageAndNoUnsizedInits(t *testing.T) {
 		"roar_chunker_free",
 		"roar_chunker_params_init",
 		"roar_chunker_speech_span",
-		"roar_engine_backend",
-		"roar_engine_decoder_backend",
-		"roar_engine_free",
-		"roar_engine_load",
-		"roar_engine_params_init_sized",
+		"roar_engine_route",
 		"roar_finish_init",
+		"roar_get_model_info",
+		"roar_hardware_listener_set",
+		"roar_is_hardware_yielded",
+		"roar_is_supported",
+		"roar_last_error",
 		"roar_live_accept",
 		"roar_live_audio",
 		"roar_live_create",
@@ -125,42 +124,57 @@ func TestSymbolCoverageAndNoUnsizedInits(t *testing.T) {
 		"roar_live_free",
 		"roar_live_job_init",
 		"roar_live_next",
-		"roar_live_params_init_sized",
+		"roar_live_params_init",
 		"roar_live_step",
 		"roar_live_text",
 		"roar_live_update_init",
+		"roar_load",
 		"roar_log_set",
 		"roar_merge_texts",
 		"roar_model_at",
 		"roar_model_count",
 		"roar_model_find",
-		"roar_model_info_init_sized",
+		"roar_model_info_init",
+		"roar_next_job",
+		"roar_options_init",
 		"roar_pcm16_to_float",
 		"roar_piece_samples",
 		"roar_pieces_count",
 		"roar_pieces_free",
 		"roar_pieces_get",
-		"roar_result_detail",
 		"roar_result_free",
-		"roar_result_language",
-		"roar_result_text",
-		"roar_result_timings",
-		"roar_run_params_init",
+		"roar_result_init",
+		"roar_resume",
 		"roar_split",
 		"roar_status_name",
 		"roar_string_free",
 		"roar_threads_for",
 		"roar_transcribe",
-		"roar_transcribe_long",
+		"roar_transcribe_params_init",
+		"roar_unload",
+		"roar_verify_model",
 		"roar_wav_read",
 		"roar_wav_samples",
 		"roar_wav_size_pcm16",
 		"roar_wav_write_pcm16",
+		"roar_yield",
 	}
 	forbidden := []string{
-		"roar_engine_params_init",
-		"roar_live_params_init",
-		"roar_model_info_init",
+		"roar_canceller_create",
+		"roar_canceller_free",
+		"roar_engine_load",
+		"roar_engine_free",
+		"roar_engine_backend",
+		"roar_engine_decoder_backend",
+		"roar_engine_params_init_sized",
+		"roar_live_params_init_sized",
+		"roar_model_info_init_sized",
+		"roar_transcribe_long",
+		"roar_result_text",
+		"roar_result_language",
+		"roar_result_detail",
+		"roar_result_timings",
+		"ROAR_BACKEND_OPENCL",
 	}
 
 	entries, err := os.ReadDir(".")
@@ -190,7 +204,7 @@ func TestSymbolCoverageAndNoUnsizedInits(t *testing.T) {
 	for _, sym := range forbidden {
 		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(sym) + `\b`)
 		if re.MatchString(src) {
-			t.Errorf("forbidden unsized C symbol %s must not be bound", sym)
+			t.Errorf("forbidden removed C symbol %s must not be bound", sym)
 		}
 	}
 }

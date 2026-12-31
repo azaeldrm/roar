@@ -5,24 +5,18 @@
 use std::fs;
 use std::path::Path;
 
-use crate::cancel::Canceller;
 use crate::catalog::ModelInfo;
-use crate::engine::{Engine, RunOptions, Transcript};
+use crate::engine::{next_job, Engine, TranscribeOptions, TranscribeResult};
 use crate::error::{Error, Result};
-use crate::{wav, MAX_PIECE_SAMPLES};
+use crate::wav;
 
 /// Options for [`transcribe_file`] and [`SharedEngine::transcribe_file`](crate::SharedEngine::transcribe_file).
-///
-/// For built-in catalog models, construct with [`FileOptions::for_model`] so `strict` and
-/// `accepts_hints` match the catalog entry. For custom models, [`FileOptions::new`] defaults to
-/// `strict = false` and `accepts_hints = true`.
 #[derive(Debug, Clone)]
 pub struct FileOptions {
     strict: bool,
     accepts_hints: bool,
     hints: Option<String>,
     language: Option<String>,
-    canceller: Option<Canceller>,
     job: i64,
 }
 
@@ -40,8 +34,7 @@ impl FileOptions {
             accepts_hints: true,
             hints: None,
             language: None,
-            canceller: None,
-            job: 0,
+            job: next_job(),
         }
     }
 
@@ -78,9 +71,8 @@ impl FileOptions {
         self
     }
 
-    /// Attaches a [`Canceller`] and non-zero `job` identifier to cancel this call from another thread.
-    pub fn canceller(mut self, canceller: &Canceller, job: i64) -> Self {
-        self.canceller = Some(canceller.clone());
+    /// Overrides the job identifier (`0` lets the engine allocate one).
+    pub fn job(mut self, job: i64) -> Self {
         self.job = job;
         self
     }
@@ -95,8 +87,10 @@ impl FileOptions {
         self.accepts_hints
     }
 
-    pub(crate) fn to_run_options(&self) -> RunOptions {
-        let mut opts = RunOptions::new();
+    pub(crate) fn to_transcribe_options(&self) -> TranscribeOptions {
+        let mut opts = TranscribeOptions::new()
+            .job(self.job)
+            .strict(self.strict);
         if self.accepts_hints {
             if let Some(h) = self.hints.as_deref().filter(|s| !s.is_empty()) {
                 opts = opts.hints(h);
@@ -104,9 +98,6 @@ impl FileOptions {
         }
         if let Some(lang) = normalize_language(self.language.as_deref()) {
             opts = opts.language(lang);
-        }
-        if let Some(c) = &self.canceller {
-            opts = opts.canceller(c, self.job);
         }
         opts
     }
@@ -122,22 +113,14 @@ pub(crate) fn normalize_language(lang: Option<&str>) -> Option<String> {
 }
 
 /// Reads a 16 kHz mono WAV file from `path` and transcribes it with `engine`.
-///
-/// Recordings up to 30 seconds ([`MAX_PIECE_SAMPLES`]) run through [`Engine::transcribe`];
-/// longer recordings run through [`Engine::transcribe_long`] using `options`'s `strict` setting.
-/// Hints are forwarded only when the model accepts hints.
 pub fn transcribe_file(
-    engine: &mut Engine,
+    engine: &Engine,
     path: impl AsRef<Path>,
     options: &FileOptions,
-) -> Result<Transcript> {
+) -> Result<TranscribeResult> {
     let bytes =
-        fs::read(path.as_ref()).map_err(|e| Error::io(format!("failed to read WAV file: {e}")))?;
+        fs::read(path.as_ref()).map_err(|e| Error::internal(format!("failed to read WAV file: {e}")))?;
     let samples = wav::read(&bytes)?;
-    let run_opts = options.to_run_options();
-    if samples.len() <= MAX_PIECE_SAMPLES {
-        engine.transcribe(&samples, &run_opts)
-    } else {
-        engine.transcribe_long(&samples, options.strict, &run_opts)
-    }
+    let opts = options.to_transcribe_options();
+    engine.transcribe(&samples, &opts, None)
 }

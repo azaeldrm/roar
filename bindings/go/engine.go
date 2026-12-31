@@ -3,6 +3,30 @@ package roar
 /*
 #include "roar.h"
 #include <stdlib.h>
+
+extern int32_t roarGoTranscribeTrampoline(char *committed, char *partial, void *user);
+extern void roarGoHardwareTrampoline(roar_hardware_event *event, void *user);
+
+static int32_t roar_go_transcribe_cb(const char *committed, const char *partial, void *user) {
+    return roarGoTranscribeTrampoline((char *)committed, (char *)partial, user);
+}
+
+static void roar_go_hardware_cb(const roar_hardware_event *event, void *user) {
+    roarGoHardwareTrampoline((roar_hardware_event *)event, user);
+}
+
+static void roar_go_set_transcribe_listener(roar_transcribe_params *p, void *user) {
+    p->listener = roar_go_transcribe_cb;
+    p->listener_user = user;
+}
+
+static void roar_go_set_hw_listener(roar_engine *e, void *user) {
+    roar_hardware_listener_set(e, roar_go_hardware_cb, user);
+}
+
+static void roar_go_clear_hw_listener(roar_engine *e) {
+    roar_hardware_listener_set(e, NULL, NULL);
+}
 */
 import "C"
 
@@ -11,9 +35,100 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
+
+// Integer-keyed callback tables so we never pass Go pointers into C memory.
+var (
+	transcribeCbMu   sync.Mutex
+	transcribeCbNext uintptr = 1
+	transcribeCbMap          = map[uintptr]TranscribeListener{}
+
+	hwCbMu   sync.Mutex
+	hwCbNext uintptr = 1
+	hwCbMap          = map[uintptr]HardwareListener{}
+)
+
+func registerTranscribeListener(fn TranscribeListener) uintptr {
+	transcribeCbMu.Lock()
+	defer transcribeCbMu.Unlock()
+	id := transcribeCbNext
+	transcribeCbNext++
+	transcribeCbMap[id] = fn
+	return id
+}
+
+func unregisterTranscribeListener(id uintptr) {
+	transcribeCbMu.Lock()
+	delete(transcribeCbMap, id)
+	transcribeCbMu.Unlock()
+}
+
+func registerHardwareListener(fn HardwareListener) uintptr {
+	hwCbMu.Lock()
+	defer hwCbMu.Unlock()
+	id := hwCbNext
+	hwCbNext++
+	hwCbMap[id] = fn
+	return id
+}
+
+func unregisterHardwareListener(id uintptr) {
+	hwCbMu.Lock()
+	delete(hwCbMap, id)
+	hwCbMu.Unlock()
+}
+
+//export roarGoTranscribeTrampoline
+func roarGoTranscribeTrampoline(committed, partial *C.char, user unsafe.Pointer) C.int32_t {
+	defer func() {
+		_ = recover()
+	}()
+	id := uintptr(user)
+	transcribeCbMu.Lock()
+	fn := transcribeCbMap[id]
+	transcribeCbMu.Unlock()
+	if fn == nil {
+		return 1
+	}
+	var cStr, pStr string
+	if committed != nil {
+		cStr = C.GoString(committed)
+	}
+	if partial != nil {
+		pStr = C.GoString(partial)
+	}
+	if fn(cStr, pStr) {
+		return 1
+	}
+	return 0
+}
+
+//export roarGoHardwareTrampoline
+func roarGoHardwareTrampoline(ev *C.roar_hardware_event, user unsafe.Pointer) {
+	defer func() {
+		_ = recover()
+	}()
+	if ev == nil {
+		return
+	}
+	id := uintptr(user)
+	hwCbMu.Lock()
+	fn := hwCbMap[id]
+	hwCbMu.Unlock()
+	if fn == nil {
+		return
+	}
+	fn(HardwareEvent{
+		Type:     HardwareEventType(ev._type),
+		Route:    Route(ev.route),
+		Reason:   HardwareReason(ev.reason),
+		Job:      int64(ev.job),
+		WaitedMs: float64(ev.waited_ms),
+	})
+}
 
 type engineHandle struct {
 	ptr *C.roar_engine
@@ -21,50 +136,45 @@ type engineHandle struct {
 
 func cleanupEngine(h *engineHandle) {
 	if h.ptr != nil {
-		C.roar_engine_free(h.ptr)
+		C.roar_go_clear_hw_listener(h.ptr)
+		C.roar_unload(h.ptr)
 		h.ptr = nil
 	}
 }
 
-// Engine wraps a loaded Roar transcription model.
+// Engine wraps a loaded Roar speech model (Draft 7 shared engine contract).
 //
-// Calls to Transcribe, TranscribeLong, and TranscribeFile are serialized by an
-// internal context-aware mutex so multiple goroutines may safely share one Engine.
-// Close waits for any in-flight transcription to finish, frees the native
-// engine, and is idempotent. Calls after Close return ErrClosed.
+// Cancel, YieldHardware, ResumeHardware, IsHardwareYielded, Route, and
+// SetHardwareListener are safe from any goroutine. Close cancels any running
+// job, waits for in-flight calls, clears the hardware listener, and frees the
+// native engine.
 type Engine struct {
-	sem            chan struct{}
-	closed         atomic.Bool
-	h              *engineHandle
-	backend        Backend
-	decoderBackend Backend
-	strict         bool
-	acceptsHints   bool
-	cleanup        runtime.Cleanup
+	mu           sync.RWMutex
+	closed       atomic.Bool
+	h            *engineHandle
+	hwID         uintptr
+	hwMu         sync.Mutex
+	strict       bool
+	acceptsHints bool
+	cleanup      runtime.Cleanup
 }
-
-var nextCallJob atomic.Int64
 
 // OpenModel loads a model returned by ModelStore.Ensure or ModelStore.Verify,
 // carrying its Strict and Hints flags onto the Engine automatically.
-//
-// With no opts argument, OpenModel uses BackendAuto and ThreadsFor(nil, runtime.NumCPU()).
-// With one EngineOptions argument, ModelPath defaults to model.Path and zero Threads
-// defaults to ThreadsFor(nil, runtime.NumCPU()).
-func OpenModel(model *StoredModel, opts ...EngineOptions) (*Engine, error) {
+func OpenModel(model *StoredModel, opts ...Options) (*Engine, error) {
 	if model == nil || model.Path == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "open_model", Detail: "model and model path are required"}
+		return nil, newError(ErrorInvalidUse, "open_model", "model and model path are required", nil)
 	}
 	if len(opts) > 1 {
-		return nil, &Error{Status: StatusInvalidArg, Op: "open_model", Detail: "at most one EngineOptions value may be passed"}
+		return nil, newError(ErrorInvalidUse, "open_model", "at most one Options value may be passed", nil)
 	}
-	var o EngineOptions
+	var o Options
 	if len(opts) == 0 {
-		o = EngineOptions{
+		o = Options{
 			Model:     model,
 			ModelPath: model.Path,
-			Backend:   BackendAuto,
-			Threads:   ThreadsFor(nil, runtime.NumCPU()),
+			Route:     RouteAuto,
+			Threads:   0,
 		}
 	} else {
 		o = opts[0]
@@ -72,18 +182,12 @@ func OpenModel(model *StoredModel, opts ...EngineOptions) (*Engine, error) {
 		if o.ModelPath == "" {
 			o.ModelPath = model.Path
 		}
-		if o.Threads == 0 {
-			o.Threads = ThreadsFor(nil, runtime.NumCPU())
-		}
 	}
-	return Open(o)
+	return Load(o)
 }
 
-// Open loads a Roar GGUF model according to opts.
-// If opts.Model is set, its Path is used when opts.ModelPath is empty, and its
-// Strict and Hints metadata are carried onto the Engine for TranscribeFile and Session.
-// Otherwise Strict defaults to false and AcceptsHints defaults to true.
-func Open(opts EngineOptions) (*Engine, error) {
+// Load loads a Roar GGUF model according to opts.
+func Load(opts Options) (*Engine, error) {
 	if err := checkABI(); err != nil {
 		return nil, err
 	}
@@ -98,15 +202,15 @@ func Open(opts EngineOptions) (*Engine, error) {
 		acceptsHints = opts.Model.Hints
 	}
 	if modelPath == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "open", Detail: "model_path is required"}
+		return nil, newError(ErrorInvalidUse, "load", "model_path is required", nil)
 	}
-	cModelPath, err := cStringChecked("open", "model_path", modelPath)
+	cModelPath, err := cStringChecked("load", "model_path", modelPath)
 	if err != nil {
 		return nil, err
 	}
 	defer C.free(unsafe.Pointer(cModelPath))
 
-	cDSPDir, err := cStringOptionalChecked("open", "dsp_lib_dir", opts.DSPLibDir)
+	cDSPDir, err := cStringOptionalChecked("load", "dsp_lib_dir", opts.DSPLibDir)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +218,7 @@ func Open(opts EngineOptions) (*Engine, error) {
 		defer C.free(unsafe.Pointer(cDSPDir))
 	}
 
-	cCacheDir, err := cStringOptionalChecked("open", "pipeline_cache_dir", opts.PipelineCacheDir)
+	cCacheDir, err := cStringOptionalChecked("load", "pipeline_cache_dir", opts.PipelineCacheDir)
 	if err != nil {
 		return nil, err
 	}
@@ -122,69 +226,131 @@ func Open(opts EngineOptions) (*Engine, error) {
 		defer C.free(unsafe.Pointer(cCacheDir))
 	}
 
-	// roar_engine_params holds C pointers, so it lives in C memory.
-	params := (*C.roar_engine_params)(C.calloc(1, C.sizeof_roar_engine_params))
+	params := (*C.roar_options)(C.calloc(1, C.sizeof_roar_options))
 	if params == nil {
-		return nil, &Error{Status: StatusOOM, Op: "open"}
+		return nil, newError(ErrorOutOfMemory, "load", "calloc failed", nil)
 	}
 	defer C.free(unsafe.Pointer(params))
 
-	C.roar_engine_params_init_sized(params, C.sizeof_roar_engine_params)
+	C.roar_options_init(params, C.sizeof_roar_options)
 	params.model_path = cModelPath
-	params.backend = C.int32_t(opts.Backend)
-	if opts.Threads != 0 {
-		params.threads = C.int32_t(opts.Threads)
+	params.route = C.int32_t(opts.Route)
+	params.threads = C.int32_t(opts.Threads)
+	if opts.LowPriority != nil {
+		if *opts.LowPriority {
+			params.low_priority = 1
+		} else {
+			params.low_priority = 0
+		}
 	}
-	params.decoder_backend = C.int32_t(opts.DecoderBackend)
+	if opts.NPUWaitMs > 0 {
+		params.npu_wait_ms = C.int32_t(opts.NPUWaitMs)
+	}
 	params.dsp_lib_dir = cDSPDir
 	params.pipeline_cache_dir = cCacheDir
-	if opts.LowPriority {
-		params.low_priority = 1
+	if opts.Strict != nil {
+		if *opts.Strict {
+			params.strict = 1
+			strict = true
+		} else {
+			params.strict = 0
+			strict = false
+		}
+	}
+	if opts.DisableVulkan {
+		params.disable_vulkan = 1
 	}
 
 	var rawEng *C.roar_engine
-	var detail *C.char
-	st := C.roar_engine_load(params, &rawEng, &detail)
-	if st != C.ROAR_OK {
-		detailStr := ""
-		if detail != nil {
-			detailStr = C.GoString(detail)
-		}
-		return nil, statusError("open", st, detailStr)
+	if err := callWithLastError("load", func() C.roar_status {
+		return C.roar_load(params, &rawEng)
+	}); err != nil {
+		return nil, err
 	}
 
 	h := &engineHandle{ptr: rawEng}
 	e := &Engine{
-		sem:            make(chan struct{}, 1),
-		h:              h,
-		backend:        Backend(C.roar_engine_backend(rawEng)),
-		decoderBackend: Backend(C.roar_engine_decoder_backend(rawEng)),
-		strict:         strict,
-		acceptsHints:   acceptsHints,
+		h:            h,
+		strict:       strict,
+		acceptsHints: acceptsHints,
 	}
 	e.cleanup = runtime.AddCleanup(e, cleanupEngine, h)
 	return e, nil
 }
 
-// Backend returns the encoder backend actually loaded for this engine.
-func (e *Engine) Backend() Backend {
-	if e == nil {
-		return BackendCPU
+// VerifyModel checks that modelPath exists and is a valid GGUF model.
+func VerifyModel(modelPath string) error {
+	if err := checkABI(); err != nil {
+		return err
 	}
-	return e.backend
+	if modelPath == "" {
+		return newError(ErrorInvalidUse, "verify_model", "model path is required", nil)
+	}
+	cPath, err := cStringChecked("verify_model", "model", modelPath)
+	if err != nil {
+		return err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	return callWithLastError("verify_model", func() C.roar_status {
+		return C.roar_verify_model(cPath)
+	})
 }
 
-// DecoderBackend returns the decoder backend actually loaded for this engine.
-func (e *Engine) DecoderBackend() Backend {
-	if e == nil {
-		return BackendCPU
+// IsSupported reports whether route is supported on this machine.
+func IsSupported(route Route, dspLibDir string) bool {
+	var cDSP *C.char
+	if dspLibDir != "" {
+		var err error
+		cDSP, err = cStringChecked("is_supported", "dsp_lib_dir", dspLibDir)
+		if err != nil {
+			return false
+		}
+		defer C.free(unsafe.Pointer(cDSP))
 	}
-	return e.decoderBackend
+	return C.roar_is_supported(C.roar_route(route), cDSP) != 0
 }
 
-// Strict reports whether this engine's model requires stricter speech detection
-// (a continuous voiced stretch to avoid hallucinated words on silence).
-// Carried automatically from ModelStore models; defaults to false when opened by path.
+// ModelInfo returns metadata describing the loaded model.
+func (e *Engine) ModelInfo() (ModelInfo, error) {
+	if e == nil {
+		return ModelInfo{}, ErrClosed
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return ModelInfo{}, ErrClosed
+	}
+	info := (*C.roar_model_info)(C.calloc(1, C.sizeof_roar_model_info))
+	if info == nil {
+		return ModelInfo{}, newError(ErrorOutOfMemory, "model_info", "calloc failed", nil)
+	}
+	defer C.free(unsafe.Pointer(info))
+	C.roar_model_info_init(info, C.sizeof_roar_model_info)
+	if err := callWithLastError("model_info", func() C.roar_status {
+		return C.roar_get_model_info(e.h.ptr, info)
+	}); err != nil {
+		return ModelInfo{}, err
+	}
+	runtime.KeepAlive(e)
+	return modelInfoFromC(info), nil
+}
+
+// Route returns the compute route the next job will try first.
+func (e *Engine) Route() Route {
+	if e == nil {
+		return RouteCPU
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return RouteCPU
+	}
+	r := Route(C.roar_engine_route(e.h.ptr))
+	runtime.KeepAlive(e)
+	return r
+}
+
+// Strict reports whether this engine's model requires stricter speech detection.
 func (e *Engine) Strict() bool {
 	if e == nil {
 		return false
@@ -193,7 +359,6 @@ func (e *Engine) Strict() bool {
 }
 
 // AcceptsHints reports whether this engine's model accepts prompt or phrase-boost hints.
-// Carried automatically from ModelStore models; defaults to true when opened by path.
 func (e *Engine) AcceptsHints() bool {
 	if e == nil {
 		return false
@@ -201,71 +366,149 @@ func (e *Engine) AcceptsHints() bool {
 	return e.acceptsHints
 }
 
-func (e *Engine) lock() {
-	e.sem <- struct{}{}
-}
-
-func (e *Engine) unlock() {
-	<-e.sem
-}
-
-func (e *Engine) lockContext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+// Cancel cancels job (or the currently running job when job == CurrentJob).
+// Safe from any goroutine and safe when idle.
+func (e *Engine) Cancel(job int64) {
+	if e == nil {
+		return
 	}
-	select {
-	case e.sem <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-e.sem
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return
 	}
+	C.roar_cancel(e.h.ptr, C.int64_t(job))
+	runtime.KeepAlive(e)
 }
 
-// Close waits for any running transcription to complete and frees the native
-// engine. Close is idempotent.
+// YieldHardware requests that the engine pause at the next safe point and release
+// NPU/GPU. Returns (true, nil) when free, or (false, nil) if timeoutMs elapsed
+// (the request stays in force).
+func (e *Engine) YieldHardware(timeoutMs int) (bool, error) {
+	if e == nil {
+		return false, ErrClosed
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return false, ErrClosed
+	}
+	err := callWithLastError("yield", func() C.roar_status {
+		return C.roar_yield(e.h.ptr, C.int32_t(timeoutMs))
+	})
+	runtime.KeepAlive(e)
+	if err == nil {
+		return true, nil
+	}
+	var re *Error
+	if errorsAsError(err, &re) && re.Kind == ErrorTimeout {
+		return false, nil
+	}
+	return false, err
+}
+
+func errorsAsError(err error, target **Error) bool {
+	re, ok := err.(*Error)
+	if ok {
+		*target = re
+	}
+	return ok
+}
+
+// ResumeHardware resumes hardware use after YieldHardware. Never blocks.
+func (e *Engine) ResumeHardware() error {
+	if e == nil {
+		return ErrClosed
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return ErrClosed
+	}
+	err := callWithLastError("resume", func() C.roar_status {
+		return C.roar_resume(e.h.ptr)
+	})
+	runtime.KeepAlive(e)
+	return err
+}
+
+// IsHardwareYielded reports whether hardware is currently yielded.
+func (e *Engine) IsHardwareYielded() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return false
+	}
+	y := C.roar_is_hardware_yielded(e.h.ptr) != 0
+	runtime.KeepAlive(e)
+	return y
+}
+
+// SetHardwareListener installs or clears the hardware lifecycle listener.
+// Safe from any goroutine.
+func (e *Engine) SetHardwareListener(fn HardwareListener) {
+	if e == nil {
+		return
+	}
+	e.hwMu.Lock()
+	defer e.hwMu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.h.ptr == nil {
+		return
+	}
+	oldID := e.hwID
+	if fn == nil {
+		e.hwID = 0
+		C.roar_go_clear_hw_listener(e.h.ptr)
+	} else {
+		newID := registerHardwareListener(fn)
+		e.hwID = newID
+		C.roar_go_set_hw_listener(e.h.ptr, unsafe.Pointer(newID))
+	}
+	if oldID != 0 {
+		unregisterHardwareListener(oldID)
+	}
+	runtime.KeepAlive(e)
+}
+
+// Close cancels any active job, waits for in-flight calls to finish, clears
+// the hardware listener, and unloads the native engine. Idempotent.
 func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
-	e.lock()
-	defer e.unlock()
-	if e.closed.Load() {
+	if e.closed.Swap(true) {
 		return nil
 	}
-	e.closed.Store(true)
+	// Cancel any running job before acquiring write lock.
+	e.mu.RLock()
+	if e.h.ptr != nil {
+		C.roar_cancel(e.h.ptr, C.int64_t(CurrentJob))
+	}
+	e.mu.RUnlock()
+
+	e.mu.Lock()
 	e.cleanup.Stop()
 	cleanupEngine(e.h)
+	e.mu.Unlock()
+
+	e.hwMu.Lock()
+	if e.hwID != 0 {
+		unregisterHardwareListener(e.hwID)
+		e.hwID = 0
+	}
+	e.hwMu.Unlock()
+
 	runtime.KeepAlive(e)
 	return nil
 }
 
-// Transcribe transcribes a single piece of 16 kHz mono float32 audio (at most
-// MaxPieceSamples = 30 s). Audio longer than 30 s is accepted with status ok
-// but silently loses speech past the single-piece window; use TranscribeLong or
-// TranscribeFile for recordings over 30 s.
-func (e *Engine) Transcribe(ctx context.Context, samples []float32, opts *RunOptions) (*Transcript, error) {
-	return e.run(ctx, "transcribe", samples, false, false, opts)
-}
-
-// TranscribeLong splits and transcribes a 16 kHz mono float32 recording of any
-// length, carrying detected language across pieces and merging their texts.
-//
-// strict enables stricter speech detection requiring a continuous voiced stretch
-// so models that hallucinate words on silence (such as Cohere models) stay quiet;
-// match the model's catalog ModelInfo.Strict flag (false for Whisper and Parakeet, true for Cohere).
-func (e *Engine) TranscribeLong(ctx context.Context, samples []float32, strict bool, opts *RunOptions) (*Transcript, error) {
-	return e.run(ctx, "transcribe_long", samples, true, strict, opts)
-}
-
-// TranscribeFile reads a 16 kHz mono WAV file and transcribes it using the
-// engine's model metadata (Strict and AcceptsHints). Recordings up to 30 s run
-// as a single piece; longer recordings automatically use TranscribeLong with
-// e.Strict(). Hints in opts are dropped when !e.AcceptsHints().
-func (e *Engine) TranscribeFile(ctx context.Context, wavPath string, opts *RunOptions) (*Transcript, error) {
+// TranscribeFile reads a 16 kHz mono WAV file and transcribes it.
+func (e *Engine) TranscribeFile(ctx context.Context, wavPath string, opts *TranscribeOptions) (*TranscribeResult, error) {
 	if e == nil || e.closed.Load() {
 		return nil, ErrClosed
 	}
@@ -273,15 +516,10 @@ func (e *Engine) TranscribeFile(ctx context.Context, wavPath string, opts *RunOp
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, &Error{
-			Status: StatusCancelled,
-			Op:     "transcribe_file",
-			Detail: "cancelled before start",
-			Cause:  err,
-		}
+		return nil, newError(ErrorCancelled, "transcribe_file", "cancelled before start", err)
 	}
 	if wavPath == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "transcribe_file", Detail: "wav path is required"}
+		return nil, newError(ErrorInvalidUse, "transcribe_file", "wav path is required", nil)
 	}
 	if err := validateNoNUL("transcribe_file", "wav_path", wavPath); err != nil {
 		return nil, err
@@ -294,227 +532,166 @@ func (e *Engine) TranscribeFile(ctx context.Context, wavPath string, opts *RunOp
 	if err != nil {
 		return nil, err
 	}
-	var runOpts *RunOptions
+	var callOpts *TranscribeOptions
 	if opts != nil {
 		cp := *opts
-		if err := validateNoNUL("transcribe_file", "hints", cp.Hints); err != nil {
-			return nil, err
-		}
 		if !e.acceptsHints {
 			cp.Hints = ""
 		}
-		runOpts = &cp
+		if cp.Strict == nil {
+			s := e.strict
+			cp.Strict = &s
+		}
+		callOpts = &cp
+	} else {
+		s := e.strict
+		callOpts = &TranscribeOptions{Strict: &s}
 	}
-	if len(samples) <= MaxPieceSamples {
-		return e.Transcribe(ctx, samples, runOpts)
-	}
-	return e.TranscribeLong(ctx, samples, e.strict, runOpts)
+	return e.Transcribe(ctx, samples, callOpts)
 }
 
-func (e *Engine) run(ctx context.Context, op string, samples []float32, long bool, strict bool, opts *RunOptions) (*Transcript, error) {
+// Transcribe transcribes 16 kHz mono float32 audio of any length.
+//
+// If ctx has a Done channel, cancellation calls Engine.Cancel(job).
+// Passing a nil opts allocates a fresh job ID and uses engine defaults.
+func (e *Engine) Transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (*TranscribeResult, error) {
 	if e == nil || e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, newError(ErrorCancelled, "transcribe", "cancelled before start", err)
+	}
+	if len(samples) == 0 || len(samples) > math.MaxInt32 {
+		return nil, newError(ErrorInvalidUse, "transcribe", "samples must be non-empty and within int32 length", nil)
+	}
 
 	var hints, language string
-	var userCanceller *Canceller
-	var userJob int64
+	var strict *bool
+	var job int64
+	var listener TranscribeListener
 	if opts != nil {
-		if err := validateNoNUL(op, "hints", opts.Hints); err != nil {
+		if err := validateNoNUL("transcribe", "hints", opts.Hints); err != nil {
 			return nil, err
 		}
-		if err := validateNoNUL(op, "language", opts.Language); err != nil {
+		if err := validateNoNUL("transcribe", "language", opts.Language); err != nil {
 			return nil, err
-		}
-		if opts.Canceller != nil && opts.Job == 0 {
-			return nil, &Error{Status: StatusInvalidArg, Op: op, Detail: "job must be non-zero when Canceller is set"}
 		}
 		hints = opts.Hints
 		language = opts.Language
-		userCanceller = opts.Canceller
-		userJob = opts.Job
+		strict = opts.Strict
+		job = opts.Job
+		listener = opts.Listener
+	}
+	if job == 0 {
+		job = NextJob()
 	}
 
-	if len(samples) == 0 || len(samples) > math.MaxInt32 {
-		return nil, &Error{Status: StatusInvalidArg, Op: op, Detail: "samples must be non-empty and within int32 length"}
-	}
-
-	// A context already done never enters C.
-	if err := ctx.Err(); err != nil {
-		return nil, &Error{
-			Status: StatusCancelled,
-			Op:     op,
-			Detail: "cancelled before start",
-			Cause:  err,
-		}
-	}
-
-	// Waiting for the engine mutex respects ctx.
-	if err := e.lockContext(ctx); err != nil {
-		return nil, &Error{
-			Status: StatusCancelled,
-			Op:     op,
-			Detail: "cancelled while waiting for engine",
-			Cause:  err,
-		}
-	}
-	defer e.unlock()
-
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if e.closed.Load() || e.h.ptr == nil {
 		return nil, ErrClosed
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, &Error{
-			Status: StatusCancelled,
-			Op:     op,
-			Detail: "cancelled before start",
-			Cause:  err,
+
+	tp := (*C.roar_transcribe_params)(C.calloc(1, C.sizeof_roar_transcribe_params))
+	if tp == nil {
+		return nil, newError(ErrorOutOfMemory, "transcribe", "calloc failed", nil)
+	}
+	defer C.free(unsafe.Pointer(tp))
+	C.roar_transcribe_params_init(tp, C.sizeof_roar_transcribe_params)
+
+	tp.samples = (*C.float)(unsafe.Pointer(&samples[0]))
+	tp.sample_count = C.size_t(len(samples))
+	tp.job = C.int64_t(job)
+	if strict != nil {
+		if *strict {
+			tp.strict = 1
+		} else {
+			tp.strict = 0
 		}
 	}
-
-	// roar_run_params holds C pointers, so it lives in C memory.
-	rp := (*C.roar_run_params)(C.calloc(1, C.sizeof_roar_run_params))
-	if rp == nil {
-		return nil, &Error{Status: StatusOOM, Op: op}
-	}
-	defer C.free(unsafe.Pointer(rp))
-	C.roar_run_params_init(rp)
-
 	if hints != "" {
 		cHints := C.CString(hints)
 		defer C.free(unsafe.Pointer(cHints))
-		rp.hints = cHints
+		tp.hints = cHints
 	}
 	if language != "" {
 		cLang := C.CString(language)
 		defer C.free(unsafe.Pointer(cLang))
-		rp.language = cLang
+		tp.language = cLang
 	}
 
-	var rawCanc *C.roar_canceller
-	var callJob C.int64_t
-	var ownCanc bool
-	var releaseUserCanc func()
-
-	if userCanceller != nil {
-		var err error
-		rawCanc, releaseUserCanc, err = userCanceller.acquire()
-		if err != nil {
-			return nil, err
-		}
-		callJob = C.int64_t(userJob)
-		rp.canceller = rawCanc
-		rp.job = callJob
-	} else if ctx.Done() != nil {
-		rawCanc = C.roar_canceller_create()
-		if rawCanc == nil {
-			return nil, &Error{Status: StatusOOM, Op: op}
-		}
-		ownCanc = true
-		j := nextCallJob.Add(1)
-		if j == 0 {
-			j = nextCallJob.Add(1)
-		}
-		callJob = C.int64_t(j)
-		rp.canceller = rawCanc
-		rp.job = callJob
+	var cbID uintptr
+	if listener != nil {
+		cbID = registerTranscribeListener(listener)
+		defer unregisterTranscribeListener(cbID)
+		C.roar_go_set_transcribe_listener(tp, unsafe.Pointer(cbID))
 	}
 
 	var stopWatch chan struct{}
 	var watchDone chan struct{}
-	if ctx.Done() != nil && rawCanc != nil {
+	if ctx.Done() != nil {
 		stopWatch = make(chan struct{})
 		watchDone = make(chan struct{})
-		canc := rawCanc
-		job := callJob
+		engPtr := e.h.ptr
 		go func() {
 			defer close(watchDone)
 			select {
 			case <-ctx.Done():
-				C.roar_cancel(canc, job)
+				C.roar_cancel(engPtr, C.int64_t(job))
 			case <-stopWatch:
 			}
 		}()
 	}
 
-	samplePtr := (*C.float)(unsafe.Pointer(&samples[0]))
-	var rawRes *C.roar_result
-	var st C.roar_status
-	if long {
-		strictFlag := C.int32_t(0)
-		if strict {
-			strictFlag = 1
-		}
-		st = C.roar_transcribe_long(e.h.ptr, samplePtr, C.size_t(len(samples)), strictFlag, rp, &rawRes)
-	} else {
-		st = C.roar_transcribe(e.h.ptr, samplePtr, C.size_t(len(samples)), rp, &rawRes)
-	}
+	var rawRes C.roar_result
+	C.roar_result_init(&rawRes, C.sizeof_roar_result)
+	defer C.roar_result_free(&rawRes)
 
-	// Always stop and join the watcher BEFORE freeing or releasing the canceller.
+	err := callWithLastError("transcribe", func() C.roar_status {
+		return C.roar_transcribe(e.h.ptr, tp, &rawRes)
+	})
+
 	if stopWatch != nil {
 		close(stopWatch)
 		<-watchDone
-	}
-	if ownCanc && rawCanc != nil {
-		C.roar_canceller_free(rawCanc)
-	}
-	if releaseUserCanc != nil {
-		releaseUserCanc()
 	}
 
 	runtime.KeepAlive(e)
 	runtime.KeepAlive(samples)
 
-	if rawRes != nil {
-		defer C.roar_result_free(rawRes)
+	if err != nil {
+		var re *Error
+		if errorsAsError(err, &re) && re.Kind == ErrorCancelled && ctx.Err() != nil {
+			return nil, newError(ErrorCancelled, "transcribe", re.Detail, ctx.Err())
+		}
+		return nil, err
 	}
 
-	var detail string
-	var languageOut string
-	var timings Timings
-	if rawRes != nil {
-		if p := C.roar_result_detail(rawRes); p != nil {
-			detail = C.GoString(p)
-		}
-		if p := C.roar_result_language(rawRes); p != nil {
-			languageOut = C.GoString(p)
-		}
-		tm := C.roar_result_timings(rawRes)
-		timings = Timings{
-			MelMs:    float64(tm.mel_ms),
-			EncodeMs: float64(tm.encode_ms),
-			DecodeMs: float64(tm.decode_ms),
-			TotalMs:  float64(tm.total_ms),
-		}
+	res := &TranscribeResult{
+		Job:            int64(rawRes.job),
+		Route:          Route(rawRes.route),
+		FellBack:       rawRes.fell_back != 0,
+		FallbackReason: HardwareReason(rawRes.fallback_reason),
+		HardwareWaitMs: float64(rawRes.hardware_wait_ms),
+		FirstOutputMs:  float64(rawRes.first_output_ms),
+		TotalMs:        float64(rawRes.total_ms),
+		Stopped:        rawRes.stopped != 0,
+		AudioMs:        int64(rawRes.audio_ms),
+		MelMs:          float64(rawRes.mel_ms),
+		EncodeMs:       float64(rawRes.encode_ms),
+		DecodeMs:       float64(rawRes.decode_ms),
 	}
-
-	// If the run finished before cancel took effect, return the transcript.
-	if st == C.ROAR_OK {
-		var text string
-		if rawRes != nil {
-			if p := C.roar_result_text(rawRes); p != nil {
-				text = C.GoString(p)
-			}
-		}
-		return &Transcript{
-			Text:     text,
-			Language: languageOut,
-			Detail:   detail,
-			Timings:  timings,
-		}, nil
+	if rawRes.text != nil {
+		res.Text = C.GoString(rawRes.text)
 	}
-
-	if st == C.ROAR_ERR_CANCELLED {
-		return nil, &Error{
-			Status: StatusCancelled,
-			Op:     op,
-			Detail: detail,
-			Cause:  ctx.Err(),
-		}
+	if rawRes.language != nil {
+		res.Language = C.GoString(rawRes.language)
 	}
-
-	return nil, statusError(op, st, detail)
+	if rawRes.route_detail != nil {
+		res.RouteDetail = C.GoString(rawRes.route_detail)
+	}
+	return res, nil
 }

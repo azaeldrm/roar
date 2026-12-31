@@ -30,11 +30,11 @@ Future<void> main() async {
   final lib = RoarLibrary.open();
   try {
     await RoarEngine.load(
-      const RoarEngineOptions(modelPath: 'missing-after-isolate-exit.gguf'),
+      const RoarOptions(modelPath: 'missing-after-isolate-exit.gguf'),
       library: lib,
     );
   } on RoarException catch (e) {
-    if (e.status != RoarStatus.load) {
+    if (e.kind != ErrorKind.modelInvalid) {
       rethrow;
     }
   }
@@ -49,7 +49,7 @@ Future<void> main() async {
   });
   try {
     await RoarEngine.load(
-      const RoarEngineOptions(modelPath: 'missing-after-reattach.gguf'),
+      const RoarOptions(modelPath: 'missing-after-reattach.gguf'),
       library: lib,
     );
   } on RoarException {

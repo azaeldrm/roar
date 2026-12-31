@@ -105,10 +105,10 @@ func startSessionWithTranscriber(ctx context.Context, tr sessionTranscriber, opt
 		return nil, err
 	}
 	if opts.MinMs < 0 {
-		return nil, &Error{Status: StatusInvalidArg, Op: "session_start", Detail: "MinMs must not be negative"}
+		return nil, newError(ErrorInvalidUse, "session_start", "MinMs must not be negative", nil)
 	}
 	if opts.LevelBuffer < 0 {
-		return nil, &Error{Status: StatusInvalidArg, Op: "session_start", Detail: "LevelBuffer must not be negative"}
+		return nil, newError(ErrorInvalidUse, "session_start", "LevelBuffer must not be negative", nil)
 	}
 
 	strict := tr.strictDefault()
@@ -141,7 +141,7 @@ func startSessionWithTranscriber(ctx context.Context, tr sessionTranscriber, opt
 	} else {
 		minMs := opts.MinMs
 		if minMs == 0 {
-			if tr.backend() == BackendCPU {
+			if tr.route() == RouteCPU {
 				minMs = sessionMinMsCPU
 			} else {
 				minMs = sessionMinMsAccel
@@ -207,12 +207,7 @@ func startSessionWithTranscriber(ctx context.Context, tr sessionTranscriber, opt
 }
 
 func sessionCancelErr(op string, cause error) error {
-	return &Error{
-		Status: StatusCancelled,
-		Op:     op,
-		Detail: "session cancelled",
-		Cause:  cause,
-	}
+	return newError(ErrorCancelled, op, "session cancelled", cause)
 }
 
 // Levels returns a read-only channel delivering LevelEvents (~20 Hz of audio).
@@ -555,7 +550,7 @@ func (s *Session) Finish(ctx context.Context) (*Dictation, error) {
 			c.stopWorkerQueue(true)
 			s.cleanup.Stop()
 			c.teardown()
-			return nil, &Error{Status: StatusFailed, Op: "session_finish", Detail: "unexpected finish kind"}
+			return nil, newError(ErrorInternal, "session_finish", "unexpected finish kind", nil)
 		}
 	}
 	c.mu.Unlock()

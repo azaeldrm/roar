@@ -10,19 +10,24 @@ import "unsafe"
 
 func modelInfoFromC(info *C.roar_model_info) ModelInfo {
 	m := ModelInfo{
-		Size:       uint64(info.size),
-		GPU:        info.gpu != 0,
-		Hints:      info.hints != 0,
-		Strict:     info.strict != 0,
-		NPU:        info.npu != 0,
-		NPUDecoder: Backend(info.npu_decoder),
-		GPUBackend: Backend(info.gpu_backend),
+		MemoryBytes: uint64(info.memory_bytes),
+		Size:        uint64(info.size),
+		GPU:         info.gpu != 0,
+		Hints:       info.hints != 0,
+		Strict:      info.strict != 0,
+		NPU:         info.npu != 0,
 	}
 	if info.id != nil {
 		m.ID = C.GoString(info.id)
 	}
 	if info.name != nil {
 		m.Name = C.GoString(info.name)
+	}
+	if info.family != nil {
+		m.Family = C.GoString(info.family)
+	}
+	if info.license != nil {
+		m.License = C.GoString(info.license)
 	}
 	if info.file_name != nil {
 		m.FileName = C.GoString(info.file_name)
@@ -47,15 +52,17 @@ func Models() ([]ModelInfo, error) {
 	}
 	info := (*C.roar_model_info)(C.calloc(1, C.sizeof_roar_model_info))
 	if info == nil {
-		return nil, &Error{Status: StatusOOM, Op: "models"}
+		return nil, newError(ErrorOutOfMemory, "models", "calloc failed", nil)
 	}
 	defer C.free(unsafe.Pointer(info))
 
 	out := make([]ModelInfo, 0, count)
 	for i := 0; i < count; i++ {
-		C.roar_model_info_init_sized(info, C.sizeof_roar_model_info)
-		if st := C.roar_model_at(C.int32_t(i), info); st != C.ROAR_OK {
-			return nil, statusError("models", st, "")
+		C.roar_model_info_init(info, C.sizeof_roar_model_info)
+		if err := callWithLastError("models", func() C.roar_status {
+			return C.roar_model_at(C.int32_t(i), info)
+		}); err != nil {
+			return nil, err
 		}
 		out = append(out, modelInfoFromC(info))
 	}
@@ -75,13 +82,15 @@ func FindModel(id string) (ModelInfo, error) {
 
 	info := (*C.roar_model_info)(C.calloc(1, C.sizeof_roar_model_info))
 	if info == nil {
-		return ModelInfo{}, &Error{Status: StatusOOM, Op: "find_model"}
+		return ModelInfo{}, newError(ErrorOutOfMemory, "find_model", "calloc failed", nil)
 	}
 	defer C.free(unsafe.Pointer(info))
 
-	C.roar_model_info_init_sized(info, C.sizeof_roar_model_info)
-	if st := C.roar_model_find(cID, info); st != C.ROAR_OK {
-		return ModelInfo{}, statusError("find_model", st, "unknown model id")
+	C.roar_model_info_init(info, C.sizeof_roar_model_info)
+	if err := callWithLastError("find_model", func() C.roar_status {
+		return C.roar_model_find(cID, info)
+	}); err != nil {
+		return ModelInfo{}, err
 	}
 	return modelInfoFromC(info), nil
 }

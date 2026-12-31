@@ -10,7 +10,7 @@ void assertNoInteriorNul(String value, String name) {
   for (var i = 0; i < value.length; i++) {
     if (value.codeUnitAt(i) == 0) {
       throw RoarException(
-        RoarStatus.invalidArg,
+        ErrorKind.invalidUse,
         '$name must not contain interior NUL bytes',
       );
     }

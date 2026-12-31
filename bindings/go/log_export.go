@@ -8,7 +8,7 @@ import "C"
 import "unsafe"
 
 //export roarGoLogTrampoline
-func roarGoLogTrampoline(level C.roar_log_level, line *C.char, _ unsafe.Pointer) {
+func roarGoLogTrampoline(level C.int32_t, line *C.char, _ unsafe.Pointer) {
 	defer func() {
 		_ = recover()
 	}()

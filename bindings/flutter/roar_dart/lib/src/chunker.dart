@@ -34,7 +34,7 @@ final class RoarChunker implements Finalizable {
 
   /// Creates a live chunker using [bindings] and optional [params].
   ///
-  /// Throws [RoarException] with [RoarStatus.invalidArg] if [params] are invalid.
+  /// Throws [RoarException] with [ErrorKind.invalidUse] if [params] are invalid.
   factory RoarChunker.create(
     RoarBindings bindings,
     NativeFinalizer chunkerFinalizer, {
@@ -44,7 +44,7 @@ final class RoarChunker implements Finalizable {
     try {
       if (params != null) {
         paramsPtr = calloc<RoarChunkerParamsNative>();
-        bindings.chunkerParamsInit(paramsPtr);
+        bindings.chunkerParamsInit(paramsPtr, sizeOf<RoarChunkerParamsNative>());
         final ref = paramsPtr.ref;
         if (params.rate != null) ref.rate = params.rate!;
         if (params.minMs != null) ref.minMs = params.minMs!;
@@ -60,8 +60,8 @@ final class RoarChunker implements Finalizable {
       }
       final handle = bindings.chunkerCreate(paramsPtr);
       if (handle == nullptr) {
-        throw const RoarException(
-          RoarStatus.invalidArg,
+        throw RoarException(
+          ErrorKind.invalidUse,
           'invalid chunker parameters or out of memory',
         );
       }
@@ -105,8 +105,8 @@ final class RoarChunker implements Finalizable {
       return offset;
     }
     if (count > _int32Max - offset) {
-      throw const RoarException(
-        RoarStatus.invalidArg,
+      throw RoarException(
+        ErrorKind.invalidUse,
         'chunker sample count exceeds INT32_MAX',
       );
     }
@@ -173,7 +173,7 @@ final class RoarChunker implements Finalizable {
     final offset = _appendPcm(pcm);
     final blockPtr = calloc<RoarBlockNative>();
     try {
-      _bindings.blockInit(blockPtr);
+      _bindings.blockInit(blockPtr, sizeOf<RoarBlockNative>());
       final status = _bindings.chunkerCapture(
         _handle,
         _pcmPtr,
@@ -181,9 +181,12 @@ final class RoarChunker implements Finalizable {
         pcm.length,
         blockPtr,
       );
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         _sampleCount = prevCount;
-        throw RoarException(RoarStatus.fromCode(status), 'chunker_capture');
+        throw RoarException(
+          ErrorKind.fromCode(status),
+          _bindings.lastError().toDartString(),
+        );
       }
       final ref = blockPtr.ref;
       final muted = ref.muted != 0;
@@ -206,15 +209,18 @@ final class RoarChunker implements Finalizable {
     _ensureNotDisposed();
     final finishPtr = calloc<RoarFinishNative>();
     try {
-      _bindings.finishInit(finishPtr);
+      _bindings.finishInit(finishPtr, sizeOf<RoarFinishNative>());
       final status = _bindings.chunkerFinish(
         _handle,
         _pcmPtr,
         strict ? 1 : 0,
         finishPtr,
       );
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(RoarStatus.fromCode(status), 'chunker_finish');
+      if (status != 0) {
+        throw RoarException(
+          ErrorKind.fromCode(status),
+          _bindings.lastError().toDartString(),
+        );
       }
       final ref = finishPtr.ref;
       return RoarFinish(
@@ -257,7 +263,7 @@ final class RoarChunker implements Finalizable {
     _ensureNotDisposed();
     final ptr = _bindings.chunkerDescribe(_handle);
     if (ptr == nullptr) {
-      throw const RoarException(RoarStatus.oom, 'chunker_describe');
+      throw RoarException(ErrorKind.outOfMemory, 'chunker_describe');
     }
     try {
       return fromNativeUtf8(ptr, allowMalformed: true);
@@ -273,7 +279,7 @@ final class RoarChunker implements Finalizable {
     _ensureNotDisposed();
     if (start < 0 || end < start || end > _sampleCount) {
       throw RoarException(
-        RoarStatus.invalidArg,
+        ErrorKind.invalidUse,
         'slice [$start, $end) out of bounds for $_sampleCount samples',
       );
     }
@@ -290,8 +296,11 @@ final class RoarChunker implements Finalizable {
         outPtr,
         outLen,
       );
-      if (status != RoarStatus.ok.code) {
-        throw RoarException(RoarStatus.fromCode(status), 'pcm16_to_float');
+      if (status != 0) {
+        throw RoarException(
+          ErrorKind.fromCode(status),
+          _bindings.lastError().toDartString(),
+        );
       }
       return Float32List.fromList(outPtr.asTypedList(outLen));
     } finally {

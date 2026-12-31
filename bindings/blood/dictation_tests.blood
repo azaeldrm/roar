@@ -28,7 +28,7 @@ priv fn scripted_state_new(replies: Vec<Transcript>) -> ScriptedState {
         calls: [],
         replies: replies.clone(),
         fail_on_call: .None,
-        fail_error: Error.Failed { detail: "scripted failure" },
+        fail_error: Error.Internal { detail: "scripted failure" },
         delay_ms: 0u64,
         next_job: 1i64,
         cancelled_jobs: [],
@@ -104,21 +104,12 @@ priv fn scripted_run_job(
 priv layer Roar.Scripted(
     move state: std.sync.Shared<std.sync.Mutex<ScriptedState>>,
     move cancel_flag: std.sync.Shared<std.sync.WaitFlag>,
-    active_backend: Backend,
+    active_route: Route,
 ): Roar {
     defer close_shared_wait_flag(move cancel_flag)
     defer release_scripted_state(move state)
 
     fn transcribe(samples: [f32], options: RunOptions) -> Transcript fails { Error } {
-        let job = std.sync.Shared.with_mutex<ScriptedState, i64>(state) { mut st =>
-            let j = st.next_job
-            st.next_job += 1i64
-            j
-        }
-        scripted_run_job(state, cancel_flag, samples, options, job)?
-    }
-
-    fn transcribe_long(samples: [f32], _strict: bool, options: RunOptions) -> Transcript fails { Error } {
         let job = std.sync.Shared.with_mutex<ScriptedState, i64>(state) { mut st =>
             let j = st.next_job
             st.next_job += 1i64
@@ -139,10 +130,6 @@ priv layer Roar.Scripted(
         scripted_run_job(state, cancel_flag, samples, options, job)?
     }
 
-    fn transcribe_long_job(samples: [f32], _strict: bool, options: RunOptions, job: i64) -> Transcript fails { Error } {
-        scripted_run_job(state, cancel_flag, samples, options, job)?
-    }
-
     fn cancel_job(job: i64) {
         std.sync.Shared.with_mutex<ScriptedState, ()>(state) { mut st =>
             if !scripted_job_cancelled(st, job) {
@@ -152,8 +139,7 @@ priv layer Roar.Scripted(
         notify_shared_wait_flag(cancel_flag)
     }
 
-    fn backend() -> Backend { active_backend }
-    fn decoder_backend() -> Backend { active_backend }
+    fn route() -> Route { active_route }
 }
 
 priv fn close_cancel_source(move c: std.tasks.CancelSource) {
@@ -293,7 +279,7 @@ test "verify_file_sha256 and verify_model check exact size, sha256, and error va
                 let _ = verify_file_sha256(fpath, .None, "abcd")?
                 false
             } catch {
-                Error.InvalidArg { .. } => true
+                Error.InvalidUse { .. } => true
                 _ => ?
             }
             assert bad_len
@@ -313,7 +299,7 @@ test "verify_file_sha256 and verify_model check exact size, sha256, and error va
                 let _ = verify_model(fpath, "does-not-exist")?
                 false
             } catch {
-                Error.InvalidArg { .. } => true
+                Error.InvalidUse { .. } => true
                 _ => ?
             }
             assert bad_id
@@ -564,7 +550,7 @@ test "Dictation defaults min_ms by backend, enforces catalog hints flag, runs wo
 
         let two_piece_pcm = make_two_piece_pcm16()
 
-        // (a) Backend.Cpu default min_ms=30000 -> 17 s recording stays single piece
+        // (a) Route.Cpu default min_ms=30000 -> 17 s recording stays single piece
         {
             let st = std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new([
                 Transcript.new("single cpu", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 2.0, decode_ms: 3.0, total_ms: 6.0 }),
@@ -592,7 +578,7 @@ test "Dictation defaults min_ms by backend, enforces catalog hints flag, runs wo
             assert first_hints == .None
         }
 
-        // (b) Backend.Vulkan default min_ms=12000 + whisperSmall (hints=true) -> cuts concurrently during feed!
+        // (b) Route.Vulkan default min_ms=12000 + whisperSmall (hints=true) -> cuts concurrently during feed!
         {
             let st = std.sync.Shared.new_mutex<ScriptedState>(scripted_state_new([
                 Transcript.new("the quick brown fox", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 2.0, decode_ms: 3.0, total_ms: 6.0 }),
@@ -708,7 +694,7 @@ test "Dictation failed piece stops later pieces and surfaces error in finish and
             Transcript.new("third piece", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
         ])
         init.fail_on_call = .Some(1u64)
-        init.fail_error = Error.Failed { detail: "piece-1-boom" }
+        init.fail_error = Error.Internal { detail: "piece-1-boom" }
         let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
         defer std.sync.Shared.release_mutex<ScriptedState>(move st)
         let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
@@ -726,7 +712,7 @@ test "Dictation failed piece stops later pieces and surfaces error in finish and
                     let _ = d.finish()?
                     false
                 } catch {
-                    Error.Failed { detail } => detail == "piece-1-boom"
+                    Error.Internal { detail } => detail == "piece-1-boom"
                     _ => ?
                 }
             }?
@@ -739,7 +725,7 @@ test "Dictation failed piece stops later pieces and surfaces error in finish and
         let _ = ev_ch.drain(mut evs)
         let saw_err = false
         for ev in evs {
-            if ev is .Error { error: Error.Failed { detail } } && detail == "piece-1-boom" {
+            if ev is .Error { error: Error.Internal { detail } } && detail == "piece-1-boom" {
                 saw_err = true
             }
         }
@@ -758,7 +744,7 @@ test "Dictation callback cancel, cross-thread cancel during finish, early drop, 
 
         // (a) Under Tasks.Deterministic (width == 1), Dictation.open refuses up front without hanging
         let dummy_t = Transcript.new("x", .None, "ok", Timings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 })
-        let dummy_b = Backend.Cpu
+        let dummy_b = Route.Cpu
         let det_refused: bool = provide {
             std.tasks.Tasks.Deterministic,
             Roar.Fake(dummy_t, dummy_b),
@@ -1228,7 +1214,7 @@ test "Dictation 25-round concurrency stress (streaming, dictate_channel, mid-run
 
 // ============================================================================
 // 5. Real-model tests: verify_model, transcribe_file (short + >30s),
-//    streaming Dictation > 30s compared with transcribe_long, and cancel rounds
+//    streaming Dictation > 30s compared with full transcribe, and cancel rounds
 // ============================================================================
 
 test "real model: verify_model and transcribe_file (short and >30s long form)" {
@@ -1251,7 +1237,7 @@ test "real model: verify_model and transcribe_file (short and >30s long form)" {
         // One-call short WAV (<= 30 s)
         let short_res = transcribe_file(model_path, wav_path, TranscribeFileOptions {
             model_id: .Some("whisperSmall"),
-            backend: .Auto,
+            route: .Auto,
             threads: 2i32,
         })?
         assert !short_res.is_empty()
@@ -1270,7 +1256,7 @@ test "real model: verify_model and transcribe_file (short and >30s long form)" {
             std.sys.Fs.write(long_path, long_wav.clone())?
             let long_res = transcribe_file(model_path, long_path, TranscribeFileOptions {
                 model_id: .Some("whisperSmall"),
-                backend: .Auto,
+                route: .Auto,
                 threads: 2i32,
             })?
             assert !long_res.is_empty()
@@ -1281,7 +1267,7 @@ test "real model: verify_model and transcribe_file (short and >30s long form)" {
     }
 }
 
-test "real model: streaming Dictation > 30s with silences compared with transcribe_long" {
+test "real model: streaming Dictation > 30s with silences compared with full transcribe" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         assert abi_version() == ABI_VERSION
         let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
@@ -1307,7 +1293,7 @@ test "real model: streaming Dictation > 30s with silences compared with transcri
         }
         assert stream_pcm.len() > MAX_PIECE_SAMPLES
 
-        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        let live_cfg = EngineConfig { model_path, route: .Auto, threads: 2i32 }
         let ev_ch = std.sync.Channel.unbounded<DictationEvent>()
         defer std.sync.Channel.release<DictationEvent>(move ev_ch)
 
@@ -1337,7 +1323,7 @@ test "real model: streaming Dictation > 30s with silences compared with transcri
                     }
                     d.finish()?
                 }?
-                let l_res = Roar.transcribe_long(long_f32.view_of(), false, RunOptions {})?
+                let l_res = Roar.transcribe(long_f32.view_of(), RunOptions { strict: 0i32 })?
                 (d_res, l_res)
             }
         }
@@ -1390,7 +1376,7 @@ test "real model: streaming Dictation concurrent cancel (3 rounds) and engine re
             if rep < 3u64 { append_silence_pcm16(mut long_pcm, 16000u64) }
         }
 
-        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        let live_cfg = EngineConfig { model_path, route: .Auto, threads: 2i32 }
         provide { Roar.Live(live_cfg), DictationEvents.Noop } {
             for round in 0u64..3u64 {
                 let delay_ns: u64 = 120_000_000u64 + round * 100_000_000u64
@@ -1442,7 +1428,7 @@ test "real model: two concurrent Dictations on one Roar.Live — cancelling B ne
         let base_f32 = wav_read(wav_bytes.view_of())?
         let base_pcm = floats_to_pcm16(base_f32.view_of())
 
-        let live_cfg = EngineConfig { model_path, backend: .Auto, threads: 2i32 }
+        let live_cfg = EngineConfig { model_path, route: .Auto, threads: 2i32 }
         let cancel_a = std.tasks.CancelSource.new()
         defer cancel_a.close()
         let cancel_b = std.tasks.CancelSource.new()
@@ -1660,7 +1646,7 @@ test "live Dictation matches normal errors: Silent, Muted, failed guess skipped,
                 Transcript.new("recovered phrase.", .Some("en"), "ok", Timings { mel_ms: 1.0, encode_ms: 1.0, decode_ms: 1.0, total_ms: 3.0 }),
             ])
             init.fail_on_call = .Some(0u64)
-            init.fail_error = Error.Failed { detail: "guess-boom" }
+            init.fail_error = Error.Internal { detail: "guess-boom" }
             let st = std.sync.Shared.new_mutex<ScriptedState>(move init)
             defer std.sync.Shared.release_mutex<ScriptedState>(move st)
             let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
@@ -1704,14 +1690,14 @@ test "live Dictation matches normal errors: Silent, Muted, failed guess skipped,
             let ev_log = std.sync.Shared.new_mutex<Vec<DictationEvent>>([])
             defer std.sync.Shared.release_mutex<Vec<DictationEvent>>(move ev_log)
             let ev_s = ev_log.share()
-            let failed_ok: bool = provide { Roar.Failing(Error.Failed { detail: "live-boom" }), DictationEvents.Fake(move ev_s) } {
+            let failed_ok: bool = provide { Roar.Failing(Error.Internal { detail: "live-boom" }), DictationEvents.Fake(move ev_s) } {
                 Dictation.open<bool>(DictationConfig { live: true }) { mut d =>
                     d.feed(pcm.view_of())?
                     try {
                         let _ = d.finish()?
                         false
                     } catch {
-                        Error.Failed { detail } => detail == "live-boom"
+                        Error.Internal { detail } => detail == "live-boom"
                         _ => ?
                     }
                 }?
@@ -1720,7 +1706,7 @@ test "live Dictation matches normal errors: Silent, Muted, failed guess skipped,
             let evs = std.sync.Shared.with_mutex<Vec<DictationEvent>, Vec<DictationEvent>>(ev_log) { mut v => std.mem.take<Vec<DictationEvent>>(mut v) }
             let saw_err = false
             for ev in evs {
-                if ev is .Error { error: Error.Failed { detail } } && detail == "live-boom" {
+                if ev is .Error { error: Error.Internal { detail } } && detail == "live-boom" {
                     saw_err = true
                 }
             }
@@ -1829,7 +1815,7 @@ test "real model: live Dictation committed+partial and final match" {
         let ev_log = std.sync.Shared.new_mutex<Vec<DictationEvent>>([])
         defer std.sync.Shared.release_mutex<Vec<DictationEvent>>(move ev_log)
         let ev_s = ev_log.share()
-        let live_cfg = EngineConfig { model_path, backend: .Cpu, threads: 4i32 }
+        let live_cfg = EngineConfig { model_path, route: .Cpu, threads: 4i32 }
         let res: DictationResult = provide { DictationEvents.Fake(move ev_s) } {
             provide { Roar.Live(live_cfg) } {
                 Dictation.open<DictationResult>(DictationConfig {

@@ -1,6 +1,6 @@
 # roar_dart
 
-Pure Dart FFI bindings, streaming dictation, and verified model management for Roar on-device speech-to-text (C ABI v2).
+Pure Dart FFI bindings, streaming dictation, and verified model management for Roar on-device speech-to-text (C ABI v1).
 
 ## Quick start
 
@@ -62,14 +62,14 @@ Future<void> transcribeWavToFile(
 }
 ```
 
-`transcribeFile` opens a temporary `RoarEngine` with `RoarBackend.auto`, transcribes short recordings (up to 30 s) as one piece and longer ones with `transcribeLong`, and disposes the engine. For multiple files or live dictation, open one `RoarEngine` via `RoarEngine.openModel(model)` and reuse it.
+`transcribeFile` opens a temporary `RoarEngine` with `Route.auto`, transcribes short recordings (up to 30 s) as one piece and longer ones with `transcribe`, and disposes the engine. For multiple files or live dictation, open one `RoarEngine` via `RoarEngine.openModel(model)` and reuse it.
 
 **Parameters and defaults for `transcribeFile` and `RoarEngine.openModel`:**
 
 | Call | Parameters & defaults |
 |---|---|
-| `transcribeFile(wavPath, ...)` | `modelPath: String?`, `storedModel: StoredModel?` (pass one of the two), `library: RoarLibrary?`, `model: RoarModelInfo?`, `modelId: String?`, `backend: RoarBackend = RoarBackend.auto`, `threads: int = 4`, `decoderBackend: RoarBackend = RoarBackend.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false`, `strict: bool?` (defaults from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (defaults from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `cancelToken: RoarCancelToken?` |
-| `RoarEngine.openModel(model, ...)` | `library: RoarLibrary?`, `backend: RoarBackend = RoarBackend.auto`, `threads: int = 4`, `decoderBackend: RoarBackend = RoarBackend.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false` |
+| `transcribeFile(wavPath, ...)` | `modelPath: String?`, `storedModel: StoredModel?` (pass one of the two), `library: RoarLibrary?`, `model: RoarModelInfo?`, `modelId: String?`, `backend: Route = Route.auto`, `threads: int = 4`, `decoderBackend: Route = Route.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false`, `strict: bool?` (defaults from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (defaults from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `cancelToken: RoarCancelToken?` |
+| `RoarEngine.openModel(model, ...)` | `library: RoarLibrary?`, `backend: Route = Route.auto`, `threads: int = 4`, `decoderBackend: Route = Route.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false` |
 | `engine.transcribeFile(wavPath, ...)` | `storedModel: StoredModel?`, `model: RoarModelInfo?`, `modelId: String?`, `strict: bool?`, `acceptsHints: bool?`, `hints: String?`, `language: String?`, `cancelToken: RoarCancelToken?` |
 
 **`Transcript` fields:** `text: String`, `language: String?` (detected language, or the explicit `language` you passed when the model used it, else `null`), `detail: String?`, `timings: RoarTimings` (`melMs`, `encodeMs`, `decodeMs`, `totalMs`).
@@ -140,7 +140,7 @@ Call `session.cancel()` at any time (including during `finish()` or inside `onLe
 
 | Type / Call | Fields / parameters & defaults |
 |---|---|
-| `DictationSession(...)` | `required engine: RoarEngine`, `library: RoarLibrary?` (`engine.library`), `storedModel: StoredModel?` (`engine.storedModel`), `model: RoarModelInfo?`, `modelId: String?`, `strict: bool?` (from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `minMs: int?` (`chunkerParams?.minMs`, else `30000` on `RoarBackend.cpu` or `12000` otherwise when `live` is `false`), `chunkerParams: RoarChunkerParams?`, `live: bool = false`, `onLevel: void Function(double level, int elapsedMs)?`, `onTranscript: void Function(DictationTranscript transcript)?` |
+| `DictationSession(...)` | `required engine: RoarEngine`, `library: RoarLibrary?` (`engine.library`), `storedModel: StoredModel?` (`engine.storedModel`), `model: RoarModelInfo?`, `modelId: String?`, `strict: bool?` (from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `minMs: int?` (`chunkerParams?.minMs`, else `30000` on `Route.cpu` or `12000` otherwise when `live` is `false`), `chunkerParams: RoarChunkerParams?`, `live: bool = false`, `onLevel: void Function(double level, int elapsedMs)?`, `onTranscript: void Function(DictationTranscript transcript)?` |
 | `session.finish({String? hints})` | Optional updated `hints` for the final piece and text merging |
 | `DictationLevel` | `level: double` (`0.0..1.0`), `elapsedMs: int` |
 | `DictationTranscript` | `committed: String` (only grows), `partial: String` (tentative, may change or shrink), `text: String` (`committed + partial`) |
@@ -258,7 +258,7 @@ List<String> listCatalogIds() {
 
 ### Engine options and backends
 
-`RoarBackend` values: `cpu`, `gpu`, `hexagon`, `opencl` (deprecated; OpenCL was removed — loading fails with `RoarStatus.backend`, use `vulkan`), `vulkan`, `auto`.
+`Route` values: `cpu`, `gpu`, `hexagon`, `npu`, `gpu`, `cpu`, `vulkan`, `auto`.
 
 - `threads`: `1` to `8`. Passing `0` is silently raised to `1` by the C core.
 
@@ -267,12 +267,11 @@ import 'package:roar_dart/roar_dart.dart';
 
 Future<RoarEngine> loadCustomEngine(String modelPath) {
   return RoarEngine.load(
-    RoarEngineOptions(
+    RoarOptions(
       modelPath: modelPath,
-      backend: RoarBackend.auto,
+      route: Route.auto,
       threads: 4,
-      decoderBackend: RoarBackend.auto,
-    ),
+          ),
   );
 }
 ```
@@ -294,7 +293,7 @@ Future<RoarTimings> runSinglePiece(
   Float32List samples,
 ) async {
   // Single-piece transcribe expects <= 30 s (roarMaxPieceSamples).
-  // Passing more than 30 s silently loses speech; use transcribeLong instead.
+  // Passing more than 30 s silently loses speech; transcribe handles any length.
   final transcript = await engine.transcribe(
     samples,
     hints: 'Hexagon, Roar',
@@ -307,7 +306,7 @@ Future<RoarTimings> runSinglePiece(
 
 ### Long form, `split`, and `strict`
 
-- `transcribeLong(samples, strict: model.strict)` splits recordings over 30 s at pauses (or 30 s edges with 1 s overlap), carries the detected language from piece 0, and merges piece texts.
+- `transcribe(samples, strict: model.strict)` splits recordings over 30 s at pauses (or 30 s edges with 1 s overlap), carries the detected language from piece 0, and merges piece texts.
 - `strict`: enables stricter voice-activity detection requiring a sustained voiced stretch (at least 300 ms). Models such as Cohere hallucinate on silence when `strict` is false; match the model's `RoarModelInfo.strict` flag.
 - `library.split(samples, strict: ...)` returns 0 pieces for empty audio and pads any piece shorter than 1.1 s (`roarMinPieceSamples = 17600`) with trailing zeros, so a piece's `audio.length` can be longer than `end - start`.
 
@@ -327,7 +326,7 @@ Future<int> splitAndTranscribeLong(
   final pieceCount = pieces.length;
   pieces.dispose();
 
-  final result = await engine.transcribeLong(samples, strict: model.strict);
+  final result = await engine.transcribe(samples, strict: model.strict);
   assert(result.timings.totalMs >= 0);
   return pieceCount;
 }
@@ -352,7 +351,7 @@ Future<String> manualChunkingLoop(
   assert(threads >= 2 && threads <= 6);
 
   // Use 30 s minMs on CPU so short pauses don't split pieces early; 12 s on GPU/NPU.
-  final minMs = engine.backend == RoarBackend.cpu ? 30000 : 12000;
+  final minMs = engine.route == Route.cpu ? 30000 : 12000;
   final chunker = lib.createChunker(
     params: RoarChunkerParams(minMs: minMs, maxMs: 30000),
   );
@@ -362,7 +361,7 @@ Future<String> manualChunkingLoop(
     for (final pcm in blocks) {
       final block = chunker.capture(pcm);
       if (block.muted) {
-        throw const RoarMutedException();
+        throw RoarMutedException();
       }
       final piece = block.piece;
       if (piece != null) {
@@ -382,7 +381,7 @@ Future<String> manualChunkingLoop(
     if (fin.kind == RoarFinishKind.single) {
       final audio = chunker.pieceAudio(fin.start, fin.end);
       final part = audio.length > roarMaxPieceSamples
-          ? await engine.transcribeLong(
+          ? await engine.transcribe(
               audio,
               strict: model.strict,
               language: language,
@@ -424,9 +423,9 @@ Float32List roundTripWav(RoarLibrary lib, Float32List samples) {
 }
 ```
 
-### Canceller (`RoarCancelToken`)
+### Cancellation (`RoarCancelToken`)
 
-Create a `RoarCancelToken`, pass it to `transcribe`, `transcribeLong`, `transcribeFile`, or `ModelStore.ensure`, and call `token.cancel()`.
+Create a `RoarCancelToken`, pass it to `transcribe`, `transcribe`, `transcribeFile`, or `ModelStore.ensure`, and call `token.cancel()`.
 
 ```dart
 import 'dart:async';
@@ -438,7 +437,7 @@ Future<void> cancelInFlight(RoarEngine engine, Float32List longAudio) async {
   final token = RoarCancelToken();
   final timer = Timer(const Duration(milliseconds: 500), token.cancel);
   try {
-    await engine.transcribeLong(longAudio, cancelToken: token);
+    await engine.transcribe(longAudio, cancelToken: token);
   } on RoarCancelledException {
     // Engine stays usable after cancellation.
   } finally {
@@ -449,8 +448,8 @@ Future<void> cancelInFlight(RoarEngine engine, Float32List longAudio) async {
 
 ### Errors
 
-- `RoarException(status, detail)` for C ABI errors (`RoarStatus`: `ok`, `invalidArg`, `oom`, `load`, `backend`, `cancelled`, `failed`, `format`).
-- `RoarCancelledException` (subclass of `RoarException` with `RoarStatus.cancelled`).
+- `RoarException(status, detail)` for C ABI errors (`ErrorKind`: `invalidUse`, `outOfMemory`, `modelInvalid`, `hardwareFailed`, `npuBusy`, `engineBusy`, `cancelled`, `timeout`, `input`, `inputTooLong`, `permission`, `internal`).
+- `RoarCancelledException` (subclass of `RoarException` with `ErrorKind.cancelled`).
 - `RoarMutedException` and `RoarSilentException` (subclasses of `RoarException`, thrown by `DictationSession`).
 - `ModelStoreException(kind, message, statusCode: ...)` (`ModelStoreErrorKind`: `connection`, `serverStatus`, `insufficientSpace`, `checksum`, `cancelled`, `invalidArgument`).
 - `StateError` when using a disposed `RoarEngine`, `RoarChunker`, or `RoarPieces`, or calling `DictationSession.finish()` twice.
@@ -509,8 +508,8 @@ Native cancellation is polled between encoder and decoder steps (not inside the 
 ### Limits and known issues
 
 - Audio must be 16 kHz mono float32 (`[-1, 1]`) or 16-bit PCM / 32-bit float WAV.
-- Strings containing interior NUL bytes (`\u0000`) are rejected with `RoarException(RoarStatus.invalidArg)`.
-- Single-piece `engine.transcribe` silently loses speech on inputs longer than 30 s (`roarMaxPieceSamples`). Use `transcribeLong` or `transcribeFile`.
+- Strings containing interior NUL bytes (`\u0000`) are rejected with `RoarException(ErrorKind.invalidUse)`.
+- Single-piece `engine.transcribe` silently loses speech on inputs longer than 30 s (`roarMaxPieceSamples`). Use `transcribe` or `transcribeFile`.
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and omit the rest while still returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 
 ### Privacy

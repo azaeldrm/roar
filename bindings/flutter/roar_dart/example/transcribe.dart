@@ -33,24 +33,24 @@ Future<void> main(List<String> args) async {
     return;
   }
 
-  final transcript = await transcribeFile(
+  final result = await transcribeFile(
     wavPath,
     modelPath: modelPath,
     threads: 4,
   );
 
-  final words = transcript.text
+  final words = result.text
       .trim()
       .split(RegExp(r'\s+'))
       .where((w) => w.isNotEmpty)
       .length;
   stderr.writeln(
-    'total_ms=${transcript.timings.totalMs.toStringAsFixed(1)} '
-    'language=${transcript.language ?? 'unknown'} '
+    'total_ms=${result.timings.totalMs.toStringAsFixed(1)} '
+    'language=${result.language ?? 'unknown'} '
     'words=$words',
   );
 
   if (outputPath != null && outputPath.isNotEmpty) {
-    await File(outputPath).writeAsString('${transcript.text}\n');
+    await File(outputPath).writeAsString('${result.text}\n');
   }
 }

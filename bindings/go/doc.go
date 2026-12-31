@@ -4,8 +4,9 @@
 //   - Plug-and-play pipeline: ModelStore (HTTPS/SHA-256 model downloads), OpenModel,
 //     Engine.TranscribeFile, StartSession / Engine.NewSession (live streaming dictation),
 //     and BuildHints.
-//   - Low-level primitives: Engine (Open, Transcribe, TranscribeLong), Chunker,
-//     Live, Split, MergeTexts, DecodeWAV/EncodeWAV, Canceller, Models/FindModel,
+//   - Low-level primitives: Engine (Load, Transcribe, Cancel, YieldHardware,
+//     ResumeHardware, SetHardwareListener), Chunker, Live, Split, MergeTexts,
+//     DecodeWAV/EncodeWAV, Models/FindModel,
 //     SetLogger.
 //
 // By default the package links against -lroar; set CGO_CFLAGS, CGO_LDFLAGS,

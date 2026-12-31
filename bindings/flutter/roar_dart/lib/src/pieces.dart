@@ -54,21 +54,21 @@ final class RoarPieces implements Finalizable {
         strict ? 1 : 0,
         outPtr,
       );
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         if (samplesPtr != nullptr) {
           malloc.free(samplesPtr);
         }
-        throw RoarException(RoarStatus.fromCode(status), 'roar_split');
+        throw RoarException(
+          ErrorKind.fromCode(status),
+          bindings.lastError().toDartString(),
+        );
       }
       final handle = outPtr.value;
       if (handle == nullptr) {
         if (samplesPtr != nullptr) {
           malloc.free(samplesPtr);
         }
-        throw const RoarException(
-          RoarStatus.failed,
-          'roar_split returned null',
-        );
+        throw RoarException(ErrorKind.internal, 'roar_split returned null');
       }
       return RoarPieces._(bindings, handle, samplesPtr, piecesFinalizer);
     } finally {
@@ -113,10 +113,10 @@ final class RoarPieces implements Finalizable {
         pcmOut,
         countOut,
       );
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         throw RoarException(
-          RoarStatus.fromCode(status),
-          'roar_pieces_get($index)',
+          ErrorKind.fromCode(status),
+          _bindings.lastError().toDartString(),
         );
       }
       final ref = piecePtr.ref;

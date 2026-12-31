@@ -40,7 +40,7 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
   });
 
   final RoarLibrary library;
-  final Future<({String? text, String? language, RoarStatus status})> Function(
+  final Future<({String? text, String? language, int statusCode})> Function(
     int callIndex,
     bool finalPhrase,
     String? hints,
@@ -51,7 +51,7 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
   onJob;
 
   @override
-  final RoarBackend backend = RoarBackend.vulkan;
+  final Route route = Route.gpu;
   final bool deferRelease;
 
   int callIndex = 0;
@@ -62,15 +62,6 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
   @override
   Future<Transcript> transcribe(
     Float32List samples, {
-    String? hints,
-    String? language,
-    RoarCancelToken? cancelToken,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Transcript> transcribeLong(
-    Float32List samples, {
-    bool strict = false,
     String? hints,
     String? language,
     RoarCancelToken? cancelToken,
@@ -89,10 +80,10 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
     Pointer<Utf8> textPtr = nullptr;
     Pointer<Utf8> langPtr = nullptr;
     try {
-      bindings.liveJobInit(jobPtr);
+      bindings.liveJobInit(jobPtr, sizeOf<RoarLiveJobNative>());
       var ran = false;
       var isFinal = false;
-      var status = RoarStatus.ok;
+      var statusCode = 0;
       if (bindings.liveNext(live, jobPtr) != 0) {
         ran = true;
         final jobRef = jobPtr.ref;
@@ -101,8 +92,8 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
         if (sampleCount > 0) {
           audioPtr = malloc.allocate<Float>(sampleCount * sizeOf<Float>());
           final audioStatus = bindings.liveAudio(live, audioPtr, sampleCount);
-          if (audioStatus != RoarStatus.ok.code) {
-            status = RoarStatus.fromCode(audioStatus);
+          if (audioStatus != 0) {
+            statusCode = audioStatus;
           }
         }
         final hints = fromNullableNativeUtf8(
@@ -113,7 +104,7 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
           jobRef.language,
           allowMalformed: true,
         );
-        if (status == RoarStatus.ok) {
+        if (statusCode == 0) {
           final outcome = await onJob(
             callIndex++,
             isFinal,
@@ -122,8 +113,8 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
             sampleCount,
             cancelToken,
           );
-          if (outcome.status == RoarStatus.cancelled) {
-            throw const RoarCancelledException('scripted cancel');
+          if (outcome.status == ErrorKind.cancelled) {
+            throw RoarCancelledException('scripted cancel');
           }
           if (outcome.text != null) {
             textPtr = outcome.text!.toNativeUtf8();
@@ -138,12 +129,12 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
             50.0,
             backend.code,
           );
-          status = (outcome.status != RoarStatus.ok && isFinal)
+          statusCode = (outcome.statusCode != 0 && isFinal)
               ? outcome.status
-              : RoarStatus.fromCode(accepted);
+              : accepted;
         }
       }
-      bindings.liveUpdateInit(updatePtr);
+      bindings.liveUpdateInit(updatePtr, sizeOf<RoarLiveUpdateNative>());
       bindings.liveText(live, updatePtr);
       final u = updatePtr.ref;
       final committed =
@@ -151,11 +142,11 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
       final partial =
           fromNullableNativeUtf8(u.partial, allowMalformed: true) ?? '';
       final language = fromNullableNativeUtf8(u.language, allowMalformed: true);
-      if (status != RoarStatus.ok) {
+      if (statusCode != 0) {
         throw RoarException(status, 'scripted failure');
       }
       return RoarLiveStepResult(
-        status: status,
+        statusCode: statusCode,
         detail: 'ok',
         committed: committed,
         partial: partial,
@@ -234,7 +225,7 @@ void main() {
         transcriber: _ScriptedLiveTranscriber(
           lib,
           onJob: (_, _, _, _, _, _) async =>
-              (text: 'unused', language: 'en', status: RoarStatus.ok),
+              (text: 'unused', language: 'en', statusCode: 0),
         ),
         library: lib,
         live: false,
@@ -262,7 +253,7 @@ void main() {
             final text = idx < responses.length
                 ? responses[idx]
                 : 'And welcome to Roar.';
-            return (text: text, language: 'en', status: RoarStatus.ok);
+            return (text: text, language: 'en', statusCode: 0);
           },
         );
 
@@ -315,7 +306,7 @@ void main() {
         final fake = _ScriptedLiveTranscriber(
           lib,
           onJob: (_, _, _, _, _, _) async =>
-              (text: 'should not run', language: 'en', status: RoarStatus.ok),
+              (text: 'should not run', language: 'en', statusCode: 0),
         );
         final session = DictationSession.withTranscriber(
           transcriber: fake,
@@ -335,7 +326,7 @@ void main() {
       final fake = _ScriptedLiveTranscriber(
         lib,
         onJob: (_, _, _, _, _, _) async =>
-            (text: 'unused', language: 'en', status: RoarStatus.ok),
+            (text: 'unused', language: 'en', statusCode: 0),
       );
       final session = DictationSession.withTranscriber(
         transcriber: fake,
@@ -368,9 +359,9 @@ void main() {
             if (!stepStarted.isCompleted) stepStarted.complete();
             await stepGate.future;
             if (token != null && token.isCancelled) {
-              return (text: null, language: null, status: RoarStatus.cancelled);
+              return (text: null, language: null, status: ErrorKind.cancelled);
             }
-            return (text: 'late text', language: 'en', status: RoarStatus.ok);
+            return (text: 'late text', language: 'en', statusCode: 0);
           },
         );
         final updates = <DictationTranscript>[];
@@ -405,9 +396,9 @@ void main() {
           lib,
           onJob: (idx, isFinal, hints, lang, samples, token) async {
             if (!isFinal) {
-              return (text: '你好', language: 'zh', status: RoarStatus.ok);
+              return (text: '你好', language: 'zh', statusCode: 0);
             }
-            return (text: null, language: null, status: RoarStatus.failed);
+            return (text: null, language: null, status: ErrorKind.internal);
           },
         );
         final updates = <DictationTranscript>[];
@@ -454,9 +445,9 @@ void main() {
         }
 
         final engine = await RoarEngine.load(
-          RoarEngineOptions(
+          RoarOptions(
             modelPath: modelPath!,
-            backend: RoarBackend.cpu,
+            route: Route.cpu,
             threads: 4,
           ),
           library: lib,

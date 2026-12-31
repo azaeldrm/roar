@@ -131,7 +131,7 @@ func (j LiveJob) GoString() string {
 // DefaultLiveOptions returns the native library's default live parameters.
 func DefaultLiveOptions() LiveOptions {
 	var p C.roar_live_params
-	C.roar_live_params_init_sized(&p, C.sizeof_roar_live_params)
+	C.roar_live_params_init(&p, C.sizeof_roar_live_params)
 	return LiveOptions{
 		FirstMs:    int(p.first_ms),
 		IntervalMs: int(p.interval_ms),
@@ -197,10 +197,10 @@ func NewLive(opts *LiveOptions) (*Live, error) {
 		// roar_live_params holds C pointers, so it lives in C memory.
 		p := (*C.roar_live_params)(C.calloc(1, C.sizeof_roar_live_params))
 		if p == nil {
-			return nil, &Error{Status: StatusOOM, Op: "live_create"}
+			return nil, newError(ErrorOutOfMemory, "live_create", "calloc failed", nil)
 		}
 		defer C.free(unsafe.Pointer(p))
-		C.roar_live_params_init_sized(p, C.sizeof_roar_live_params)
+		C.roar_live_params_init(p, C.sizeof_roar_live_params)
 		p.first_ms = C.int32_t(opts.FirstMs)
 		p.interval_ms = C.int32_t(opts.IntervalMs)
 		p.min_ms = C.int32_t(opts.MinMs)
@@ -214,11 +214,7 @@ func NewLive(opts *LiveOptions) (*Live, error) {
 		raw = C.roar_live_create(p)
 	}
 	if raw == nil {
-		return nil, &Error{
-			Status: StatusInvalidArg,
-			Op:     "live_create",
-			Detail: "invalid live options or out of memory",
-		}
+		return nil, newError(ErrorInvalidUse, "live_create", "invalid live options or out of memory", nil)
 	}
 	h := &liveHandle{ptr: raw}
 	l := &Live{h: h}
@@ -242,12 +238,14 @@ func (l *Live) Feed(pcm []int16) (LiveFed, error) {
 		ptr = (*C.int16_t)(unsafe.Pointer(&pcm[0]))
 	}
 	var rawFed C.roar_live_fed
-	C.roar_live_fed_init(&rawFed)
-	st := C.roar_live_feed(l.h.ptr, ptr, C.size_t(len(pcm)), &rawFed)
+	C.roar_live_fed_init(&rawFed, C.sizeof_roar_live_fed)
+	err := callWithLastError("live_feed", func() C.roar_status {
+		return C.roar_live_feed(l.h.ptr, ptr, C.size_t(len(pcm)), &rawFed)
+	})
 	runtime.KeepAlive(l)
 	runtime.KeepAlive(pcm)
-	if st != C.ROAR_OK {
-		return LiveFed{}, statusError("live_feed", st, "")
+	if err != nil {
+		return LiveFed{}, err
 	}
 	return liveFedFromC(rawFed), nil
 }
@@ -268,12 +266,14 @@ func (l *Live) FeedFloat(samples []float32) (LiveFed, error) {
 		ptr = (*C.float)(unsafe.Pointer(&samples[0]))
 	}
 	var rawFed C.roar_live_fed
-	C.roar_live_fed_init(&rawFed)
-	st := C.roar_live_feed_float(l.h.ptr, ptr, C.size_t(len(samples)), &rawFed)
+	C.roar_live_fed_init(&rawFed, C.sizeof_roar_live_fed)
+	err := callWithLastError("live_feed_float", func() C.roar_status {
+		return C.roar_live_feed_float(l.h.ptr, ptr, C.size_t(len(samples)), &rawFed)
+	})
 	runtime.KeepAlive(l)
 	runtime.KeepAlive(samples)
-	if st != C.ROAR_OK {
-		return LiveFed{}, statusError("live_feed_float", st, "")
+	if err != nil {
+		return LiveFed{}, err
 	}
 	return liveFedFromC(rawFed), nil
 }
@@ -301,11 +301,13 @@ func (l *Live) Finish(hints *string) (Finish, error) {
 		defer C.free(unsafe.Pointer(cHints))
 	}
 	var rawFinish C.roar_finish
-	C.roar_finish_init(&rawFinish)
-	st := C.roar_live_finish(l.h.ptr, cHints, &rawFinish)
+	C.roar_finish_init(&rawFinish, C.sizeof_roar_finish)
+	err := callWithLastError("live_finish", func() C.roar_status {
+		return C.roar_live_finish(l.h.ptr, cHints, &rawFinish)
+	})
 	runtime.KeepAlive(l)
-	if st != C.ROAR_OK {
-		return Finish{}, statusError("live_finish", st, "")
+	if err != nil {
+		return Finish{}, err
 	}
 	return Finish{
 		Kind:    FinishKind(rawFinish.kind),
@@ -318,10 +320,9 @@ func (l *Live) Finish(hints *string) (Finish, error) {
 }
 
 // Step transcribes the next pending job on eng, if any, and returns the latest
-// update. A failed guess is skipped; a failed or cancelled final phrase returns
-// its error while staying due. canc may be nil; when non-nil, job must be
-// non-zero.
-func (l *Live) Step(eng *Engine, canc *Canceller, job int64) (LiveUpdate, error) {
+// update. Pass job from NextJob() to allow Engine.Cancel(job), or 0 to let the
+// engine allocate one.
+func (l *Live) Step(eng *Engine, job int64) (LiveUpdate, error) {
 	if l == nil || eng == nil || eng.closed.Load() {
 		return LiveUpdate{}, ErrClosed
 	}
@@ -331,34 +332,22 @@ func (l *Live) Step(eng *Engine, canc *Canceller, job int64) (LiveUpdate, error)
 		return LiveUpdate{}, ErrClosed
 	}
 
-	eng.lock()
-	defer eng.unlock()
+	eng.mu.RLock()
+	defer eng.mu.RUnlock()
 	if eng.closed.Load() || eng.h.ptr == nil {
 		return LiveUpdate{}, ErrClosed
 	}
 
-	var rawCanc *C.roar_canceller
-	var releaseCanc func()
-	if canc != nil {
-		if job == 0 {
-			return LiveUpdate{}, &Error{Status: StatusInvalidArg, Op: "live_step", Detail: "job must be non-zero when Canceller is set"}
-		}
-		var err error
-		rawCanc, releaseCanc, err = canc.acquire()
-		if err != nil {
-			return LiveUpdate{}, err
-		}
-		defer releaseCanc()
-	}
-
 	var rawUpdate C.roar_live_update
-	C.roar_live_update_init(&rawUpdate)
-	st := C.roar_live_step(l.h.ptr, eng.h.ptr, rawCanc, C.int64_t(job), &rawUpdate)
+	C.roar_live_update_init(&rawUpdate, C.sizeof_roar_live_update)
+	err := callWithLastError("live_step", func() C.roar_status {
+		return C.roar_live_step(l.h.ptr, eng.h.ptr, C.int64_t(job), &rawUpdate)
+	})
 	update := liveUpdateFromC(rawUpdate)
 	runtime.KeepAlive(l)
 	runtime.KeepAlive(eng)
-	if st != C.ROAR_OK {
-		return update, statusError("live_step", st, "")
+	if err != nil {
+		return update, err
 	}
 	return update, nil
 }
@@ -375,7 +364,7 @@ func (l *Live) Next() (LiveJob, bool, error) {
 		return LiveJob{}, false, ErrClosed
 	}
 	var rawJob C.roar_live_job
-	C.roar_live_job_init(&rawJob)
+	C.roar_live_job_init(&rawJob, C.sizeof_roar_live_job)
 	hasJob := C.roar_live_next(l.h.ptr, &rawJob)
 	if hasJob == 0 {
 		runtime.KeepAlive(l)
@@ -411,18 +400,20 @@ func (l *Live) Audio(dst []float32) error {
 		return ErrClosed
 	}
 	if len(dst) == 0 {
-		return &Error{Status: StatusInvalidArg, Op: "live_audio", Detail: "output buffer must not be empty"}
+		return newError(ErrorInvalidUse, "live_audio", "output buffer must not be empty", nil)
 	}
-	st := C.roar_live_audio(l.h.ptr, (*C.float)(unsafe.Pointer(&dst[0])), C.size_t(len(dst)))
+	err := callWithLastError("live_audio", func() C.roar_status {
+		return C.roar_live_audio(l.h.ptr, (*C.float)(unsafe.Pointer(&dst[0])), C.size_t(len(dst)))
+	})
 	runtime.KeepAlive(l)
 	runtime.KeepAlive(dst)
-	return statusError("live_audio", st, "")
+	return err
 }
 
 // Accept records the outcome of the current job returned by Next. Pass text ==
 // nil when transcription failed. ms is the elapsed duration in milliseconds and
-// backend is the encoder backend that ran the job.
-func (l *Live) Accept(text *string, language string, ms float64, backend Backend) error {
+// route is the route that ran the job.
+func (l *Live) Accept(text *string, language string, ms float64, route Route) error {
 	if l == nil {
 		return ErrClosed
 	}
@@ -447,9 +438,11 @@ func (l *Live) Accept(text *string, language string, ms float64, backend Backend
 	if cLang != nil {
 		defer C.free(unsafe.Pointer(cLang))
 	}
-	st := C.roar_live_accept(l.h.ptr, cText, cLang, C.double(ms), C.roar_backend(backend))
+	err = callWithLastError("live_accept", func() C.roar_status {
+		return C.roar_live_accept(l.h.ptr, cText, cLang, C.double(ms), C.roar_route(route))
+	})
 	runtime.KeepAlive(l)
-	return statusError("live_accept", st, "")
+	return err
 }
 
 // Text returns the latest text state with owned copies of Committed, Partial,
@@ -464,12 +457,14 @@ func (l *Live) Text() (LiveUpdate, error) {
 		return LiveUpdate{}, ErrClosed
 	}
 	var rawUpdate C.roar_live_update
-	C.roar_live_update_init(&rawUpdate)
-	st := C.roar_live_text(l.h.ptr, &rawUpdate)
+	C.roar_live_update_init(&rawUpdate, C.sizeof_roar_live_update)
+	err := callWithLastError("live_text", func() C.roar_status {
+		return C.roar_live_text(l.h.ptr, &rawUpdate)
+	})
 	update := liveUpdateFromC(rawUpdate)
 	runtime.KeepAlive(l)
-	if st != C.ROAR_OK {
-		return LiveUpdate{}, statusError("live_text", st, "")
+	if err != nil {
+		return LiveUpdate{}, err
 	}
 	return update, nil
 }

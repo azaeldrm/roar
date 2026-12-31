@@ -16,7 +16,7 @@ import (
 // DefaultChunkerOptions returns the native library's default chunker parameters.
 func DefaultChunkerOptions() ChunkerOptions {
 	var p C.roar_chunker_params
-	C.roar_chunker_params_init(&p)
+	C.roar_chunker_params_init(&p, C.sizeof_roar_chunker_params)
 	return ChunkerOptions{
 		Rate:              int(p.rate),
 		MinMs:             int(p.min_ms),
@@ -70,7 +70,7 @@ func NewChunker(opts *ChunkerOptions) (*Chunker, error) {
 		raw = C.roar_chunker_create(nil)
 	} else {
 		var p C.roar_chunker_params
-		C.roar_chunker_params_init(&p)
+		C.roar_chunker_params_init(&p, C.sizeof_roar_chunker_params)
 		p.rate = C.int32_t(opts.Rate)
 		p.min_ms = C.int32_t(opts.MinMs)
 		p.max_ms = C.int32_t(opts.MaxMs)
@@ -81,11 +81,7 @@ func NewChunker(opts *ChunkerOptions) (*Chunker, error) {
 		raw = C.roar_chunker_create(&p)
 	}
 	if raw == nil {
-		return nil, &Error{
-			Status: StatusInvalidArg,
-			Op:     "chunker_create",
-			Detail: "invalid chunker options or out of memory",
-		}
+		return nil, newError(ErrorInvalidUse, "chunker_create", "invalid chunker options or out of memory", nil)
 	}
 	h := &chunkerHandle{ptr: raw}
 	c := &Chunker{h: h}
@@ -99,7 +95,7 @@ func (c *Chunker) appendPCMLocked(block []int16) (int, error) {
 		return c.h.len, nil
 	}
 	if c.h.len > math.MaxInt32-n {
-		return 0, &Error{Status: StatusInvalidArg, Op: "chunker", Detail: "PCM buffer exceeds int32 sample limit"}
+		return 0, newError(ErrorInvalidUse, "chunker", "PCM buffer exceeds int32 sample limit", nil)
 	}
 	need := c.h.len + n
 	if need > c.h.cap {
@@ -115,7 +111,7 @@ func (c *Chunker) appendPCMLocked(block []int16) (int, error) {
 		}
 		newPtr := C.realloc(unsafe.Pointer(c.h.pcm), C.size_t(newCap)*C.sizeof_int16_t)
 		if newPtr == nil {
-			return 0, &Error{Status: StatusOOM, Op: "chunker"}
+			return 0, newError(ErrorOutOfMemory, "chunker", "realloc failed", nil)
 		}
 		c.h.pcm = (*C.int16_t)(newPtr)
 		c.h.cap = newCap
@@ -170,12 +166,14 @@ func (c *Chunker) Capture(block []int16) (Block, error) {
 		return Block{}, err
 	}
 	var rawBlock C.roar_block
-	C.roar_block_init(&rawBlock)
-	st := C.roar_chunker_capture(c.h.ptr, c.h.pcm, C.int32_t(offset), C.int32_t(len(block)), &rawBlock)
+	C.roar_block_init(&rawBlock, C.sizeof_roar_block)
+	err = callWithLastError("chunker_capture", func() C.roar_status {
+		return C.roar_chunker_capture(c.h.ptr, c.h.pcm, C.int32_t(offset), C.int32_t(len(block)), &rawBlock)
+	})
 	runtime.KeepAlive(c)
-	if st != C.ROAR_OK {
+	if err != nil {
 		c.h.len = offset
-		return Block{}, statusError("chunker_capture", st, "")
+		return Block{}, err
 	}
 	if rawBlock.muted != 0 {
 		// Muted blocks are not fed into C's total_samples; roll back the buffer tail.
@@ -209,11 +207,13 @@ func (c *Chunker) Finish(strict bool) (Finish, error) {
 		strictFlag = 1
 	}
 	var rawFinish C.roar_finish
-	C.roar_finish_init(&rawFinish)
-	st := C.roar_chunker_finish(c.h.ptr, c.h.pcm, strictFlag, &rawFinish)
+	C.roar_finish_init(&rawFinish, C.sizeof_roar_finish)
+	err := callWithLastError("chunker_finish", func() C.roar_status {
+		return C.roar_chunker_finish(c.h.ptr, c.h.pcm, strictFlag, &rawFinish)
+	})
 	runtime.KeepAlive(c)
-	if st != C.ROAR_OK {
-		return Finish{}, statusError("chunker_finish", st, "")
+	if err != nil {
+		return Finish{}, err
 	}
 	return Finish{
 		Kind:    FinishKind(rawFinish.kind),
@@ -263,7 +263,7 @@ func (c *Chunker) Describe() (string, error) {
 	p := C.roar_chunker_describe(c.h.ptr)
 	runtime.KeepAlive(c)
 	if p == nil {
-		return "", &Error{Status: StatusOOM, Op: "chunker_describe"}
+		return "", newError(ErrorOutOfMemory, "chunker_describe", "allocation failed", nil)
 	}
 	return goStringAndFree(p), nil
 }
@@ -280,21 +280,23 @@ func (c *Chunker) ReadPiece(start, end int) ([]float32, error) {
 		return nil, ErrClosed
 	}
 	if start < 0 || end < start || end > c.h.len {
-		return nil, &Error{Status: StatusInvalidArg, Op: "chunker_read_piece", Detail: "invalid sample range"}
+		return nil, newError(ErrorInvalidUse, "chunker_read_piece", "invalid sample range", nil)
 	}
 	outLen := int(C.roar_piece_samples(C.int32_t(start), C.int32_t(end)))
 	out := make([]float32, outLen)
-	st := C.roar_pcm16_to_float(
-		c.h.pcm,
-		C.int32_t(start),
-		C.int32_t(end),
-		(*C.float)(unsafe.Pointer(&out[0])),
-		C.size_t(outLen),
-	)
+	err := callWithLastError("chunker_read_piece", func() C.roar_status {
+		return C.roar_pcm16_to_float(
+			c.h.pcm,
+			C.int32_t(start),
+			C.int32_t(end),
+			(*C.float)(unsafe.Pointer(&out[0])),
+			C.size_t(outLen),
+		)
+	})
 	runtime.KeepAlive(c)
 	runtime.KeepAlive(out)
-	if st != C.ROAR_OK {
-		return nil, statusError("chunker_read_piece", st, "")
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

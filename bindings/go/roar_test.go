@@ -27,27 +27,32 @@ func synthSineFloat32(n int, freqHz float64, amp float32) []float32 {
 	return out
 }
 
-func TestABIVersionAndStatusNames(t *testing.T) {
+func TestABIVersionAndErrorKindNames(t *testing.T) {
 	if got := ABIVersion(); got != ExpectedABIVersion {
 		t.Fatalf("ABIVersion() = %d, want %d", got, ExpectedABIVersion)
 	}
 	cases := []struct {
-		status Status
-		want   string
+		kind ErrorKind
+		want string
 	}{
-		{StatusOK, "ok"},
-		{StatusInvalidArg, "invalid_arg"},
-		{StatusOOM, "oom"},
-		{StatusLoad, "load"},
-		{StatusBackend, "backend"},
-		{StatusCancelled, "cancelled"},
-		{StatusFailed, "failed"},
-		{StatusFormat, "format"},
-		{Status(99), "unknown"},
+		{ErrorKind(0), "OK"},
+		{ErrorInvalidUse, "INVALID_USE"},
+		{ErrorOutOfMemory, "OUT_OF_MEMORY"},
+		{ErrorModelInvalid, "MODEL_INVALID"},
+		{ErrorHardwareFailed, "HARDWARE_FAILED"},
+		{ErrorNPUBusy, "NPU_BUSY"},
+		{ErrorEngineBusy, "ENGINE_BUSY"},
+		{ErrorCancelled, "CANCELLED"},
+		{ErrorTimeout, "TIMEOUT"},
+		{ErrorInput, "INPUT"},
+		{ErrorInputTooLong, "INPUT_TOO_LONG"},
+		{ErrorPermission, "PERMISSION"},
+		{ErrorInternal, "INTERNAL"},
+		{ErrorKind(99), "UNKNOWN"},
 	}
 	for _, tc := range cases {
-		if got := tc.status.String(); got != tc.want {
-			t.Errorf("Status(%d).String() = %q, want %q", tc.status, got, tc.want)
+		if got := tc.kind.String(); got != tc.want {
+			t.Errorf("ErrorKind(%d).String() = %q, want %q", tc.kind, got, tc.want)
 		}
 	}
 }
@@ -74,11 +79,11 @@ func TestCatalog(t *testing.T) {
 		}
 	}
 
-	if _, err := FindModel("nonexistent-model-id"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("FindModel(unknown) error = %v, want ErrInvalidArg", err)
+	if _, err := FindModel("nonexistent-model-id"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("FindModel(unknown) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := FindModel("whisper\x00extra"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("FindModel(interior NUL) error = %v, want ErrInvalidArg", err)
+	if _, err := FindModel("whisper\x00extra"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("FindModel(interior NUL) error = %v, want ErrInvalidUse", err)
 	}
 }
 
@@ -119,15 +124,15 @@ func TestWAVRoundTripAndErrors(t *testing.T) {
 		t.Fatalf("len(emptyOut) = %d, want 0", len(emptyOut))
 	}
 
-	// Bad WAV inputs must return ErrFormat with a diagnostic detail.
+	// Bad WAV inputs must return ErrInput with a diagnostic detail.
 	for name, bad := range map[string][]byte{
 		"empty":   nil,
 		"short":   []byte("RIFF"),
 		"garbage": []byte("this is definitely not a valid wav file header at all 0123456789"),
 	} {
 		_, err := DecodeWAV(bad)
-		if !errors.Is(err, ErrFormat) {
-			t.Errorf("DecodeWAV(%s) error = %v, want ErrFormat", name, err)
+		if !errors.Is(err, ErrInput) {
+			t.Errorf("DecodeWAV(%s) error = %v, want ErrInput", name, err)
 			continue
 		}
 		var re *Error
@@ -169,11 +174,11 @@ func TestPCM16ToFloatPadding(t *testing.T) {
 	}
 
 	// Invalid range rejected.
-	if _, err := PCM16ToFloat(pcm, 2, 1); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("PCM16ToFloat(2, 1) error = %v, want ErrInvalidArg", err)
+	if _, err := PCM16ToFloat(pcm, 2, 1); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("PCM16ToFloat(2, 1) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := PCM16ToFloat(pcm, 0, len(pcm)+1); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("PCM16ToFloat(out of bounds) error = %v, want ErrInvalidArg", err)
+	if _, err := PCM16ToFloat(pcm, 0, len(pcm)+1); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("PCM16ToFloat(out of bounds) error = %v, want ErrInvalidUse", err)
 	}
 }
 
@@ -185,13 +190,13 @@ func TestChunkerBadParamsAndLifecycle(t *testing.T) {
 
 	bad := def
 	bad.Rate = 0
-	if _, err := NewChunker(&bad); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("NewChunker(rate=0) error = %v, want ErrInvalidArg", err)
+	if _, err := NewChunker(&bad); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("NewChunker(rate=0) error = %v, want ErrInvalidUse", err)
 	}
 	bad = def
 	bad.MinMs = bad.MaxMs + 1000
-	if _, err := NewChunker(&bad); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("NewChunker(min>max) error = %v, want ErrInvalidArg", err)
+	if _, err := NewChunker(&bad); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("NewChunker(min>max) error = %v, want ErrInvalidUse", err)
 	}
 
 	c, err := NewChunker(nil)
@@ -496,14 +501,14 @@ func TestMergeTexts(t *testing.T) {
 		t.Fatalf("MergeTexts(hints) = %q, expected preserved hint capitalization", withHints)
 	}
 
-	if _, err := MergeTexts("a\x00b", "c", false, ""); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("MergeTexts(interior NUL prev) error = %v, want ErrInvalidArg", err)
+	if _, err := MergeTexts("a\x00b", "c", false, ""); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("MergeTexts(interior NUL prev) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := MergeTexts("a", "b\x00c", false, ""); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("MergeTexts(interior NUL next) error = %v, want ErrInvalidArg", err)
+	if _, err := MergeTexts("a", "b\x00c", false, ""); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("MergeTexts(interior NUL next) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := MergeTexts("a", "b", false, "x\x00y"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("MergeTexts(interior NUL hints) error = %v, want ErrInvalidArg", err)
+	if _, err := MergeTexts("a", "b", false, "x\x00y"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("MergeTexts(interior NUL hints) error = %v, want ErrInvalidUse", err)
 	}
 }
 
@@ -534,13 +539,13 @@ func TestLogCallbackAndPanicRecovery(t *testing.T) {
 	})
 
 	// Loading a missing model file triggers a native warn log line.
-	_, err := Open(EngineOptions{ModelPath: "definitely-does-not-exist.gguf"})
-	if !errors.Is(err, ErrLoad) {
-		t.Fatalf("Open(missing) error = %v, want ErrLoad", err)
+	_, err := Load(Options{ModelPath: "definitely-does-not-exist.gguf"})
+	if !errors.Is(err, ErrModelInvalid) {
+		t.Fatalf("Load(missing) error = %v, want ErrModelInvalid", err)
 	}
 	var re *Error
 	if !errors.As(err, &re) || re.Detail == "" {
-		t.Fatalf("Open(missing) expected non-empty detail, got %v", err)
+		t.Fatalf("Load(missing) expected non-empty detail, got %v", err)
 	}
 
 	mu.Lock()
@@ -556,17 +561,14 @@ func TestLogCallbackAndPanicRecovery(t *testing.T) {
 		panicked.Store(true)
 		panic("deliberate logger panic")
 	})
-	_, err = Open(EngineOptions{ModelPath: "also-missing.gguf"})
-	if !errors.Is(err, ErrLoad) {
-		t.Fatalf("Open(missing with panicking logger) error = %v, want ErrLoad", err)
+	_, err = Load(Options{ModelPath: "also-missing.gguf"})
+	if !errors.Is(err, ErrModelInvalid) {
+		t.Fatalf("Load(missing with panicking logger) error = %v, want ErrModelInvalid", err)
 	}
 	if !panicked.Load() {
 		t.Fatal("expected panicking logger to be invoked")
 	}
 
-	// Concurrent SetLogger(fn) / SetLogger(nil) calls must keep Go state and
-	// native roar_log_set consistent, and calling SetLogger from inside the
-	// callback itself must not deadlock.
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
@@ -583,7 +585,7 @@ func TestLogCallbackAndPanicRecovery(t *testing.T) {
 					SetLogger(nil)
 				}
 				if i%10 == 0 {
-					_, _ = Open(EngineOptions{ModelPath: "missing-for-log-race.gguf"})
+					_, _ = Load(Options{ModelPath: "missing-for-log-race.gguf"})
 				}
 			}
 		}(g)
@@ -594,7 +596,7 @@ func TestLogCallbackAndPanicRecovery(t *testing.T) {
 	SetLogger(func(level LogLevel, line string) {
 		finalHits.Add(1)
 	})
-	_, _ = Open(EngineOptions{ModelPath: "missing-after-race.gguf"})
+	_, _ = Load(Options{ModelPath: "missing-after-race.gguf"})
 	if finalHits.Load() == 0 {
 		t.Fatal("expected final SetLogger callback to receive native log line after concurrent toggles")
 	}
@@ -603,31 +605,33 @@ func TestLogCallbackAndPanicRecovery(t *testing.T) {
 	SetLogger(nil)
 }
 
-func TestOpenValidationAndInteriorNUL(t *testing.T) {
-	if _, err := Open(EngineOptions{}); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Open(empty path) error = %v, want ErrInvalidArg", err)
+func TestLoadValidationAndInteriorNUL(t *testing.T) {
+	if _, err := Load(Options{}); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("Load(empty path) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := Open(EngineOptions{ModelPath: "model\x00.gguf"}); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Open(NUL model_path) error = %v, want ErrInvalidArg", err)
+	if _, err := Load(Options{ModelPath: "model\x00.gguf"}); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("Load(NUL model_path) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := Open(EngineOptions{ModelPath: "m.gguf", DSPLibDir: "dsp\x00dir"}); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Open(NUL dsp_lib_dir) error = %v, want ErrInvalidArg", err)
+	if _, err := Load(Options{ModelPath: "m.gguf", DSPLibDir: "dsp\x00dir"}); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("Load(NUL dsp_lib_dir) error = %v, want ErrInvalidUse", err)
 	}
-	if _, err := Open(EngineOptions{ModelPath: "m.gguf", PipelineCacheDir: "cache\x00dir"}); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Open(NUL pipeline_cache_dir) error = %v, want ErrInvalidArg", err)
-	}
-	if _, err := Open(EngineOptions{ModelPath: "m.gguf", Backend: BackendOpenCL}); !errors.Is(err, ErrBackend) {
-		t.Fatalf("Open(BackendOpenCL) error = %v, want ErrBackend", err)
+	if _, err := Load(Options{ModelPath: "m.gguf", PipelineCacheDir: "cache\x00dir"}); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("Load(NUL pipeline_cache_dir) error = %v, want ErrInvalidUse", err)
 	}
 }
 
-func TestTranscriptPrivacyFormatting(t *testing.T) {
+func TestTranscribeResultPrivacyFormatting(t *testing.T) {
 	const secret = "PRIVATE_SPOKEN_CANARY_94721"
-	tr := Transcript{
-		Text:     secret,
-		Language: "en",
-		Detail:   "ok",
-		Timings:  Timings{MelMs: 1.5, EncodeMs: 2.5, DecodeMs: 3.5, TotalMs: 7.5},
+	tr := TranscribeResult{
+		Job:         1,
+		Route:       RouteCPU,
+		Text:        secret,
+		Language:    "en",
+		RouteDetail: "CPU",
+		MelMs:       1.5,
+		EncodeMs:    2.5,
+		DecodeMs:    3.5,
+		TotalMs:     7.5,
 	}
 
 	formatted := []string{
@@ -649,24 +653,10 @@ func TestTranscriptPrivacyFormatting(t *testing.T) {
 	}
 }
 
-func TestCancellerLifecycle(t *testing.T) {
-	c, err := NewCanceller()
-	if err != nil {
-		t.Fatalf("NewCanceller error: %v", err)
-	}
-	if err := c.Cancel(0); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Cancel(0) error = %v, want ErrInvalidArg", err)
-	}
-	if err := c.Cancel(42); err != nil {
-		t.Fatalf("Cancel(42) error: %v", err)
-	}
-	if err := c.Close(); err != nil {
-		t.Fatalf("Close error: %v", err)
-	}
-	if err := c.Close(); err != nil {
-		t.Fatalf("second Close error: %v", err)
-	}
-	if err := c.Cancel(43); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Cancel after Close error = %v, want ErrClosed", err)
+func TestNextJob(t *testing.T) {
+	a := NextJob()
+	b := NextJob()
+	if a < 1 || b <= a || b >= (1<<53) {
+		t.Fatalf("unexpected NextJob sequence: a=%d b=%d", a, b)
 	}
 }

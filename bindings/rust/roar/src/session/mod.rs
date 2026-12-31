@@ -1,14 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Streaming dictation session and reusable shared engine handle.
-//!
-//! [`DictationSession`] feeds live 16 kHz mono `i16` PCM of any block size into Roar's
-//! [`Chunker`], regroups it into 50 ms blocks, reports audio levels (~20 Hz) on the feeding
-//! thread outside every lock, transcribes cut pieces in order on one background worker thread,
-//! and merges the resulting pieces on [`DictationSession::finish`].
-//!
-//! Note on memory: Roar's live chunker indexes back into the recording's PCM buffer, so an
-//! active session retains the full recording's 16-bit PCM in memory (~115 MB per hour at 16 kHz).
 
 mod engine;
 mod options;
@@ -21,7 +13,6 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::cancel::Canceller;
 use crate::chunker::{Chunker, ChunkerOptions, FinishKind};
 use crate::error::{to_cstring, Error, Result};
 use crate::file::normalize_language;
@@ -29,7 +20,7 @@ use crate::live::{Live, LiveOptions};
 use crate::SAMPLE_RATE;
 
 pub use engine::SharedEngine;
-pub use options::{DictationEvent, DictationOptions, DictationResult};
+pub use options::{DictationEvent, DictationOptions, DictationResult, Timings};
 pub use worker::DictationCancelHandle;
 
 use engine::PieceBackend;
@@ -46,19 +37,6 @@ const DEFAULT_MIN_MS_CPU: i32 = 30_000;
 const DEFAULT_MIN_MS_ACCEL: i32 = 12_000;
 
 /// Streaming dictation session.
-///
-/// Feed 16 kHz mono `i16` audio blocks of any size with [`DictationSession::feed_pcm`], then call
-/// [`DictationSession::finish`] to obtain the merged [`DictationResult`]. Dropping an unfinished
-/// session cancels any running piece and joins the background worker thread so the
-/// [`SharedEngine`] stays immediately usable.
-///
-/// If another transcription or session currently holds the [`SharedEngine`] mutex while this
-/// session's worker is waiting to acquire it, [`DictationSession::cancel`] and `Drop` cancel only
-/// this session's own work (leaving the other job unaffected), and joining the worker waits until
-/// the other job releases the mutex.
-///
-/// Memory usage: the live chunker retains the recording's 16-bit PCM buffer (~115 MB per hour)
-/// until the session is dropped.
 pub struct DictationSession {
     chunker: Option<Chunker>,
     live: Option<Arc<Live>>,
@@ -94,7 +72,7 @@ impl fmt::Debug for DictationSession {
 impl DictationSession {
     /// Starts a new streaming dictation session using `engine` and `options`.
     pub fn start(engine: SharedEngine, options: DictationOptions) -> Result<Self> {
-        Self::start_with_backend(Box::new(engine), options)
+        Self::start_with_backend(Arc::new(engine), options)
     }
 
     /// Starts a new streaming dictation session and returns an `mpsc::Receiver` of
@@ -109,10 +87,9 @@ impl DictationSession {
     }
 
     pub(crate) fn start_with_backend(
-        backend: Box<dyn PieceBackend>,
+        backend: Arc<dyn PieceBackend>,
         options: DictationOptions,
     ) -> Result<Self> {
-        // Validate strings upfront so interior NUL fails immediately in `start`.
         if let Some(h) = options.hints.as_deref() {
             let _ = to_cstring(h)?;
         }
@@ -121,7 +98,6 @@ impl DictationSession {
             let _ = to_cstring(lang)?;
         }
 
-        let canceller = Canceller::new()?;
         let emitter = EventEmitter {
             callback: options.on_event,
             sender: options.event_sender,
@@ -144,7 +120,7 @@ impl DictationSession {
             let live = Arc::new(Live::with_options(&live_opts)?);
             let live_signal = Arc::new(LiveSignal::new());
             let state = Arc::new(SharedSessionState::new(
-                canceller,
+                Arc::clone(&backend),
                 Some(Arc::clone(&live_signal)),
             ));
             let worker_state = Arc::clone(&state);
@@ -165,7 +141,7 @@ impl DictationSession {
                     )
                 })
                 .map_err(|e| {
-                    Error::failed(format!("failed to spawn dictation worker thread: {e}"))
+                    Error::internal(format!("failed to spawn dictation worker thread: {e}"))
                 })?;
 
             return Ok(Self {
@@ -192,7 +168,7 @@ impl DictationSession {
             }
         });
         let chunker = Chunker::with_options(&ChunkerOptions::new().min_ms(min_ms))?;
-        let state = Arc::new(SharedSessionState::new(canceller, None));
+        let state = Arc::new(SharedSessionState::new(Arc::clone(&backend), None));
 
         let worker_state = Arc::clone(&state);
         let worker_config = WorkerConfig {
@@ -213,7 +189,9 @@ impl DictationSession {
                     worker_config,
                 )
             })
-            .map_err(|e| Error::failed(format!("failed to spawn dictation worker thread: {e}")))?;
+            .map_err(|e| {
+                Error::internal(format!("failed to spawn dictation worker thread: {e}"))
+            })?;
 
         Ok(Self {
             chunker: Some(chunker),
@@ -239,19 +217,12 @@ impl DictationSession {
     }
 
     /// Feeds 16 kHz mono `i16` PCM samples of any length into the session.
-    ///
-    /// Samples are regrouped into 50 ms blocks (`800` samples). Each complete block reports its
-    /// level on the calling thread outside every lock; cut pieces are queued asynchronously for
-    /// the background worker without blocking.
-    ///
-    /// Returns [`ErrorKind::Muted`] immediately if a full second of exact zeros is seen from the
-    /// start of the recording.
     pub fn feed_pcm(&mut self, samples: &[i16]) -> Result<()> {
         if self.finished {
-            return Err(Error::closed("dictation session is already finished"));
+            return Err(Error::invalid_use("dictation session is already finished"));
         }
         if self.muted {
-            return Err(Error::muted("microphone appears muted (1 s of zeros)"));
+            return Err(Error::input("microphone appears muted (1 s of zeros)"));
         }
         if self.state.is_cancelled() {
             return Err(Error::cancelled("dictation session cancelled"));
@@ -297,7 +268,7 @@ impl DictationSession {
                 self.muted = true;
                 self.state.abort_worker();
                 self.emitter.emit(DictationEvent::Muted);
-                return Err(Error::muted("microphone appears muted (1 s of zeros)"));
+                return Err(Error::input("microphone appears muted (1 s of zeros)"));
             }
             self.fed_samples += block.len() as u64;
             let elapsed_ms = self.fed_samples * 1000 / (SAMPLE_RATE as u64);
@@ -314,14 +285,14 @@ impl DictationSession {
         }
 
         let Some(chunker) = self.chunker.as_mut() else {
-            return Err(Error::closed("dictation session is closed"));
+            return Err(Error::invalid_use("dictation session is closed"));
         };
         let captured = chunker.capture(block)?;
         if captured.muted {
             self.muted = true;
             self.state.abort_worker();
             self.emitter.emit(DictationEvent::Muted);
-            return Err(Error::muted("microphone appears muted (1 s of zeros)"));
+            return Err(Error::input("microphone appears muted (1 s of zeros)"));
         }
         let elapsed_ms = (chunker.pcm().len() as u64) * 1000 / (SAMPLE_RATE as u64);
         self.emitter.emit(DictationEvent::Level {
@@ -344,19 +315,17 @@ impl DictationSession {
 
     /// Stops recording, processes any partial trailing block and queued pieces, and returns the
     /// merged [`DictationResult`].
-    ///
-    /// Calling `finish` a second time returns [`ErrorKind::Closed`] rather than hanging.
     pub fn finish(&mut self) -> Result<DictationResult> {
         let stop_started = Instant::now();
         if self.finished {
-            return Err(Error::closed("dictation session is already finished"));
+            return Err(Error::invalid_use("dictation session is already finished"));
         }
         self.finished = true;
 
         if self.muted {
             self.state.abort_worker();
             self.shutdown_worker();
-            return Err(Error::muted("microphone appears muted (1 s of zeros)"));
+            return Err(Error::input("microphone appears muted (1 s of zeros)"));
         }
         if self.state.is_cancelled() {
             self.state.abort_worker();
@@ -364,7 +333,6 @@ impl DictationSession {
             return Err(Error::cancelled("dictation session cancelled"));
         }
 
-        // Process partial trailing block (< 50 ms) if any.
         let leftover = std::mem::take(&mut self.pending);
         if !leftover.is_empty() {
             if let Err(err) = self.capture_block(&leftover) {
@@ -401,7 +369,7 @@ impl DictationSession {
                 return Err(err);
             }
             if fin.kind == FinishKind::Silent || outcome.text.is_empty() {
-                return Err(Error::silent("no speech heard"));
+                return Err(Error::input("no speech heard"));
             }
 
             let wait_after_stop_ms = stop_started.elapsed().as_secs_f64() * 1000.0;
@@ -418,7 +386,7 @@ impl DictationSession {
         let Some(chunker) = self.chunker.as_mut() else {
             self.state.abort_worker();
             self.shutdown_worker();
-            return Err(Error::closed("dictation session is closed"));
+            return Err(Error::invalid_use("dictation session is closed"));
         };
         let fin = match chunker.finish(self.strict) {
             Ok(f) => f,
@@ -436,7 +404,7 @@ impl DictationSession {
                 if self.state.is_cancelled() {
                     return Err(Error::cancelled("dictation session cancelled"));
                 }
-                return Err(Error::silent("no speech heard"));
+                return Err(Error::input("no speech heard"));
             }
             FinishKind::Single => {
                 let samples = match chunker.range_audio(fin.start, fin.end) {
@@ -481,11 +449,10 @@ impl DictationSession {
             FinishKind::Unknown(code) => {
                 self.state.abort_worker();
                 self.shutdown_worker();
-                return Err(Error::failed(format!("unknown finish kind {code}")));
+                return Err(Error::internal(format!("unknown finish kind {code}")));
             }
         }
 
-        // Close the work channel so the worker exits after finishing queued items.
         drop(self.work_tx.take());
         let outcome = self.join_worker()?;
         self.emitter.clear_sender();
@@ -497,7 +464,7 @@ impl DictationSession {
             return Err(err);
         }
         if outcome.text.trim().is_empty() {
-            return Err(Error::silent("no speech heard"));
+            return Err(Error::input("no speech heard"));
         }
 
         let wait_after_stop_ms = stop_started.elapsed().as_secs_f64() * 1000.0;
@@ -512,13 +479,6 @@ impl DictationSession {
     }
 
     /// Cancels the session immediately, aborts any running piece, and joins the worker thread.
-    ///
-    /// If another session or call currently holds the [`SharedEngine`] mutex while this session's
-    /// worker is waiting for it, `cancel` cancels only this session's work and waits for the other
-    /// job to release the mutex before returning.
-    ///
-    /// Calling `cancel` multiple times is safe. Subsequent `feed_pcm` or `finish` calls fail with
-    /// [`ErrorKind::Cancelled`] (or [`ErrorKind::Closed`] if already finished).
     pub fn cancel(&mut self) {
         self.state.cancel();
         self.shutdown_worker();
@@ -534,11 +494,11 @@ impl DictationSession {
 
     fn join_worker(&mut self) -> Result<WorkerOutcome> {
         let Some(handle) = self.worker.take() else {
-            return Err(Error::closed("dictation worker already stopped"));
+            return Err(Error::invalid_use("dictation worker already stopped"));
         };
         handle
             .join()
-            .map_err(|_| Error::failed("dictation worker thread panicked"))
+            .map_err(|_| Error::internal("dictation worker thread panicked"))
     }
 }
 

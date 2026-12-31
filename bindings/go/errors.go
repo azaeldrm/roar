@@ -9,6 +9,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -30,42 +31,58 @@ const (
 	MaxPieceSamples = C.ROAR_MAX_PIECE_SAMPLES
 )
 
-// Status mirrors C roar_status values.
-type Status int32
+// ErrorKind mirrors C roar_status values (Draft 7 shared engine contract, Section 3).
+type ErrorKind int32
 
 const (
-	StatusOK         Status = C.ROAR_OK
-	StatusInvalidArg Status = C.ROAR_ERR_INVALID_ARG
-	StatusOOM        Status = C.ROAR_ERR_OOM
-	StatusLoad       Status = C.ROAR_ERR_LOAD
-	StatusBackend    Status = C.ROAR_ERR_BACKEND
-	StatusCancelled  Status = C.ROAR_ERR_CANCELLED
-	StatusFailed     Status = C.ROAR_ERR_FAILED
-	StatusFormat     Status = C.ROAR_ERR_FORMAT
+	ErrorInvalidUse     ErrorKind = C.ROAR_ERR_INVALID_USE
+	ErrorOutOfMemory    ErrorKind = C.ROAR_ERR_OUT_OF_MEMORY
+	ErrorModelInvalid   ErrorKind = C.ROAR_ERR_MODEL_INVALID
+	ErrorHardwareFailed ErrorKind = C.ROAR_ERR_HARDWARE_FAILED
+	ErrorNPUBusy        ErrorKind = C.ROAR_ERR_NPU_BUSY
+	ErrorEngineBusy     ErrorKind = C.ROAR_ERR_ENGINE_BUSY
+	ErrorCancelled      ErrorKind = C.ROAR_ERR_CANCELLED
+	ErrorTimeout        ErrorKind = C.ROAR_ERR_TIMEOUT
+	ErrorInput          ErrorKind = C.ROAR_ERR_INPUT
+	ErrorInputTooLong   ErrorKind = C.ROAR_ERR_INPUT_TOO_LONG
+	ErrorPermission     ErrorKind = C.ROAR_ERR_PERMISSION
+	ErrorInternal       ErrorKind = C.ROAR_ERR_INTERNAL
 )
 
-// String returns the C library's canonical name for the status code.
-func (s Status) String() string {
-	p := C.roar_status_name(C.roar_status(s))
+// Retryable reports whether the same call can succeed later without changes by the app.
+func (k ErrorKind) Retryable() bool {
+	return k == ErrorNPUBusy || k == ErrorEngineBusy
+}
+
+// String returns the C library's canonical name for the error kind.
+func (k ErrorKind) String() string {
+	p := C.roar_status_name(C.roar_status(k))
 	if p == nil {
-		return "unknown"
+		return "UNKNOWN"
 	}
 	return C.GoString(p)
 }
 
 // Sentinel errors returned by this package. Use errors.Is to test for them.
 var (
-	ErrInvalidArg  = errors.New("roar: invalid argument")
-	ErrOOM         = errors.New("roar: out of memory")
-	ErrLoad        = errors.New("roar: model load failed")
-	ErrBackend     = errors.New("roar: backend unavailable")
-	ErrCancelled   = errors.New("roar: cancelled")
-	ErrFailed      = errors.New("roar: transcription failed")
-	ErrFormat      = errors.New("roar: invalid audio format")
-	ErrClosed      = errors.New("roar: handle closed")
+	ErrInvalidUse     = errors.New("roar: invalid use")
+	ErrOutOfMemory    = errors.New("roar: out of memory")
+	ErrModelInvalid   = errors.New("roar: model invalid")
+	ErrHardwareFailed = errors.New("roar: hardware failed")
+	ErrNPUBusy        = errors.New("roar: NPU busy")
+	ErrEngineBusy     = errors.New("roar: engine busy")
+	ErrCancelled      = errors.New("roar: cancelled")
+	ErrTimeout        = errors.New("roar: timeout")
+	ErrInput          = errors.New("roar: invalid input")
+	ErrInputTooLong   = errors.New("roar: input too long")
+	ErrPermission     = errors.New("roar: permission denied")
+	ErrInternal       = errors.New("roar: internal error")
+
+	// Session/store convenience sentinels.
+	ErrClosed      = &Error{Kind: ErrorInvalidUse, Op: "handle", Detail: "handle closed"}
 	ErrABIMismatch = errors.New("roar: ABI version mismatch")
-	ErrMuted       = errors.New("roar: microphone muted")
-	ErrNoSpeech    = errors.New("roar: no speech detected")
+	ErrMuted       = &Error{Kind: ErrorInput, Op: "audio", Detail: "microphone muted"}
+	ErrNoSpeech    = &Error{Kind: ErrorInput, Op: "audio", Detail: "no speech detected"}
 	ErrConnection  = errors.New("roar: download connection failed")
 	ErrServer      = errors.New("roar: download server error")
 	ErrSpace       = errors.New("roar: not enough disk space")
@@ -73,8 +90,6 @@ var (
 )
 
 // DownloadError describes a model download or verification failure in ModelStore.
-// Use errors.Is with ErrConnection, ErrServer, ErrSpace, ErrChecksum, ErrCancelled,
-// or context errors to classify the failure.
 type DownloadError struct {
 	ModelID    string
 	Op         string
@@ -117,8 +132,6 @@ func (e *DownloadError) Error() string {
 	return b.String()
 }
 
-// Unwrap exposes Kind (such as ErrConnection, ErrServer, ErrSpace, ErrChecksum,
-// or ErrCancelled) and any underlying Cause (such as ctx.Err()).
 func (e *DownloadError) Unwrap() []error {
 	if e == nil {
 		return nil
@@ -133,34 +146,55 @@ func (e *DownloadError) Unwrap() []error {
 	return errs
 }
 
-func sentinelForStatus(s Status) error {
-	switch s {
-	case StatusInvalidArg:
-		return ErrInvalidArg
-	case StatusOOM:
-		return ErrOOM
-	case StatusLoad:
-		return ErrLoad
-	case StatusBackend:
-		return ErrBackend
-	case StatusCancelled:
+func sentinelForKind(k ErrorKind) error {
+	switch k {
+	case ErrorInvalidUse:
+		return ErrInvalidUse
+	case ErrorOutOfMemory:
+		return ErrOutOfMemory
+	case ErrorModelInvalid:
+		return ErrModelInvalid
+	case ErrorHardwareFailed:
+		return ErrHardwareFailed
+	case ErrorNPUBusy:
+		return ErrNPUBusy
+	case ErrorEngineBusy:
+		return ErrEngineBusy
+	case ErrorCancelled:
 		return ErrCancelled
-	case StatusFailed:
-		return ErrFailed
-	case StatusFormat:
-		return ErrFormat
+	case ErrorTimeout:
+		return ErrTimeout
+	case ErrorInput:
+		return ErrInput
+	case ErrorInputTooLong:
+		return ErrInputTooLong
+	case ErrorPermission:
+		return ErrPermission
+	case ErrorInternal:
+		return ErrInternal
 	default:
-		return nil
+		return ErrInternal
 	}
 }
 
 // Error describes a failure returned by the Roar native library or connector.
 // It never contains spoken transcript text.
 type Error struct {
-	Status Status
-	Op     string
-	Detail string
-	Cause  error
+	Kind      ErrorKind
+	Retryable bool
+	Op        string
+	Detail    string
+	Cause     error
+}
+
+func newError(kind ErrorKind, op, detail string, cause error) *Error {
+	return &Error{
+		Kind:      kind,
+		Retryable: kind.Retryable(),
+		Op:        op,
+		Detail:    detail,
+		Cause:     cause,
+	}
 }
 
 func (e *Error) Error() string {
@@ -174,7 +208,7 @@ func (e *Error) Error() string {
 		b.WriteString(e.Op)
 	}
 	b.WriteString(": ")
-	b.WriteString(e.Status.String())
+	b.WriteString(e.Kind.String())
 	if e.Detail != "" {
 		b.WriteString(" (")
 		b.WriteString(e.Detail)
@@ -193,7 +227,7 @@ func (e *Error) Unwrap() []error {
 		return nil
 	}
 	var errs []error
-	if s := sentinelForStatus(e.Status); s != nil {
+	if s := sentinelForKind(e.Kind); s != nil {
 		errs = append(errs, s)
 	}
 	if e.Cause != nil {
@@ -206,11 +240,23 @@ func statusError(op string, st C.roar_status, detail string) error {
 	if st == C.ROAR_OK {
 		return nil
 	}
-	return &Error{
-		Status: Status(st),
-		Op:     op,
-		Detail: detail,
+	return newError(ErrorKind(st), op, detail, nil)
+}
+
+// callWithLastError runs fn and, on failure, reads roar_last_error() on the EXACT
+// same locked OS thread as required by Draft 7 Section 5.
+func callWithLastError(op string, fn func() C.roar_status) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	st := fn()
+	if st == C.ROAR_OK {
+		return nil
 	}
+	var detail string
+	if p := C.roar_last_error(); p != nil {
+		detail = C.GoString(p)
+	}
+	return newError(ErrorKind(st), op, detail, nil)
 }
 
 // ABIVersion returns the ABI revision reported by the loaded native library.
@@ -227,12 +273,12 @@ func checkABI() error {
 	abiCheckOnce.Do(func() {
 		got := ABIVersion()
 		if got != ExpectedABIVersion {
-			abiCheckErr = &Error{
-				Status: StatusInvalidArg,
-				Op:     "abi",
-				Detail: fmt.Sprintf("expected ABI version %d, library reported %d", ExpectedABIVersion, got),
-				Cause:  ErrABIMismatch,
-			}
+			abiCheckErr = newError(
+				ErrorInternal,
+				"abi",
+				fmt.Sprintf("expected ABI version %d, library reported %d", ExpectedABIVersion, got),
+				ErrABIMismatch,
+			)
 		}
 	})
 	return abiCheckErr
@@ -240,11 +286,7 @@ func checkABI() error {
 
 func validateNoNUL(op, field, s string) error {
 	if strings.IndexByte(s, 0) >= 0 {
-		return &Error{
-			Status: StatusInvalidArg,
-			Op:     op,
-			Detail: field + " contains interior NUL byte",
-		}
+		return newError(ErrorInvalidUse, op, field+" contains interior NUL byte", nil)
 	}
 	return nil
 }

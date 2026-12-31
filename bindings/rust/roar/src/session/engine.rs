@@ -5,80 +5,86 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{Backend, Engine, EngineOptions, RunOptions, Transcript};
+use crate::engine::{Engine, RoarOptions, Route, TranscribeOptions, TranscribeResult};
 use crate::error::{Error, Result};
 use crate::file::{transcribe_file, FileOptions};
 
 /// Cloneable, thread-safe wrapper around an [`Engine`] for reuse across [`DictationSession`]s.
 ///
-/// Internally holds an `Arc<Mutex<Engine>>`. Only one transcription runs at a time, and when a
-/// [`DictationSession`] finishes or is cancelled/dropped, the same `SharedEngine` is immediately
-/// ready for the next session or file transcription.
+/// Serializes transcription jobs through an internal mutex while allowing [`SharedEngine::cancel`],
+/// [`SharedEngine::yield_hardware`], [`SharedEngine::resume_hardware`], and [`SharedEngine::route`]
+/// to run from any thread without waiting for an active transcription.
 #[derive(Clone)]
 pub struct SharedEngine {
-    inner: Arc<Mutex<Engine>>,
-    backend: Backend,
-    decoder_backend: Backend,
+    engine: Arc<Engine>,
+    job_lock: Arc<Mutex<()>>,
+    route: Route,
 }
 
 impl SharedEngine {
-    /// Wraps an already loaded [`Engine`], caching its encoder and decoder backends so
-    /// [`SharedEngine::backend`], [`SharedEngine::decoder_backend`], and
-    /// [`DictationSession::start`] never block on an active transcription.
+    /// Wraps an already loaded [`Engine`].
     pub fn new(engine: Engine) -> Self {
-        let backend = engine.backend();
-        let decoder_backend = engine.decoder_backend();
+        let route = engine.route();
         Self {
-            inner: Arc::new(Mutex::new(engine)),
-            backend,
-            decoder_backend,
+            engine: Arc::new(engine),
+            job_lock: Arc::new(Mutex::new(())),
+            route,
         }
     }
 
     /// Loads an [`Engine`] from `options` and wraps it in a `SharedEngine`.
-    pub fn load(options: &EngineOptions) -> Result<Self> {
+    pub fn load(options: &RoarOptions) -> Result<Self> {
         Engine::load(options).map(Self::new)
     }
 
-    /// Runs a closure with exclusive access to the underlying [`Engine`].
-    pub fn with_engine<R>(&self, f: impl FnOnce(&mut Engine) -> R) -> R {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+    /// Runs a closure with exclusive job access to the underlying [`Engine`].
+    pub fn with_engine<R>(&self, f: impl FnOnce(&Engine) -> R) -> R {
+        let _guard = self.job_lock.lock().unwrap_or_else(|e| e.into_inner());
+        f(&self.engine)
     }
 
-    /// Returns the compute backend loaded for the encoder without acquiring the engine mutex.
-    pub fn backend(&self) -> Backend {
-        self.backend
+    /// Returns the compute route cached when this `SharedEngine` was created.
+    pub fn route(&self) -> Route {
+        self.engine.route()
     }
 
-    /// Returns the compute backend loaded for the decoder without acquiring the engine mutex.
-    pub fn decoder_backend(&self) -> Backend {
-        self.decoder_backend
+    /// Returns the cached initial route without locking.
+    pub fn cached_route(&self) -> Route {
+        self.route
     }
 
     /// Returns `true` if [`SharedEngine::close`] has been called.
     pub fn is_closed(&self) -> bool {
-        self.with_engine(|e| e.is_closed())
+        self.engine.is_closed()
+    }
+
+    /// Cancels `job` (or the current job when `job == 0`) without acquiring the job mutex.
+    pub fn cancel(&self, job: i64) {
+        self.engine.cancel(job);
+    }
+
+    /// Requests that the underlying engine yield hardware.
+    pub fn yield_hardware(&self, timeout_ms: i32) -> Result<bool> {
+        self.engine.yield_hardware(timeout_ms)
+    }
+
+    /// Resumes hardware use after [`SharedEngine::yield_hardware`].
+    pub fn resume_hardware(&self) -> Result<()> {
+        self.engine.resume_hardware()
     }
 
     /// Explicitly frees the underlying native engine. Calling `close` multiple times is safe.
     pub fn close(&self) {
-        self.with_engine(|e| e.close());
+        self.engine.close();
     }
 
-    /// Transcribes one audio piece (up to 30 s) on the shared engine.
-    pub fn transcribe(&self, samples: &[f32], options: &RunOptions) -> Result<Transcript> {
-        self.with_engine(|e| e.transcribe(samples, options))
-    }
-
-    /// Transcribes a recording of any length on the shared engine.
-    pub fn transcribe_long(
+    /// Transcribes audio of any length on the shared engine.
+    pub fn transcribe(
         &self,
         samples: &[f32],
-        strict: bool,
-        options: &RunOptions,
-    ) -> Result<Transcript> {
-        self.with_engine(|e| e.transcribe_long(samples, strict, options))
+        options: &TranscribeOptions,
+    ) -> Result<TranscribeResult> {
+        self.with_engine(|e| e.transcribe(samples, options, None))
     }
 
     /// Reads a 16 kHz mono WAV file from `path` and transcribes it on the shared engine.
@@ -86,7 +92,7 @@ impl SharedEngine {
         &self,
         path: impl AsRef<Path>,
         options: &FileOptions,
-    ) -> Result<Transcript> {
+    ) -> Result<TranscribeResult> {
         self.with_engine(|e| transcribe_file(e, path, options))
     }
 }
@@ -99,81 +105,56 @@ impl From<Engine> for SharedEngine {
 
 impl fmt::Debug for SharedEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.inner.try_lock() {
-            Ok(guard) => f
-                .debug_struct("SharedEngine")
-                .field("engine", &*guard)
-                .finish(),
-            Err(_) => f
-                .debug_struct("SharedEngine")
-                .field("backend", &self.backend)
-                .field("decoder_backend", &self.decoder_backend)
-                .field("state", &"busy")
-                .finish(),
-        }
+        f.debug_struct("SharedEngine")
+            .field("route", &self.route)
+            .field("closed", &self.is_closed())
+            .finish()
     }
 }
 
 /// Internal abstraction allowing deterministic unit/concurrency tests without loading a GGUF.
-pub(crate) trait PieceBackend: Send + 'static {
+pub(crate) trait PieceBackend: Send + Sync + 'static {
     fn encodes_on_cpu(&self) -> bool;
-    fn backend(&self) -> Backend {
+    fn route(&self) -> Route {
         if self.encodes_on_cpu() {
-            Backend::Cpu
+            Route::Cpu
         } else {
-            Backend::Vulkan
+            Route::Gpu
         }
     }
+    fn cancel(&self, job: i64);
     fn transcribe(
         &self,
         samples: &[f32],
-        options: &RunOptions,
+        options: &TranscribeOptions,
         stop: &AtomicBool,
-    ) -> Result<Transcript>;
-    fn transcribe_long(
-        &self,
-        samples: &[f32],
-        strict: bool,
-        options: &RunOptions,
-        stop: &AtomicBool,
-    ) -> Result<Transcript>;
+    ) -> Result<TranscribeResult>;
 }
 
 impl PieceBackend for SharedEngine {
     fn encodes_on_cpu(&self) -> bool {
-        self.backend == Backend::Cpu
+        self.route == Route::Cpu
     }
 
-    fn backend(&self) -> Backend {
-        self.backend
+    fn route(&self) -> Route {
+        self.engine.route()
+    }
+
+    fn cancel(&self, job: i64) {
+        self.engine.cancel(job);
     }
 
     fn transcribe(
         &self,
         samples: &[f32],
-        options: &RunOptions,
+        options: &TranscribeOptions,
         stop: &AtomicBool,
-    ) -> Result<Transcript> {
+    ) -> Result<TranscribeResult> {
         self.with_engine(|e| {
             if stop.load(Ordering::SeqCst) {
                 return Err(Error::cancelled("dictation session cancelled"));
             }
-            e.transcribe(samples, options)
-        })
-    }
-
-    fn transcribe_long(
-        &self,
-        samples: &[f32],
-        strict: bool,
-        options: &RunOptions,
-        stop: &AtomicBool,
-    ) -> Result<Transcript> {
-        self.with_engine(|e| {
-            if stop.load(Ordering::SeqCst) {
-                return Err(Error::cancelled("dictation session cancelled"));
-            }
-            e.transcribe_long(samples, strict, options)
+            e.transcribe(samples, options, None)
         })
     }
 }

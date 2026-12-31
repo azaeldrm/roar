@@ -22,7 +22,7 @@ type fakeTranscribeCall struct {
 }
 
 type fakeTranscriber struct {
-	be           Backend
+	rt           Route
 	strict       bool
 	acceptsHints bool
 	closed       atomic.Bool
@@ -36,18 +36,18 @@ type fakeTranscriber struct {
 	calls []fakeTranscribeCall
 }
 
-func (f *fakeTranscriber) transcribe(ctx context.Context, samples []float32, opts *RunOptions) (*Transcript, error) {
+func (f *fakeTranscriber) transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (*TranscribeResult, error) {
 	if f.closed.Load() {
 		return nil, ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, &Error{Status: StatusCancelled, Op: "fake_transcribe", Cause: err}
+		return nil, &Error{Kind: ErrorCancelled, Op: "fake_transcribe", Cause: err}
 	}
 	if f.delay > 0 {
 		select {
 		case <-time.After(f.delay):
 		case <-ctx.Done():
-			return nil, &Error{Status: StatusCancelled, Op: "fake_transcribe", Cause: ctx.Err()}
+			return nil, &Error{Kind: ErrorCancelled, Op: "fake_transcribe", Cause: ctx.Err()}
 		}
 	}
 
@@ -69,7 +69,7 @@ func (f *fakeTranscriber) transcribe(ctx context.Context, samples []float32, opt
 		if f.failErr != nil {
 			return nil, f.failErr
 		}
-		return nil, &Error{Status: StatusFailed, Op: "fake_transcribe", Detail: "injected failure"}
+		return nil, &Error{Kind: ErrorInternal, Op: "fake_transcribe", Detail: "injected failure"}
 	}
 
 	// Mirror refreshed C library: returns explicit language when used, or detected language.
@@ -80,15 +80,18 @@ func (f *fakeTranscriber) transcribe(ctx context.Context, samples []float32, opt
 			outLang = "en"
 		}
 	}
-	return &Transcript{
+	return &TranscribeResult{
 		Text:     fmt.Sprintf("chunk%d", callNum),
 		Language: outLang,
 		Detail:   "ok",
-		Timings:  Timings{MelMs: 1, EncodeMs: 2, DecodeMs: 3, TotalMs: 6},
+		MelMs:    1,
+		EncodeMs: 2,
+		DecodeMs: 3,
+		TotalMs:  6,
 	}, nil
 }
 
-func (f *fakeTranscriber) backend() Backend          { return f.be }
+func (f *fakeTranscriber) route() Route          { return f.rt }
 func (f *fakeTranscriber) strictDefault() bool       { return f.strict }
 func (f *fakeTranscriber) acceptsHintsDefault() bool { return f.acceptsHints }
 func (f *fakeTranscriber) isClosed() bool            { return f.closed.Load() }
@@ -155,7 +158,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	zeros := make([]int16, sessionBlockSamples)
 
 	t.Run("arbitrary_block_sizes_levels_and_drop_oldest", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU, acceptsHints: true, detectLng: "es"}
+		ft := &fakeTranscriber{rt: RouteCPU, acceptsHints: true, detectLng: "es"}
 		var cbCount atomic.Int32
 		var lastElapsed atomic.Int64
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{
@@ -233,7 +236,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	})
 
 	t.Run("muted_immediate_and_on_finish", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU}
+		ft := &fakeTranscriber{rt: RouteCPU}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -260,7 +263,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	})
 
 	t.Run("silent_returns_err_no_speech", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU, strict: true}
+		ft := &fakeTranscriber{rt: RouteCPU, strict: true}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -277,7 +280,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 
 	t.Run("min_ms_defaults_and_language_carryover_and_no_hints", func(t *testing.T) {
 		// Non-CPU backend defaults min_ms to 12000 -> 13 s loud + 1 s quiet cuts live!
-		ftAccel := &fakeTranscriber{be: BackendVulkan, acceptsHints: false, detectLng: "fr"}
+		ftAccel := &fakeTranscriber{rt: RouteGPU, acceptsHints: false, detectLng: "fr"}
 		s, err := startSessionWithTranscriber(context.Background(), ftAccel, SessionOptions{
 			Hints: "ShouldNotBePassedToEngine",
 		})
@@ -326,7 +329,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 		}
 
 		// CPU backend defaults min_ms to 30000 -> same 16 s clip stays 1 single piece!
-		ftCPU := &fakeTranscriber{be: BackendCPU, acceptsHints: true}
+		ftCPU := &fakeTranscriber{rt: RouteCPU, acceptsHints: true}
 		sCPU, err := startSessionWithTranscriber(context.Background(), ftCPU, SessionOptions{
 			Language: "DE",
 			Hints:    "MyHint",
@@ -357,8 +360,8 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	})
 
 	t.Run("failed_piece_stops_later_pieces", func(t *testing.T) {
-		injected := &Error{Status: StatusFailed, Op: "transcribe", Detail: "boom"}
-		ft := &fakeTranscriber{be: BackendVulkan, failAt: 1, failErr: injected}
+		injected := &Error{Kind: ErrorInternal, Op: "transcribe", Detail: "boom"}
+		ft := &fakeTranscriber{rt: RouteGPU, failAt: 1, failErr: injected}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{MinMs: 12000})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -376,8 +379,8 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 			_ = s.Feed(loud)
 		}
 		_, err = s.Finish(context.Background())
-		if !errors.Is(err, ErrFailed) {
-			t.Fatalf("Finish after piece failure = %v, want ErrFailed", err)
+		if !errors.Is(err, ErrInternal) {
+			t.Fatalf("Finish after piece failure = %v, want ErrInternal", err)
 		}
 		if got := len(ft.recordedCalls()); got != 1 {
 			t.Fatalf("transcribe calls after piece 1 failed = %d, want 1", got)
@@ -386,7 +389,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 
 	t.Run("callback_panic_and_callback_cancel_no_deadlock", func(t *testing.T) {
 		// 1. Panicking callback doesn't break session.
-		ft := &fakeTranscriber{be: BackendCPU}
+		ft := &fakeTranscriber{rt: RouteCPU}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{
 			OnLevel: func(LevelEvent) { panic("callback boom") },
 		})
@@ -404,7 +407,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 
 		// 2. Callback calling Cancel() does not deadlock.
 		var sess *Session
-		ft2 := &fakeTranscriber{be: BackendCPU}
+		ft2 := &fakeTranscriber{rt: RouteCPU}
 		sess, err = startSessionWithTranscriber(context.Background(), ft2, SessionOptions{
 			OnLevel: func(LevelEvent) { sess.Cancel() },
 		})
@@ -423,7 +426,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	})
 
 	t.Run("pre_cancelled_ctx_and_ctx_cancel_and_close_unfinished", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU}
+		ft := &fakeTranscriber{rt: RouteCPU}
 		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := startSessionWithTranscriber(canceledCtx, ft, SessionOptions{}); !errors.Is(err, ErrCancelled) || !errors.Is(err, context.Canceled) {
@@ -452,7 +455,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 		}
 
 		// Close on unfinished session cancels and cleans up.
-		ftSlow := &fakeTranscriber{be: BackendVulkan, delay: 500 * time.Millisecond}
+		ftSlow := &fakeTranscriber{rt: RouteGPU, delay: 500 * time.Millisecond}
 		s2, err := startSessionWithTranscriber(context.Background(), ftSlow, SessionOptions{MinMs: 12000})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -479,7 +482,7 @@ func TestSessionFakeEngineBehaviors(t *testing.T) {
 	})
 
 	t.Run("continuous_over_30s_edge_cut_and_overlap_merge", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU, acceptsHints: true, detectLng: "en"}
+		ft := &fakeTranscriber{rt: RouteCPU, acceptsHints: true, detectLng: "en"}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -511,7 +514,7 @@ func TestSessionConcurrency24RoundsFakeEngine(t *testing.T) {
 
 	for round := 0; round < 24; round++ {
 		ft := &fakeTranscriber{
-			be:           BackendVulkan,
+			rt:           RouteGPU,
 			acceptsHints: round%2 == 0,
 			delay:        15 * time.Millisecond,
 		}
@@ -630,8 +633,8 @@ func TestOpenModelTranscribeFileAndRealModelSession(t *testing.T) {
 		t.Fatalf("Ensure(local test model) error: %v", err)
 	}
 
-	eng, err := OpenModel(stored, EngineOptions{
-		Backend: BackendCPU,
+	eng, err := OpenModel(stored, Options{
+		Route: RouteCPU,
 		Threads: 4,
 	})
 	if err != nil {

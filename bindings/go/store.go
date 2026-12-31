@@ -209,7 +209,7 @@ func lockModelContext(ctx context.Context, sem chan struct{}) error {
 
 func (s *ModelStore) resolveSpec(id string) (modelSpec, string, error) {
 	if id == "" {
-		return modelSpec{}, "", &Error{Status: StatusInvalidArg, Op: "model_store", Detail: "model id is required"}
+		return modelSpec{}, "", &Error{Kind: ErrorInvalidUse, Op: "model_store", Detail: "model id is required"}
 	}
 	if err := validateNoNUL("model_store", "id", id); err != nil {
 		return modelSpec{}, "", err
@@ -249,22 +249,22 @@ func (s *ModelStore) Register(model CustomModel) error {
 		return ErrClosed
 	}
 	if !modelIDRe.MatchString(model.ID) {
-		return &Error{Status: StatusInvalidArg, Op: "register", Detail: "invalid model id"}
+		return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "invalid model id"}
 	}
 	if err := validateNoNUL("register", "name", model.Name); err != nil {
 		return err
 	}
 	if _, err := s.lookupBuiltin(model.ID); err == nil {
-		return &Error{Status: StatusInvalidArg, Op: "register", Detail: "model id conflicts with built-in catalog model"}
+		return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "model id conflicts with built-in catalog model"}
 	}
 
 	hasPath := model.Path != ""
 	hasURL := model.URL != ""
 	if hasPath == hasURL {
-		return &Error{Status: StatusInvalidArg, Op: "register", Detail: "custom model must set exactly one of Path or URL"}
+		return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "custom model must set exactly one of Path or URL"}
 	}
 	if model.Size < 0 {
-		return &Error{Status: StatusInvalidArg, Op: "register", Detail: "model size must not be negative"}
+		return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "model size must not be negative"}
 	}
 
 	name := strings.TrimSpace(model.Name)
@@ -279,7 +279,7 @@ func (s *ModelStore) Register(model CustomModel) error {
 	var spec modelSpec
 	if hasPath {
 		if strings.TrimSpace(model.Path) == "" {
-			return &Error{Status: StatusInvalidArg, Op: "register", Detail: "model path must not be blank"}
+			return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "model path must not be blank"}
 		}
 		if err := validateNoNUL("register", "path", model.Path); err != nil {
 			return err
@@ -287,7 +287,7 @@ func (s *ModelStore) Register(model CustomModel) error {
 		var hash string
 		if model.SHA256 != "" {
 			if !modelSHA256Re.MatchString(model.SHA256) {
-				return &Error{Status: StatusInvalidArg, Op: "register", Detail: "sha256 must be 64 hexadecimal characters"}
+				return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "sha256 must be 64 hexadecimal characters"}
 			}
 			hash = strings.ToLower(model.SHA256)
 		}
@@ -306,7 +306,7 @@ func (s *ModelStore) Register(model CustomModel) error {
 			return err
 		}
 		if !modelSHA256Re.MatchString(model.SHA256) {
-			return &Error{Status: StatusInvalidArg, Op: "register", Detail: "URL model requires 64-character hex sha256"}
+			return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "URL model requires 64-character hex sha256"}
 		}
 		hash := strings.ToLower(model.SHA256)
 		spec = modelSpec{
@@ -325,7 +325,7 @@ func (s *ModelStore) Register(model CustomModel) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.customs[model.ID]; exists {
-		return &Error{Status: StatusInvalidArg, Op: "register", Detail: "model id already registered"}
+		return &Error{Kind: ErrorInvalidUse, Op: "register", Detail: "model id already registered"}
 	}
 	s.customs[model.ID] = spec
 	return nil
@@ -342,7 +342,7 @@ func (s *ModelStore) SetMirror(id, mirrorURL string) error {
 		return err
 	}
 	if spec.localPath != "" {
-		return &Error{Status: StatusInvalidArg, Op: "set_mirror", Detail: "local path model cannot use a mirror"}
+		return &Error{Kind: ErrorInvalidUse, Op: "set_mirror", Detail: "local path model cannot use a mirror"}
 	}
 	if mirrorURL != "" {
 		if _, err := parseSafeHTTPSURL("set_mirror", mirrorURL); err != nil {
@@ -360,7 +360,7 @@ func (s *ModelStore) SetMirror(id, mirrorURL string) error {
 }
 
 // Delete removes the installed model file and any partial download for id.
-// Deleting a caller-owned custom local-path model is refused with ErrInvalidArg.
+// Deleting a caller-owned custom local-path model is refused with ErrInvalidUse.
 func (s *ModelStore) Delete(id string) error {
 	if s == nil {
 		return ErrClosed
@@ -370,7 +370,7 @@ func (s *ModelStore) Delete(id string) error {
 		return err
 	}
 	if spec.localPath != "" {
-		return &Error{Status: StatusInvalidArg, Op: "delete", Detail: "cannot delete caller-owned local path model"}
+		return &Error{Kind: ErrorInvalidUse, Op: "delete", Detail: "cannot delete caller-owned local path model"}
 	}
 	if s.dir == "" {
 		s.clearVerified(id)

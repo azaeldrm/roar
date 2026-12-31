@@ -124,7 +124,7 @@ typedef bool (*RoarDartPostCObjectFn)(RoarDartPort port_id, RoarDartCObject *mes
 static RoarDartPostCObjectFn g_post_cobject = NULL;
 static RoarDartPort g_port = 0;
 
-static void roar_dart_log_trampoline(roar_log_level level, const char *line, void *user) {
+static void roar_dart_log_trampoline(int32_t level, const char *line, void *user) {
   (void)user;
   if (line == NULL) {
     return;

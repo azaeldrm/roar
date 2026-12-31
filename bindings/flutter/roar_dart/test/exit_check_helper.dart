@@ -29,9 +29,9 @@ Future<void> main() async {
 
     // Exercise RoarEngine + DictationSession (both normal finish and cancel).
     final engine = await RoarEngine.load(
-      RoarEngineOptions(
+      RoarOptions(
         modelPath: modelPath,
-        backend: RoarBackend.auto,
+        route: Route.auto,
         threads: 4,
       ),
       library: lib,

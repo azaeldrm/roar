@@ -3,9 +3,9 @@ package roar
 /*
 #include "roar.h"
 
-extern void roarGoLogTrampoline(roar_log_level level, char *line, void *user);
+extern void roarGoLogTrampoline(int32_t level, char *line, void *user);
 
-static void roar_go_log_trampoline_c(roar_log_level level, const char *line, void *user) {
+static void roar_go_log_trampoline_c(int32_t level, const char *line, void *user) {
     roarGoLogTrampoline(level, (char *)line, user);
 }
 

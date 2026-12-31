@@ -41,10 +41,10 @@ func validateGGUFHeader(path string) (os.FileInfo, error) {
 		return nil, err
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, &Error{Status: StatusLoad, Op: "verify", Detail: "model path is not a regular file"}
+		return nil, &Error{Kind: ErrorModelInvalid, Op: "verify", Detail: "model path is not a regular file"}
 	}
 	if fi.Size() <= 24 {
-		return nil, &Error{Status: StatusLoad, Op: "verify", Detail: "model file is too small to be a GGUF"}
+		return nil, &Error{Kind: ErrorModelInvalid, Op: "verify", Detail: "model file is too small to be a GGUF"}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -56,7 +56,7 @@ func validateGGUFHeader(path string) (os.FileInfo, error) {
 		return nil, err
 	}
 	if string(magic[:]) != "GGUF" {
-		return nil, &Error{Status: StatusLoad, Op: "verify", Detail: "model file is not a valid GGUF"}
+		return nil, &Error{Kind: ErrorModelInvalid, Op: "verify", Detail: "model file is not a valid GGUF"}
 	}
 	return fi, nil
 }
@@ -105,7 +105,7 @@ func (s *ModelStore) Verify(id string) (*StoredModel, error) {
 		return nil, err
 	}
 	if spec.localPath == "" && s.dir == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "verify", Detail: "store directory is required"}
+		return nil, &Error{Kind: ErrorInvalidUse, Op: "verify", Detail: "store directory is required"}
 	}
 	sem := s.lockForSpec(spec)
 	sem <- struct{}{}
@@ -158,7 +158,7 @@ func (s *ModelStore) verifyLocked(ctx context.Context, spec modelSpec, removeCor
 	}
 
 	if s.dir == "" {
-		return nil, &Error{Status: StatusInvalidArg, Op: "verify", Detail: "store directory is required"}
+		return nil, &Error{Kind: ErrorInvalidUse, Op: "verify", Detail: "store directory is required"}
 	}
 	finalPath := filepath.Join(s.dir, spec.fileName)
 	fi, err := os.Stat(finalPath)

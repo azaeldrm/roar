@@ -1,20 +1,19 @@
 /// Comprehensive test suite for `roar`:
 /// - ABI version & status names
 /// - Struct size, alignment, and runtime field offsets verified against `testdata/layout-lp64.json`
-/// - Model catalog & Backend unknown round-trip
+/// - Model catalog & Route unknown round-trip
 /// - WAV round-trip and bad WAV error messages
 /// - Live chunker (`feed`, `capture`, cuts, `finish` kinds, `speech_span`, `describe`, bad params)
 /// - Offline `Pieces.split` (> 30 s) verifying backing samples stay alive and match
 /// - `merge_texts` with and without overlap and hints
 /// - `threads_for` and `pcm16_to_float` padding
 /// - Log callback (`LogSink` receives lines from `libroar`)
-/// - Missing model file fails with `Error.Load` and non-empty detail
+/// - Missing model file fails with `Error.ModelInvalid` and non-empty detail
 /// - Interior NUL rejection across every string entry point
 /// - `service Roar` with `Roar.Fake`, `Roar.Failing`, and `Roar.Live`
 /// - `Transcript` `Show` privacy check (never prints spoken words)
 /// - Real model tests (skipped visibly when `ROAR_TEST_MODEL` / `ROAR_TEST_WAV` are unset):
-///   `transcribe`, `transcribe_long`, timings > 0, CPU backend, cancel before start,
-///   cancel from another thread via `Canceller`, `CancelSource` + `transcribe_cancellable`,
+///   `transcribe`, timings > 0, CPU route, `CancelSource` + `transcribe_cancellable`,
 ///   and `with_timeout` + `transcribe_scoped`, and engine usability after cancel.
 namespace roar
 
@@ -99,27 +98,35 @@ priv fn dump_finish(s: RawFinish) -> Vec<u8> needs { Native } {
     out
 }
 
-priv fn dump_engine_params(s: RawEngineParams) -> Vec<u8> needs { Native } {
-    let n = std.mem.size_of<RawEngineParams>()
+priv fn dump_hardware_event(s: RawHardwareEvent) -> Vec<u8> needs { Native } {
+    let n = std.mem.size_of<RawHardwareEvent>()
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0u64..n { out.push(0u8) }
-    let _ = Native.c_copy_engine_params(mut out, s, std.ffi.CSize.from_u64(n))
+    let _ = Native.c_copy_hardware_event(mut out, s, std.ffi.CSize.from_u64(n))
     out
 }
 
-priv fn dump_run_params(s: RawRunParams) -> Vec<u8> needs { Native } {
-    let n = std.mem.size_of<RawRunParams>()
+priv fn dump_options(s: RawOptions) -> Vec<u8> needs { Native } {
+    let n = std.mem.size_of<RawOptions>()
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0u64..n { out.push(0u8) }
-    let _ = Native.c_copy_run_params(mut out, s, std.ffi.CSize.from_u64(n))
+    let _ = Native.c_copy_options(mut out, s, std.ffi.CSize.from_u64(n))
     out
 }
 
-priv fn dump_timings(s: RawTimings) -> Vec<u8> needs { Native } {
-    let n = std.mem.size_of<RawTimings>()
+priv fn dump_transcribe_params(s: RawTranscribeParams) -> Vec<u8> needs { Native } {
+    let n = std.mem.size_of<RawTranscribeParams>()
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0u64..n { out.push(0u8) }
-    let _ = Native.c_copy_timings(mut out, s, std.ffi.CSize.from_u64(n))
+    let _ = Native.c_copy_transcribe_params(mut out, s, std.ffi.CSize.from_u64(n))
+    out
+}
+
+priv fn dump_result(s: RawResult) -> Vec<u8> needs { Native } {
+    let n = std.mem.size_of<RawResult>()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(0u8) }
+    let _ = Native.c_copy_result(mut out, s, std.ffi.CSize.from_u64(n))
     out
 }
 
@@ -129,17 +136,22 @@ priv fn dump_timings(s: RawTimings) -> Vec<u8> needs { Native } {
 
 test "abi version and status names" {
     provide { Native } {
-        assert abi_version() == 2i32
+        assert abi_version() == 1i32
         assert abi_version() == ABI_VERSION
-        assert status_name(STATUS_OK)? == "ok"
-        assert status_name(STATUS_INVALID_ARG)? == "invalid_arg"
-        assert status_name(STATUS_OOM)? == "oom"
-        assert status_name(STATUS_LOAD)? == "load"
-        assert status_name(STATUS_BACKEND)? == "backend"
-        assert status_name(STATUS_CANCELLED)? == "cancelled"
-        assert status_name(STATUS_FAILED)? == "failed"
-        assert status_name(STATUS_FORMAT)? == "format"
-        assert status_name(999i32)? == "unknown"
+        assert status_name(STATUS_OK)? == "OK"
+        assert status_name(STATUS_INVALID_USE)? == "INVALID_USE"
+        assert status_name(STATUS_OUT_OF_MEMORY)? == "OUT_OF_MEMORY"
+        assert status_name(STATUS_MODEL_INVALID)? == "MODEL_INVALID"
+        assert status_name(STATUS_HARDWARE_FAILED)? == "HARDWARE_FAILED"
+        assert status_name(STATUS_NPU_BUSY)? == "NPU_BUSY"
+        assert status_name(STATUS_ENGINE_BUSY)? == "ENGINE_BUSY"
+        assert status_name(STATUS_CANCELLED)? == "CANCELLED"
+        assert status_name(STATUS_TIMEOUT)? == "TIMEOUT"
+        assert status_name(STATUS_INPUT)? == "INPUT"
+        assert status_name(STATUS_INPUT_TOO_LONG)? == "INPUT_TOO_LONG"
+        assert status_name(STATUS_PERMISSION)? == "PERMISSION"
+        assert status_name(STATUS_INTERNAL)? == "INTERNAL"
+        assert status_name(999i32)? == "UNKNOWN"
     }
 }
 
@@ -147,7 +159,7 @@ test "abi version and status names" {
 // 2. Layouts verified against testdata/layout-lp64.json (sizes, aligns, offsets)
 // ============================================================================
 
-test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.json" {
+test "all 13 C struct sizes, alignments, and field offsets match layout-lp64.json" {
     provide { std.sys.Host, Native } {
         let json_text = std.sys.Fs.read_text("testdata/layout-lp64.json")?
         let root = std.json.Cursor.new(json_text)
@@ -163,13 +175,27 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         let f32_nz: f32 = std.f32.from_bits(0x5555_5555u32)
         let piece_all = RawPiece { index: i32_all, start: i32_all, end: i32_all, has_overlap: i32_all, reason: i32_all }
 
-        // 1. roar_model_info
+        // 1. roar_hardware_event
+        let f_he = check_struct_header<RawHardwareEvent>(structs, "roar_hardware_event")?
+        let he = raw_hardware_event_zero()
+        let he0 = dump_hardware_event(he)
+        he.struct_size = s64; assert_field_layout(f_he, "struct_size", he0, dump_hardware_event(he))?; he.struct_size = z64
+        he.event_type = i32_all; assert_field_layout(f_he, "type", he0, dump_hardware_event(he))?; he.event_type = 0i32
+        he.route = i32_all; assert_field_layout(f_he, "route", he0, dump_hardware_event(he))?; he.route = 0i32
+        he.reason = i32_all; assert_field_layout(f_he, "reason", he0, dump_hardware_event(he))?; he.reason = 0i32
+        he.job = i64_all; assert_field_layout(f_he, "job", he0, dump_hardware_event(he))?; he.job = 0i64
+        he.waited_ms = f64_nz; assert_field_layout(f_he, "waited_ms", he0, dump_hardware_event(he))?; he.waited_ms = 0.0
+
+        // 2. roar_model_info
         let f_mi = check_struct_header<RawModelInfo>(structs, "roar_model_info")?
         let mi = raw_model_info_zero()
         let mi0 = dump_model_info(mi)
         mi.struct_size = s64; assert_field_layout(f_mi, "struct_size", mi0, dump_model_info(mi))?; mi.struct_size = z64
         mi.id = s64; assert_field_layout(f_mi, "id", mi0, dump_model_info(mi))?; mi.id = z64
         mi.name = s64; assert_field_layout(f_mi, "name", mi0, dump_model_info(mi))?; mi.name = z64
+        mi.family = s64; assert_field_layout(f_mi, "family", mi0, dump_model_info(mi))?; mi.family = z64
+        mi.license = s64; assert_field_layout(f_mi, "license", mi0, dump_model_info(mi))?; mi.license = z64
+        mi.memory_bytes = u64_all; assert_field_layout(f_mi, "memory_bytes", mi0, dump_model_info(mi))?; mi.memory_bytes = 0u64
         mi.file_name = s64; assert_field_layout(f_mi, "file_name", mi0, dump_model_info(mi))?; mi.file_name = z64
         mi.size = u64_all; assert_field_layout(f_mi, "size", mi0, dump_model_info(mi))?; mi.size = 0u64
         mi.sha256 = s64; assert_field_layout(f_mi, "sha256", mi0, dump_model_info(mi))?; mi.sha256 = z64
@@ -178,10 +204,58 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         mi.hints = i32_all; assert_field_layout(f_mi, "hints", mi0, dump_model_info(mi))?; mi.hints = 0i32
         mi.strict = i32_all; assert_field_layout(f_mi, "strict", mi0, dump_model_info(mi))?; mi.strict = 0i32
         mi.npu = i32_all; assert_field_layout(f_mi, "npu", mi0, dump_model_info(mi))?; mi.npu = 0i32
-        mi.npu_decoder = i32_all; assert_field_layout(f_mi, "npu_decoder", mi0, dump_model_info(mi))?; mi.npu_decoder = 0i32
-        mi.gpu_backend = i32_all; assert_field_layout(f_mi, "gpu_backend", mi0, dump_model_info(mi))?; mi.gpu_backend = 0i32
 
-        // 2. roar_piece
+        // 3. roar_options
+        let f_op = check_struct_header<RawOptions>(structs, "roar_options")?
+        let op = raw_options_zero()
+        let op0 = dump_options(op)
+        op.struct_size = s64; assert_field_layout(f_op, "struct_size", op0, dump_options(op))?; op.struct_size = z64
+        op.model_path = s64; assert_field_layout(f_op, "model_path", op0, dump_options(op))?; op.model_path = z64
+        op.route = i32_all; assert_field_layout(f_op, "route", op0, dump_options(op))?; op.route = 0i32
+        op.threads = i32_all; assert_field_layout(f_op, "threads", op0, dump_options(op))?; op.threads = 0i32
+        op.low_priority = i32_all; assert_field_layout(f_op, "low_priority", op0, dump_options(op))?; op.low_priority = 0i32
+        op.npu_wait_ms = i32_all; assert_field_layout(f_op, "npu_wait_ms", op0, dump_options(op))?; op.npu_wait_ms = 0i32
+        op.dsp_lib_dir = s64; assert_field_layout(f_op, "dsp_lib_dir", op0, dump_options(op))?; op.dsp_lib_dir = z64
+        op.pipeline_cache_dir = s64; assert_field_layout(f_op, "pipeline_cache_dir", op0, dump_options(op))?; op.pipeline_cache_dir = z64
+        op.strict = i32_all; assert_field_layout(f_op, "strict", op0, dump_options(op))?; op.strict = 0i32
+        op.disable_vulkan = i32_all; assert_field_layout(f_op, "disable_vulkan", op0, dump_options(op))?; op.disable_vulkan = 0i32
+
+        // 4. roar_transcribe_params
+        let f_tp = check_struct_header<RawTranscribeParams>(structs, "roar_transcribe_params")?
+        let tp = raw_transcribe_params_zero()
+        let tp0 = dump_transcribe_params(tp)
+        tp.struct_size = s64; assert_field_layout(f_tp, "struct_size", tp0, dump_transcribe_params(tp))?; tp.struct_size = z64
+        tp.samples = s64; assert_field_layout(f_tp, "samples", tp0, dump_transcribe_params(tp))?; tp.samples = z64
+        tp.sample_count = s64; assert_field_layout(f_tp, "sample_count", tp0, dump_transcribe_params(tp))?; tp.sample_count = z64
+        tp.job = i64_all; assert_field_layout(f_tp, "job", tp0, dump_transcribe_params(tp))?; tp.job = 0i64
+        tp.listener = s64; assert_field_layout(f_tp, "listener", tp0, dump_transcribe_params(tp))?; tp.listener = z64
+        tp.listener_user = s64; assert_field_layout(f_tp, "listener_user", tp0, dump_transcribe_params(tp))?; tp.listener_user = z64
+        tp.hints = s64; assert_field_layout(f_tp, "hints", tp0, dump_transcribe_params(tp))?; tp.hints = z64
+        tp.language = s64; assert_field_layout(f_tp, "language", tp0, dump_transcribe_params(tp))?; tp.language = z64
+        tp.strict = i32_all; assert_field_layout(f_tp, "strict", tp0, dump_transcribe_params(tp))?; tp.strict = 0i32
+
+        // 5. roar_result
+        let f_rs = check_struct_header<RawResult>(structs, "roar_result")?
+        let rs = raw_result_zero()
+        let rs0 = dump_result(rs)
+        rs.struct_size = s64; assert_field_layout(f_rs, "struct_size", rs0, dump_result(rs))?; rs.struct_size = z64
+        rs.job = i64_all; assert_field_layout(f_rs, "job", rs0, dump_result(rs))?; rs.job = 0i64
+        rs.route = i32_all; assert_field_layout(f_rs, "route", rs0, dump_result(rs))?; rs.route = 0i32
+        rs.fell_back = i32_all; assert_field_layout(f_rs, "fell_back", rs0, dump_result(rs))?; rs.fell_back = 0i32
+        rs.fallback_reason = i32_all; assert_field_layout(f_rs, "fallback_reason", rs0, dump_result(rs))?; rs.fallback_reason = 0i32
+        rs.hardware_wait_ms = f64_nz; assert_field_layout(f_rs, "hardware_wait_ms", rs0, dump_result(rs))?; rs.hardware_wait_ms = 0.0
+        rs.first_output_ms = f64_nz; assert_field_layout(f_rs, "first_output_ms", rs0, dump_result(rs))?; rs.first_output_ms = 0.0
+        rs.total_ms = f64_nz; assert_field_layout(f_rs, "total_ms", rs0, dump_result(rs))?; rs.total_ms = 0.0
+        rs.stopped = i32_all; assert_field_layout(f_rs, "stopped", rs0, dump_result(rs))?; rs.stopped = 0i32
+        rs.text = s64; assert_field_layout(f_rs, "text", rs0, dump_result(rs))?; rs.text = z64
+        rs.language = s64; assert_field_layout(f_rs, "language", rs0, dump_result(rs))?; rs.language = z64
+        rs.route_detail = s64; assert_field_layout(f_rs, "route_detail", rs0, dump_result(rs))?; rs.route_detail = z64
+        rs.audio_ms = i64_all; assert_field_layout(f_rs, "audio_ms", rs0, dump_result(rs))?; rs.audio_ms = 0i64
+        rs.mel_ms = f64_nz; assert_field_layout(f_rs, "mel_ms", rs0, dump_result(rs))?; rs.mel_ms = 0.0
+        rs.encode_ms = f64_nz; assert_field_layout(f_rs, "encode_ms", rs0, dump_result(rs))?; rs.encode_ms = 0.0
+        rs.decode_ms = f64_nz; assert_field_layout(f_rs, "decode_ms", rs0, dump_result(rs))?; rs.decode_ms = 0.0
+
+        // 6. roar_piece
         let f_pc = check_struct_header<RawPiece>(structs, "roar_piece")?
         let pc = raw_piece_zero()
         let pc0 = dump_piece(pc)
@@ -191,7 +265,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         pc.has_overlap = i32_all; assert_field_layout(f_pc, "has_overlap", pc0, dump_piece(pc))?; pc.has_overlap = 0i32
         pc.reason = i32_all; assert_field_layout(f_pc, "reason", pc0, dump_piece(pc))?; pc.reason = 0i32
 
-        // 3. roar_chunker_params
+        // 7. roar_chunker_params
         let f_cp = check_struct_header<RawChunkerParams>(structs, "roar_chunker_params")?
         let cp = raw_chunker_params_zero()
         let cp0 = dump_chunker_params(cp)
@@ -204,7 +278,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         cp.fallback_overlap_ms = i32_all; assert_field_layout(f_cp, "fallback_overlap_ms", cp0, dump_chunker_params(cp))?; cp.fallback_overlap_ms = 0i32
         cp.voice_rms = f64_nz; assert_field_layout(f_cp, "voice_rms", cp0, dump_chunker_params(cp))?; cp.voice_rms = 0.0
 
-        // 4. roar_block
+        // 8. roar_block
         let f_bk = check_struct_header<RawBlock>(structs, "roar_block")?
         let bk = raw_block_zero()
         let bk0 = dump_block(bk)
@@ -215,7 +289,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         bk.has_piece = i32_all; assert_field_layout(f_bk, "has_piece", bk0, dump_block(bk))?; bk.has_piece = 0i32
         bk.piece = piece_all; assert_field_layout(f_bk, "piece", bk0, dump_block(bk))?; bk.piece = raw_piece_zero()
 
-        // 5. roar_finish
+        // 9. roar_finish
         let f_fn = check_struct_header<RawFinish>(structs, "roar_finish")?
         let fin = raw_finish_zero()
         let fin0 = dump_finish(fin)
@@ -227,39 +301,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         fin.tail = piece_all; assert_field_layout(f_fn, "tail", fin0, dump_finish(fin))?; fin.tail = raw_piece_zero()
         fin.audio_ms = i64_all; assert_field_layout(f_fn, "audio_ms", fin0, dump_finish(fin))?; fin.audio_ms = 0i64
 
-        // 6. roar_engine_params
-        let f_ep = check_struct_header<RawEngineParams>(structs, "roar_engine_params")?
-        let ep = raw_engine_params_zero()
-        let ep0 = dump_engine_params(ep)
-        ep.struct_size = s64; assert_field_layout(f_ep, "struct_size", ep0, dump_engine_params(ep))?; ep.struct_size = z64
-        ep.model_path = s64; assert_field_layout(f_ep, "model_path", ep0, dump_engine_params(ep))?; ep.model_path = z64
-        ep.backend = i32_all; assert_field_layout(f_ep, "backend", ep0, dump_engine_params(ep))?; ep.backend = 0i32
-        ep.threads = i32_all; assert_field_layout(f_ep, "threads", ep0, dump_engine_params(ep))?; ep.threads = 0i32
-        ep.decoder_backend = i32_all; assert_field_layout(f_ep, "decoder_backend", ep0, dump_engine_params(ep))?; ep.decoder_backend = 0i32
-        ep.dsp_lib_dir = s64; assert_field_layout(f_ep, "dsp_lib_dir", ep0, dump_engine_params(ep))?; ep.dsp_lib_dir = z64
-        ep.pipeline_cache_dir = s64; assert_field_layout(f_ep, "pipeline_cache_dir", ep0, dump_engine_params(ep))?; ep.pipeline_cache_dir = z64
-        ep.low_priority = i32_all; assert_field_layout(f_ep, "low_priority", ep0, dump_engine_params(ep))?; ep.low_priority = 0i32
-
-        // 7. roar_run_params
-        let f_rp = check_struct_header<RawRunParams>(structs, "roar_run_params")?
-        let rp = raw_run_params_zero()
-        let rp0 = dump_run_params(rp)
-        rp.struct_size = s64; assert_field_layout(f_rp, "struct_size", rp0, dump_run_params(rp))?; rp.struct_size = z64
-        rp.hints = s64; assert_field_layout(f_rp, "hints", rp0, dump_run_params(rp))?; rp.hints = z64
-        rp.language = s64; assert_field_layout(f_rp, "language", rp0, dump_run_params(rp))?; rp.language = z64
-        rp.canceller = s64; assert_field_layout(f_rp, "canceller", rp0, dump_run_params(rp))?; rp.canceller = z64
-        rp.job = i64_all; assert_field_layout(f_rp, "job", rp0, dump_run_params(rp))?; rp.job = 0i64
-
-        // 8. roar_timings
-        let f_tm = check_struct_header<RawTimings>(structs, "roar_timings")?
-        let tm = raw_timings_zero()
-        let tm0 = dump_timings(tm)
-        tm.mel_ms = f64_nz; assert_field_layout(f_tm, "mel_ms", tm0, dump_timings(tm))?; tm.mel_ms = 0.0
-        tm.encode_ms = f64_nz; assert_field_layout(f_tm, "encode_ms", tm0, dump_timings(tm))?; tm.encode_ms = 0.0
-        tm.decode_ms = f64_nz; assert_field_layout(f_tm, "decode_ms", tm0, dump_timings(tm))?; tm.decode_ms = 0.0
-        tm.total_ms = f64_nz; assert_field_layout(f_tm, "total_ms", tm0, dump_timings(tm))?; tm.total_ms = 0.0
-
-        // 9. roar_live_params
+        // 10. roar_live_params
         let f_lp = check_struct_header<RawLiveParams>(structs, "roar_live_params")?
         let lp = raw_live_params_zero()
         let lp0 = dump_live_params(lp)
@@ -273,7 +315,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         lp.hints = s64; assert_field_layout(f_lp, "hints", lp0, dump_live_params(lp))?; lp.hints = z64
         lp.language = s64; assert_field_layout(f_lp, "language", lp0, dump_live_params(lp))?; lp.language = z64
 
-        // 10. roar_live_fed
+        // 11. roar_live_fed
         let f_lf = check_struct_header<RawLiveFed>(structs, "roar_live_fed")?
         let lf = raw_live_fed_zero()
         let lf0 = dump_live_fed(lf)
@@ -282,7 +324,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         lf.muted = i32_all; assert_field_layout(f_lf, "muted", lf0, dump_live_fed(lf))?; lf.muted = 0i32
         lf.ready = i32_all; assert_field_layout(f_lf, "ready", lf0, dump_live_fed(lf))?; lf.ready = 0i32
 
-        // 11. roar_live_update
+        // 12. roar_live_update
         let f_lu = check_struct_header<RawLiveUpdate>(structs, "roar_live_update")?
         let lu = raw_live_update_zero()
         let lu0 = dump_live_update(lu)
@@ -294,7 +336,7 @@ test "all 12 C struct sizes, alignments, and field offsets match layout-lp64.jso
         lu.ran = i32_all; assert_field_layout(f_lu, "ran", lu0, dump_live_update(lu))?; lu.ran = 0i32
         lu.done = i32_all; assert_field_layout(f_lu, "done", lu0, dump_live_update(lu))?; lu.done = 0i32
 
-        // 12. roar_live_job
+        // 13. roar_live_job
         let f_lj = check_struct_header<RawLiveJob>(structs, "roar_live_job")?
         let lj = raw_live_job_zero()
         let lj0 = dump_live_job(lj)
@@ -341,10 +383,10 @@ priv fn dump_live_job(s: RawLiveJob) -> Vec<u8> needs { Native } {
 }
 
 // ============================================================================
-// 3. Catalog & Backend enum
+// 3. Catalog & Route enum
 // ============================================================================
 
-test "catalog has 6 models, find_model works, unknown id fails, Backend unknown round-trips" {
+test "catalog has 6 models, find_model works, unknown id fails, Route unknown round-trips" {
     provide { Native } {
         assert model_count()? == 6i32
         let all = models()?
@@ -362,17 +404,17 @@ test "catalog has 6 models, find_model works, unknown id fails, Backend unknown 
             assert model_at(i.to_i32())? == m
         }
         let missing = try { let _ = find_model("definitely-not-a-model")?; false } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert missing
         let oob = try { let _ = model_at(99i32)?; false } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert oob
-        let unk = Backend.from_i32(77i32)
-        assert unk == Backend.Unknown { code: 77i32 }
+        let unk = Route.from_i32(77i32)
+        assert unk == Route.Unknown { code: 77i32 }
         assert unk.to_i32() == 77i32
     }
 }
@@ -405,13 +447,13 @@ test "wav round-trip and bad wav returns Format error with message" {
 
         let bad_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
         let bad_samples_ok = try { let _ = wav_samples(bad_bytes)?; false } catch {
-            Error.Format { detail } => !detail.is_empty()
+            Error.Input { detail } => !detail.is_empty()
             _ => ?
         }
         assert bad_samples_ok
 
         let bad_read_ok = try { let _ = wav_read(bad_bytes)?; false } catch {
-            Error.Format { detail } => !detail.is_empty()
+            Error.Input { detail } => !detail.is_empty()
             _ => ?
         }
         assert bad_read_ok
@@ -445,7 +487,7 @@ test "chunker default params, bad params, silent finish, single finish, streamed
             c.close()
             false
         } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert bad_rejected
@@ -605,7 +647,7 @@ test "split over 30s produces multiple pieces with valid backing audio" {
             assert has_nonzero
         }
         let bad_idx = try { let _ = pieces.get(count + 1i32)?; false } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert bad_idx
@@ -680,7 +722,7 @@ test "threads_for and pcm16_to_float padding" {
 // 8. Missing model file, log callback, interior NUL rejection
 // ============================================================================
 
-test "missing model fails with Load and detail, and log callback receives lines" {
+test "missing model fails with ModelInvalid and detail, and log callback receives lines" {
     provide { Native } {
         let sink = LogSink.install()?
         defer sink.uninstall()
@@ -689,7 +731,7 @@ test "missing model fails with Load and detail, and log callback receives lines"
             eng.close()
             false
         } catch {
-            Error.Load { detail } => !detail.is_empty()
+            Error.ModelInvalid { detail } => !detail.is_empty()
             _ => ?
         }
         assert load_err_ok
@@ -704,44 +746,15 @@ test "missing model fails with Load and detail, and log callback receives lines"
     }
 }
 
-test "deprecated OpenCL backend fails with Backend error" {
+test "LogSink bounds capacity and preserves newer sinks on close" {
     provide { Native } {
-        let opencl_err_ok = try {
-            let eng = Engine.load(EngineConfig {
-                model_path: "this-model-file-does-not-exist.gguf",
-                backend: .OpenCl,
-            })?
-            eng.close()
-            false
-        } catch {
-            Error.Backend { .. } => true
-            _ => ?
-        }
-        assert opencl_err_ok
-    }
-}
-
-test "Canceller rejects job 0 and LogSink bounds capacity and preserves newer sinks on close" {
-    provide { Native } {
-        // 1. Canceller.cancel(0) fails InvalidArg
-        let c = Canceller.new()?
-        defer c.close()
-        let zero_rejected = try {
-            c.cancel(0i64)?
-            false
-        } catch {
-            Error.InvalidArg { .. } => true
-            _ => ?
-        }
-        assert zero_rejected
-
         // 2. LogSink capacity 0 rejected
         let cap0_rejected = try {
             let s0 = LogSink.install_with_capacity(0u64)?
             s0.uninstall()
             false
         } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert cap0_rejected
@@ -757,7 +770,7 @@ test "Canceller rejects job 0 and LogSink bounds capacity and preserves newer si
                     eng.close()
                     false
                 } catch {
-                    Error.Load { .. } => true
+                    Error.ModelInvalid { .. } => true
                     _ => ?
                 }
                 assert failed
@@ -782,7 +795,7 @@ test "Canceller rejects job 0 and LogSink bounds capacity and preserves newer si
                 eng.close()
                 false
             } catch {
-                Error.Load { .. } => true
+                Error.ModelInvalid { .. } => true
                 _ => ?
             }
             assert failed
@@ -796,7 +809,7 @@ test "Canceller rejects job 0 and LogSink bounds capacity and preserves newer si
             eng.close()
             false
         } catch {
-            Error.Load { .. } => true
+            Error.ModelInvalid { .. } => true
             _ => ?
         }
         assert retired_ok
@@ -844,8 +857,8 @@ test "interior NUL is rejected across string entry points" {
 // 9. Public service Roar (Fake & Failing layers) and Transcript privacy
 // ============================================================================
 
-priv fn run_with_service(samples: [f32]) -> (Backend, u64) needs { Roar } fails { Error } {
-    let b = Roar.backend()
+priv fn run_with_service(samples: [f32]) -> (Route, u64) needs { Roar } fails { Error } {
+    let b = Roar.route()
     let t = Roar.transcribe(samples, RunOptions {})?
     (b, t.text_len())
 }
@@ -867,11 +880,11 @@ test "service Roar works with Fake and Failing layers without Native FFI, and Tr
     let (b, len) = provide { Roar.Fake(canned, .Cpu) } {
         run_with_service(samples)?
     }
-    assert b == Backend.Cpu && len == secret.len()
+    assert b == Route.Cpu && len == secret.len()
 
-    let failed = provide { Roar.Failing(Error.Backend { detail: "simulated" }) } {
+    let failed = provide { Roar.Failing(Error.HardwareFailed { detail: "simulated" }) } {
         try { let _ = run_with_service(samples)?; false } catch {
-            Error.Backend { detail } => detail == "simulated"
+            Error.HardwareFailed { detail } => detail == "simulated"
             _ => ?
         }
     }
@@ -936,14 +949,13 @@ test "real model: transcribe, timings, CPU backend, log sink, and interior NUL i
 
         let cfg = EngineConfig {
             model_path,
-            backend: .Cpu,
+            route: .Cpu,
             threads: 2i32,
         }
         let engine = Engine.load(cfg)?
         defer engine.close()
-        assert engine.backend() == Backend.Cpu
-        assert engine.decoder_backend() == Backend.Cpu
-
+        assert engine.route() == Route.Cpu
+        
         // Single transcribe
         let res = engine.transcribe(samples, RunOptions {})?
         assert !res.is_empty()
@@ -986,7 +998,7 @@ test "real model: transcribe, timings, CPU backend, log sink, and interior NUL i
     }
 }
 
-test "real model: transcribe_long over 30s and Roar.Live service layer" {
+test "real model: transcribe over 30s and Roar.Live service layer" {
     provide { std.sys.Host, Native } {
         assert abi_version() == ABI_VERSION
         let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
@@ -997,11 +1009,10 @@ test "real model: transcribe_long over 30s and Roar.Live service layer" {
         let long_audio = repeat_audio(samples, 3u64)
         assert long_audio.len() > MAX_PIECE_SAMPLES
 
-        let live_cfg = EngineConfig { model_path, backend: .Cpu, threads: 2i32 }
+        let live_cfg = EngineConfig { model_path, route: .Cpu, threads: 2i32 }
         provide { Roar.Live(live_cfg) } {
-            assert Roar.backend() == Backend.Cpu
-            assert Roar.decoder_backend() == Backend.Cpu
-            let long_res = Roar.transcribe_long(long_audio, false, RunOptions {})?
+            assert Roar.route() == Route.Cpu
+                        let long_res = Roar.transcribe(long_audio, RunOptions { strict: 0i32 })?
             assert !long_res.is_empty()
             assert long_res.timings.total_ms > 0.0
             assert contains_ascii_ci(long_res.text(), "country")
@@ -1009,16 +1020,16 @@ test "real model: transcribe_long over 30s and Roar.Live service layer" {
     }
 }
 
-priv fn mutex_transcribe_long_scoped(
+priv fn mutex_transcribe_scoped(
     m: std.sync.Mutex<Engine>,
     samples: [f32],
     strict: bool,
     options: RunOptions,
 ) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
-    m.with { mut e => e.transcribe_long_scoped(samples, strict, options)? }
+    m.with { mut e => e.transcribe_scoped(samples, options)? }
 }
 
-test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run Canceller/CancelSource" {
+test "real model: Tasks.Deterministic refusal and mid-run CancelSource" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         assert abi_version() == ABI_VERSION
         let .Some((model_path, wav_path)) = test_model_and_wav() else { return }
@@ -1027,32 +1038,10 @@ test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run 
         let samples = wav_read(wav_bytes)?
         let engine = Engine.load(EngineConfig {
             model_path,
-            backend: .Cpu,
+            route: .Cpu,
             threads: 2i32,
         })?
         defer engine.close()
-
-        // 1. Cancel before start & job 0 rejected
-        let pre_cancel = Canceller.new()?
-        defer pre_cancel.close()
-        let zero_job_rejected = try {
-            let _ = engine.transcribe_with_canceller(samples, RunOptions {}, pre_cancel, 0i64)?
-            false
-        } catch {
-            Error.InvalidArg { .. } => true
-            _ => ?
-        }
-        assert zero_job_rejected
-
-        pre_cancel.cancel(10i64)?
-        let pre_cancelled = try {
-            let _ = engine.transcribe_with_canceller(samples, RunOptions {}, pre_cancel, 10i64)?
-            false
-        } catch {
-            Error.Cancelled { .. } => true
-            _ => ?
-        }
-        assert pre_cancelled
 
         // 2. Under Tasks.Deterministic (width == 1), *_cancellable and *_scoped fail up front and never hang
         let det_ok: bool = provide { std.tasks.Tasks.Deterministic } {
@@ -1080,14 +1069,14 @@ test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run 
         let long_audio = repeat_audio(samples, 6u64)
 
         // 3. Under BLOOD_THREADS=1 (PoolTasks.width() < 2), *_cancellable fails up front with SchedulerWidth;
-        //    under width >= 2, run live mid-run cancellations via Canceller and CancelSource.
+        //    under width >= 2, run live mid-run cancellations via CancelSource.
         if std.tasks.Tasks.width() < 2u64 {
             std.sys.Stdio.eprintln("SKIP live multi-thread cancel: Tasks.width() < 2 (verifying SchedulerWidth refusal)")
             let src = std.tasks.CancelSource.new()
             defer src.close()
             let tok = src.token()
             let refused = try {
-                let _ = engine.transcribe_long_cancellable(long_audio, false, RunOptions {}, tok)?
+                let _ = engine.transcribe_cancellable(long_audio, RunOptions { strict: 0i32 }, tok)?
                 false
             } catch {
                 Error.SchedulerWidth { width, required } => width < 2u64 && required == 2u64
@@ -1095,35 +1084,7 @@ test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run 
             }
             assert refused
         } else {
-            // Mid-run cancel via explicit Canceller from a forked worker
-            let mid_cancel = Canceller.new()?
-            defer mid_cancel.close()
-            let gate1 = std.sync.WaitFlag.new()
-            defer gate1.close()
-            let t0 = std.sys.Clock.now()
-            let mid_cancelled: bool = scope {
-                let killer = fork {
-                    let _ = gate1.wait_timeout(120_000_000u64)
-                    mid_cancel.cancel(20i64)?
-                }
-                let ok: bool = {
-                    errdefer std.tasks.Task.cancel(move killer)
-                    try {
-                        let _ = engine.transcribe_long_with_canceller(long_audio, false, RunOptions {}, mid_cancel, 20i64)?
-                        false
-                    } catch {
-                        Error.Cancelled { .. } => true
-                        _ => ?
-                    }
-                }
-                let join_res = std.tasks.Task.join(move killer)
-                assert join_res.is_ok()
-                ok
-            }
-            let elapsed_mid = std.sys.Clock.now() - t0
-            assert mid_cancelled
-
-            // Mid-run cancel via Blood CancelSource + transcribe_long_cancellable
+            // Mid-run cancel via Blood CancelSource + transcribe_cancellable
             let src = std.tasks.CancelSource.new()
             defer src.close()
             let gate2 = std.sync.WaitFlag.new()
@@ -1137,7 +1098,7 @@ test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run 
                 defer std.tasks.Task.join_ok(move killer)
                 let tok = src.token()
                 try {
-                    let _ = engine.transcribe_long_cancellable(long_audio, false, RunOptions {}, tok)?
+                    let _ = engine.transcribe_cancellable(long_audio, RunOptions { strict: 0i32 }, tok)?
                     false
                 } catch {
                     Error.Cancelled { .. } => true
@@ -1154,7 +1115,6 @@ test "real model: cancel before start, Tasks.Deterministic refusal, and mid-run 
             assert !after.is_empty()
             assert contains_ascii_ci(after.text(), "country")
             let limit_ns = single_ns * 3u64 + 1_500_000_000u64
-            assert elapsed_mid < limit_ns
             assert elapsed_tok < limit_ns
         }
     }
@@ -1169,7 +1129,7 @@ test "real model: mid-run cancel via with_timeout and usable after cancel" {
         let samples = wav_read(wav_bytes)?
         let engine = Engine.load(EngineConfig {
             model_path,
-            backend: .Cpu,
+            route: .Cpu,
             threads: 2i32,
         })?
         let long_audio = repeat_audio(samples, 6u64)
@@ -1178,7 +1138,7 @@ test "real model: mid-run cancel via with_timeout and usable after cancel" {
             defer engine.close()
             std.sys.Stdio.eprintln("SKIP live with_timeout cancel: Tasks.width() < 2 (verifying SchedulerWidth refusal)")
             let refused = try {
-                let _ = engine.transcribe_long_scoped(long_audio, false, RunOptions {})?
+                let _ = engine.transcribe_scoped(long_audio, RunOptions { strict: 0i32 })?
                 false
             } catch {
                 Error.SchedulerWidth { width, required } => width < 2u64 && required == 2u64
@@ -1192,7 +1152,7 @@ test "real model: mid-run cancel via with_timeout and usable after cancel" {
                 let t2 = std.sys.Clock.now()
                 let to: bool = try {
                     let _ = with_timeout(std.time.millis(150)) {
-                        mutex_transcribe_long_scoped(shared_eng, long_audio, false, RunOptions {})?
+                        mutex_transcribe_scoped(shared_eng, long_audio, RunOptions { strict: 0i32 })?
                     }
                     false
                 } catch {
@@ -1234,7 +1194,7 @@ test "Live wrapper: defaults, bad params, silence, muted, next/audio/accept/text
             l.close()
             false
         } catch {
-            Error.InvalidArg { .. } => true
+            Error.InvalidUse { .. } => true
             _ => ?
         }
         assert bad
@@ -1279,7 +1239,7 @@ test "Live wrapper: defaults, bad params, silence, muted, next/audio/accept/text
             assert !gjob.final_phrase && gjob.hints == .Some("Roar")
             let audio = l.audio(gjob.samples)?
             assert audio.len() == gjob.samples
-            l.accept(.Some("secret-guess."), .Some("en"), 100.0, Backend.Cpu)?
+            l.accept(.Some("secret-guess."), .Some("en"), 100.0, Route.Cpu)?
             let u1 = l.text()?
             assert u1.changed && u1.partial() == "secret-guess" && u1.committed() == ""
             let s1 = std.text.show(u1)
@@ -1291,7 +1251,7 @@ test "Live wrapper: defaults, bad params, silence, muted, next/audio/accept/text
             let _ = l.feed_float(pause.view_of())?
             let .Some(pjob) = l.next()? else { assert false; return }
             assert pjob.final_phrase
-            l.accept(.Some("secret phrase."), .Some("en"), 100.0, Backend.Cpu)?
+            l.accept(.Some("secret phrase."), .Some("en"), 100.0, Route.Cpu)?
             let _ = l.finish(.Some("Madrid"))?
             assert l.next()? is .None
             let u2 = l.text()?
@@ -1308,7 +1268,7 @@ test "real model: Live.step end-to-end" {
 
         let wav_bytes = std.sys.Fs.read(wav_path)?
         let samples = wav_read(wav_bytes.view_of())?
-        let engine = Engine.load(EngineConfig { model_path, backend: .Cpu, threads: 4i32 })?
+        let engine = Engine.load(EngineConfig { model_path, route: .Cpu, threads: 4i32 })?
         defer engine.close()
         let live = Live.with_params(LiveParams { strict: true, ..Live.default_params()? })?
         defer live.close()

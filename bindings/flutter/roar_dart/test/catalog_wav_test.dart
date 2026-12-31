@@ -12,16 +12,21 @@ void main() {
   });
 
   group('status names', () {
-    test('returns expected C names for all RoarStatus values and unknown', () {
-      expect(lib.statusName(RoarStatus.ok), equals('ok'));
-      expect(lib.statusName(RoarStatus.invalidArg), equals('invalid_arg'));
-      expect(lib.statusName(RoarStatus.oom), equals('oom'));
-      expect(lib.statusName(RoarStatus.load), equals('load'));
-      expect(lib.statusName(RoarStatus.backend), equals('backend'));
-      expect(lib.statusName(RoarStatus.cancelled), equals('cancelled'));
-      expect(lib.statusName(RoarStatus.failed), equals('failed'));
-      expect(lib.statusName(RoarStatus.format), equals('format'));
-      expect(lib.statusNameFromCode(999), equals('unknown'));
+    test('returns expected C names for all ErrorKind values and unknown', () {
+      expect(lib.statusName(0), equals('OK'));
+      expect(lib.statusName(ErrorKind.invalidUse.code), equals('INVALID_USE'));
+      expect(lib.statusName(ErrorKind.outOfMemory.code), equals('OUT_OF_MEMORY'));
+      expect(lib.statusName(ErrorKind.modelInvalid.code), equals('MODEL_INVALID'));
+      expect(lib.statusName(ErrorKind.hardwareFailed.code), equals('HARDWARE_FAILED'));
+      expect(lib.statusName(ErrorKind.npuBusy.code), equals('NPU_BUSY'));
+      expect(lib.statusName(ErrorKind.engineBusy.code), equals('ENGINE_BUSY'));
+      expect(lib.statusName(ErrorKind.cancelled.code), equals('CANCELLED'));
+      expect(lib.statusName(ErrorKind.timeout.code), equals('TIMEOUT'));
+      expect(lib.statusName(ErrorKind.input.code), equals('INPUT'));
+      expect(lib.statusName(ErrorKind.inputTooLong.code), equals('INPUT_TOO_LONG'));
+      expect(lib.statusName(ErrorKind.permission.code), equals('PERMISSION'));
+      expect(lib.statusName(ErrorKind.internal.code), equals('INTERNAL'));
+      expect(lib.statusName(999), equals('unknown'));
     });
   });
 
@@ -52,9 +57,9 @@ void main() {
         () => lib.findModel('nonexistent-model-id'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -62,9 +67,9 @@ void main() {
         () => lib.modelAt(-1),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -72,9 +77,9 @@ void main() {
         () => lib.modelAt(lib.modelCount),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -103,14 +108,14 @@ void main() {
       }
     });
 
-    test('bad WAV fails with RoarStatus.format and a descriptive message', () {
+    test('bad WAV fails with ErrorKind.input and a descriptive message', () {
       final garbage = Uint8List.fromList('not a wav file at all'.codeUnits);
 
       expect(
         () => lib.wavSampleCount(garbage),
         throwsA(
           isA<RoarException>()
-              .having((e) => e.status, 'status', RoarStatus.format)
+              .having((e) => e.kind, 'kind', ErrorKind.input)
               .having((e) => e.detail, 'detail', isNotEmpty),
         ),
       );
@@ -119,7 +124,7 @@ void main() {
         () => lib.readWav(garbage),
         throwsA(
           isA<RoarException>()
-              .having((e) => e.status, 'status', RoarStatus.format)
+              .having((e) => e.kind, 'kind', ErrorKind.input)
               .having((e) => e.detail, 'detail', isNotEmpty),
         ),
       );
@@ -201,9 +206,9 @@ void main() {
         () => lib.findModel('whis\u0000per'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -211,9 +216,9 @@ void main() {
         () => lib.mergeTexts('a\u0000b', 'c'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -221,9 +226,9 @@ void main() {
         () => lib.mergeTexts('a', 'b\u0000c'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -231,9 +236,9 @@ void main() {
         () => lib.mergeTexts('a', 'b', hints: 'h\u0000i'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );
@@ -241,9 +246,9 @@ void main() {
         () => RoarLibrary.open(path: 'lib\u0000roar.so'),
         throwsA(
           isA<RoarException>().having(
-            (e) => e.status,
+            (e) => e.kind,
             'status',
-            RoarStatus.invalidArg,
+            ErrorKind.invalidUse,
           ),
         ),
       );

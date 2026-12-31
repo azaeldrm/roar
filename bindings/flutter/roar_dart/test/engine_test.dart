@@ -22,11 +22,11 @@ void main() {
 
   group('RoarEngine error handling (no model required)', () {
     test(
-      'loading a missing model file fails with RoarStatus.load and detail',
+      'loading a missing model file fails with ErrorKind.modelInvalid and detail',
       () async {
         await expectLater(
           RoarEngine.load(
-            const RoarEngineOptions(
+            const RoarOptions(
               modelPath: 'definitely-missing-roar-model.gguf',
               threads: 4,
             ),
@@ -34,7 +34,7 @@ void main() {
           ),
           throwsA(
             isA<RoarException>()
-                .having((e) => e.status, 'status', RoarStatus.load)
+                .having((e) => e.kind, 'kind', ErrorKind.modelInvalid)
                 .having((e) => e.detail, 'detail', isNotEmpty),
           ),
         );
@@ -42,21 +42,21 @@ void main() {
     );
 
     test(
-      'loading with deprecated OpenCL backend fails with RoarStatus.backend',
+      'loading with deprecated OpenCL backend fails with ErrorKind.hardwareFailed',
       () async {
         await expectLater(
           RoarEngine.load(
-            const RoarEngineOptions(
+            const RoarOptions(
               modelPath: 'definitely-missing-roar-model.gguf',
-              backend: RoarBackend.opencl,
+              route: Route.gpu,
             ),
             library: lib,
           ),
           throwsA(
             isA<RoarException>().having(
-              (e) => e.status,
+              (e) => e.kind,
               'status',
-              RoarStatus.backend,
+              ErrorKind.hardwareFailed,
             ),
           ),
         );
@@ -64,24 +64,24 @@ void main() {
     );
 
     test(
-      'interior NUL in RoarEngineOptions is rejected before spawning',
+      'interior NUL in RoarOptions is rejected before spawning',
       () async {
         await expectLater(
           RoarEngine.load(
-            const RoarEngineOptions(modelPath: 'bad\u0000model.gguf'),
+            const RoarOptions(modelPath: 'bad\u0000model.gguf'),
             library: lib,
           ),
           throwsA(
             isA<RoarException>().having(
-              (e) => e.status,
+              (e) => e.kind,
               'status',
-              RoarStatus.invalidArg,
+              ErrorKind.invalidUse,
             ),
           ),
         );
         await expectLater(
           RoarEngine.load(
-            const RoarEngineOptions(
+            const RoarOptions(
               modelPath: 'model.gguf',
               dspLibDir: 'dsp\u0000dir',
             ),
@@ -89,15 +89,15 @@ void main() {
           ),
           throwsA(
             isA<RoarException>().having(
-              (e) => e.status,
+              (e) => e.kind,
               'status',
-              RoarStatus.invalidArg,
+              ErrorKind.invalidUse,
             ),
           ),
         );
         await expectLater(
           RoarEngine.load(
-            const RoarEngineOptions(
+            const RoarOptions(
               modelPath: 'model.gguf',
               pipelineCacheDir: 'cache\u0000dir',
             ),
@@ -105,9 +105,9 @@ void main() {
           ),
           throwsA(
             isA<RoarException>().having(
-              (e) => e.status,
+              (e) => e.kind,
               'status',
-              RoarStatus.invalidArg,
+              ErrorKind.invalidUse,
             ),
           ),
         );
@@ -154,9 +154,9 @@ void main() {
         final wavBytes = await File(wavPath!).readAsBytes();
         sampleAudio = lib.readWav(wavBytes);
         engine = await RoarEngine.load(
-          RoarEngineOptions(
+          RoarOptions(
             modelPath: modelPath!,
-            backend: RoarBackend.cpu,
+            route: Route.cpu,
             threads: 4,
           ),
           library: lib,
@@ -170,16 +170,16 @@ void main() {
       test(
         'backend is CPU and interior NUL in run params is rejected',
         () async {
-          expect(engine.backend, equals(RoarBackend.cpu));
-          expect(engine.decoderBackend, equals(RoarBackend.cpu));
+          expect(engine.route, equals(Route.cpu));
+          expect(engine.decoderBackend, equals(Route.cpu));
 
           await expectLater(
             engine.transcribe(sampleAudio, hints: 'bad\u0000hint'),
             throwsA(
               isA<RoarException>().having(
-                (e) => e.status,
+                (e) => e.kind,
                 'status',
-                RoarStatus.invalidArg,
+                ErrorKind.invalidUse,
               ),
             ),
           );
@@ -187,9 +187,9 @@ void main() {
             engine.transcribe(sampleAudio, language: 'e\u0000n'),
             throwsA(
               isA<RoarException>().having(
-                (e) => e.status,
+                (e) => e.kind,
                 'status',
-                RoarStatus.invalidArg,
+                ErrorKind.invalidUse,
               ),
             ),
           );
@@ -236,20 +236,20 @@ void main() {
       );
 
       test(
-        'transcribeLong handles > 30 s audio with timings > 0 and returns explicit language',
+        'transcribe handles > 30 s audio with timings > 0 and returns explicit language',
         timeout: const Timeout(Duration(minutes: 3)),
         () async {
-          // Loop sample audio past 30 s so transcribeLong exercises splitting + merging.
+          // Loop sample audio past 30 s so transcribe exercises splitting + merging.
           final repeats = (35 * roarSampleRate ~/ sampleAudio.length) + 1;
           final longAudio = _repeatAudio(sampleAudio, repeats);
           expect(longAudio.length, greaterThan(roarMaxPieceSamples));
 
-          final transcript = await engine.transcribeLong(longAudio);
+          final transcript = await engine.transcribe(longAudio);
           expect(transcript.text.trim().isNotEmpty, isTrue);
           expect(transcript.language, equals('en'));
           expect(transcript.timings.totalMs, greaterThan(0));
 
-          final forcedLong = await engine.transcribeLong(
+          final forcedLong = await engine.transcribe(
             sampleAudio,
             language: 'en',
           );
@@ -278,7 +278,7 @@ void main() {
           final token = RoarCancelToken();
 
           final sw = Stopwatch()..start();
-          final future = engine.transcribeLong(longAudio, cancelToken: token);
+          final future = engine.transcribe(longAudio, cancelToken: token);
           Timer(const Duration(milliseconds: 150), token.cancel);
 
           await expectLater(future, throwsA(isA<RoarCancelledException>()));
@@ -360,16 +360,16 @@ void main() {
         'dispose during a run cancels it, waits, frees, and rejects further calls',
         () async {
           final tempEngine = await RoarEngine.load(
-            RoarEngineOptions(
+            RoarOptions(
               modelPath: modelPath!,
-              backend: RoarBackend.cpu,
+              route: Route.cpu,
               threads: 4,
             ),
             library: lib,
           );
 
           final longAudio = _repeatAudio(sampleAudio, 6);
-          final runFuture = tempEngine.transcribeLong(longAudio);
+          final runFuture = tempEngine.transcribe(longAudio);
           final queuedFuture = tempEngine.transcribe(sampleAudio);
 
           await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -401,9 +401,9 @@ void main() {
         'pending futures complete with StateError when worker dies unexpectedly',
         () async {
           final doomedEngine = await RoarEngine.load(
-            RoarEngineOptions(
+            RoarOptions(
               modelPath: modelPath!,
-              backend: RoarBackend.cpu,
+              route: Route.cpu,
               threads: 4,
             ),
             library: lib,

@@ -8,8 +8,6 @@ import 'package:roar_dart/roar_bindings.dart';
 import 'package:roar_dart/roar_dart.dart';
 import 'package:test/test.dart';
 
-/// Measures `[offset, width]` of a single field by writing non-zero bytes to it
-/// inside a zeroed struct allocation of [structSize] bytes.
 (int offset, int width) _measureField(
   int structSize,
   void Function(Pointer<Uint8> base) writeField,
@@ -33,7 +31,6 @@ import 'package:test/test.dart';
   }
 }
 
-/// Returns a double whose 8 IEEE-754 bytes are all non-zero.
 double _nonZeroDouble() {
   final bd = ByteData(8);
   for (var i = 0; i < 8; i++) {
@@ -42,7 +39,6 @@ double _nonZeroDouble() {
   return bd.getFloat64(0, Endian.host);
 }
 
-/// Returns a float whose 4 IEEE-754 bytes are all non-zero.
 double _nonZeroFloat() {
   final bd = ByteData(4);
   for (var i = 0; i < 4; i++) {
@@ -73,24 +69,19 @@ void main() {
     layoutJson = jsonDecode(raw) as Map<String, Object?>;
   });
 
-  test('ABI version matches expected v2 and layout fixture', () {
+  test('ABI version matches expected v1 and layout fixture', () {
     expect(lib.abiVersion, equals(roarAbiVersion));
+    expect(roarAbiVersion, equals(1));
     expect(layoutJson['abi_version'], equals(roarAbiVersion));
   });
 
-  test('all 60 C symbols are bound and unsized legacy inits are excluded', () {
-    expect(RoarBindings.boundSymbols.length, equals(60));
+  test('all 62 C symbols are bound', () {
+    expect(RoarBindings.boundSymbols.length, equals(62));
     expect(
       RoarBindings.boundSymbols.toSet().length,
-      equals(60),
+      equals(62),
       reason: 'duplicate symbol in boundSymbols',
     );
-    expect(
-      RoarBindings.boundSymbols,
-      isNot(contains('roar_engine_params_init')),
-    );
-    expect(RoarBindings.boundSymbols, isNot(contains('roar_model_info_init')));
-
     for (final sym in RoarBindings.boundSymbols) {
       expect(
         () => lib.bindings.dylib.lookup<Void>(sym),
@@ -113,13 +104,14 @@ void main() {
     expect(local.readAsStringSync(), equals(upstream.readAsStringSync()));
   });
 
-  test('struct sizes and field offsets match layout-lp64.json', () {
+  test('all 13 struct sizes and field offsets match layout-lp64.json', () {
     if (sizeOf<IntPtr>() != 8) {
       markTestSkipped('layout-lp64.json applies to 64-bit LP64 hosts');
       return;
     }
 
     final structs = layoutJson['structs']! as Map<String, Object?>;
+    expect(structs.length, equals(13));
 
     void checkStruct(
       String name,
@@ -148,11 +140,27 @@ void main() {
     final d = _nonZeroDouble();
     final f = _nonZeroFloat();
 
+    checkStruct('roar_hardware_event', sizeOf<RoarHardwareEventNative>(), {
+      'struct_size': (p) =>
+          p.cast<RoarHardwareEventNative>().ref.structSize = _nonZeroInt64,
+      'type': (p) => p.cast<RoarHardwareEventNative>().ref.type = _nonZeroInt32,
+      'route': (p) =>
+          p.cast<RoarHardwareEventNative>().ref.route = _nonZeroInt32,
+      'reason': (p) =>
+          p.cast<RoarHardwareEventNative>().ref.reason = _nonZeroInt32,
+      'job': (p) => p.cast<RoarHardwareEventNative>().ref.job = _nonZeroInt64,
+      'waited_ms': (p) => p.cast<RoarHardwareEventNative>().ref.waitedMs = d,
+    });
+
     checkStruct('roar_model_info', sizeOf<RoarModelInfoNative>(), {
       'struct_size': (p) =>
           p.cast<RoarModelInfoNative>().ref.structSize = _nonZeroInt64,
       'id': (p) => p.cast<RoarModelInfoNative>().ref.id = _nonZeroPtr,
       'name': (p) => p.cast<RoarModelInfoNative>().ref.name = _nonZeroPtr,
+      'family': (p) => p.cast<RoarModelInfoNative>().ref.family = _nonZeroPtr,
+      'license': (p) => p.cast<RoarModelInfoNative>().ref.license = _nonZeroPtr,
+      'memory_bytes': (p) =>
+          p.cast<RoarModelInfoNative>().ref.memoryBytes = _nonZeroInt64,
       'file_name': (p) =>
           p.cast<RoarModelInfoNative>().ref.fileName = _nonZeroPtr,
       'size': (p) => p.cast<RoarModelInfoNative>().ref.size = _nonZeroInt64,
@@ -162,10 +170,74 @@ void main() {
       'hints': (p) => p.cast<RoarModelInfoNative>().ref.hints = _nonZeroInt32,
       'strict': (p) => p.cast<RoarModelInfoNative>().ref.strict = _nonZeroInt32,
       'npu': (p) => p.cast<RoarModelInfoNative>().ref.npu = _nonZeroInt32,
-      'npu_decoder': (p) =>
-          p.cast<RoarModelInfoNative>().ref.npuDecoder = _nonZeroInt32,
-      'gpu_backend': (p) =>
-          p.cast<RoarModelInfoNative>().ref.gpuBackend = _nonZeroInt32,
+    });
+
+    checkStruct('roar_options', sizeOf<RoarOptionsNative>(), {
+      'struct_size': (p) =>
+          p.cast<RoarOptionsNative>().ref.structSize = _nonZeroInt64,
+      'model_path': (p) =>
+          p.cast<RoarOptionsNative>().ref.modelPath = _nonZeroPtr,
+      'route': (p) => p.cast<RoarOptionsNative>().ref.route = _nonZeroInt32,
+      'threads': (p) => p.cast<RoarOptionsNative>().ref.threads = _nonZeroInt32,
+      'low_priority': (p) =>
+          p.cast<RoarOptionsNative>().ref.lowPriority = _nonZeroInt32,
+      'npu_wait_ms': (p) =>
+          p.cast<RoarOptionsNative>().ref.npuWaitMs = _nonZeroInt32,
+      'dsp_lib_dir': (p) =>
+          p.cast<RoarOptionsNative>().ref.dspLibDir = _nonZeroPtr,
+      'pipeline_cache_dir': (p) =>
+          p.cast<RoarOptionsNative>().ref.pipelineCacheDir = _nonZeroPtr,
+      'strict': (p) => p.cast<RoarOptionsNative>().ref.strict = _nonZeroInt32,
+      'disable_vulkan': (p) =>
+          p.cast<RoarOptionsNative>().ref.disableVulkan = _nonZeroInt32,
+    });
+
+    checkStruct('roar_transcribe_params', sizeOf<RoarTranscribeParamsNative>(), {
+      'struct_size': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.structSize = _nonZeroInt64,
+      'samples': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.samples = _nonZeroPtr.cast(),
+      'sample_count': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.sampleCount = _nonZeroInt64,
+      'job': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.job = _nonZeroInt64,
+      'listener': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.listener =
+              _nonZeroPtr.cast(),
+      'listener_user': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.listenerUser =
+              _nonZeroPtr.cast(),
+      'hints': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.hints = _nonZeroPtr,
+      'language': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.language = _nonZeroPtr,
+      'strict': (p) =>
+          p.cast<RoarTranscribeParamsNative>().ref.strict = _nonZeroInt32,
+    });
+
+    checkStruct('roar_result', sizeOf<RoarResultNative>(), {
+      'struct_size': (p) =>
+          p.cast<RoarResultNative>().ref.structSize = _nonZeroInt64,
+      'job': (p) => p.cast<RoarResultNative>().ref.job = _nonZeroInt64,
+      'route': (p) => p.cast<RoarResultNative>().ref.route = _nonZeroInt32,
+      'fell_back': (p) =>
+          p.cast<RoarResultNative>().ref.fellBack = _nonZeroInt32,
+      'fallback_reason': (p) =>
+          p.cast<RoarResultNative>().ref.fallbackReason = _nonZeroInt32,
+      'hardware_wait_ms': (p) =>
+          p.cast<RoarResultNative>().ref.hardwareWaitMs = d,
+      'first_output_ms': (p) =>
+          p.cast<RoarResultNative>().ref.firstOutputMs = d,
+      'total_ms': (p) => p.cast<RoarResultNative>().ref.totalMs = d,
+      'stopped': (p) => p.cast<RoarResultNative>().ref.stopped = _nonZeroInt32,
+      'text': (p) => p.cast<RoarResultNative>().ref.text = _nonZeroPtr,
+      'language': (p) => p.cast<RoarResultNative>().ref.language = _nonZeroPtr,
+      'route_detail': (p) =>
+          p.cast<RoarResultNative>().ref.routeDetail = _nonZeroPtr,
+      'audio_ms': (p) => p.cast<RoarResultNative>().ref.audioMs = _nonZeroInt64,
+      'mel_ms': (p) => p.cast<RoarResultNative>().ref.melMs = d,
+      'encode_ms': (p) => p.cast<RoarResultNative>().ref.encodeMs = d,
+      'decode_ms': (p) => p.cast<RoarResultNative>().ref.decodeMs = d,
     });
 
     checkStruct('roar_piece', sizeOf<RoarPieceNative>(), {
@@ -216,43 +288,6 @@ void main() {
       'has_tail': (p) => p.cast<RoarFinishNative>().ref.hasTail = _nonZeroInt32,
       'tail': (p) => _fillPiece(p.cast<RoarFinishNative>().ref.tail),
       'audio_ms': (p) => p.cast<RoarFinishNative>().ref.audioMs = _nonZeroInt64,
-    });
-
-    checkStruct('roar_engine_params', sizeOf<RoarEngineParamsNative>(), {
-      'struct_size': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.structSize = _nonZeroInt64,
-      'model_path': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.modelPath = _nonZeroPtr,
-      'backend': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.backend = _nonZeroInt32,
-      'threads': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.threads = _nonZeroInt32,
-      'decoder_backend': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.decoderBackend = _nonZeroInt32,
-      'dsp_lib_dir': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.dspLibDir = _nonZeroPtr,
-      'pipeline_cache_dir': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.pipelineCacheDir = _nonZeroPtr,
-      'low_priority': (p) =>
-          p.cast<RoarEngineParamsNative>().ref.lowPriority = _nonZeroInt32,
-    });
-
-    checkStruct('roar_run_params', sizeOf<RoarRunParamsNative>(), {
-      'struct_size': (p) =>
-          p.cast<RoarRunParamsNative>().ref.structSize = _nonZeroInt64,
-      'hints': (p) => p.cast<RoarRunParamsNative>().ref.hints = _nonZeroPtr,
-      'language': (p) =>
-          p.cast<RoarRunParamsNative>().ref.language = _nonZeroPtr,
-      'canceller': (p) =>
-          p.cast<RoarRunParamsNative>().ref.canceller = _nonZeroPtr.cast(),
-      'job': (p) => p.cast<RoarRunParamsNative>().ref.job = _nonZeroInt64,
-    });
-
-    checkStruct('roar_timings', sizeOf<RoarTimingsNative>(), {
-      'mel_ms': (p) => p.cast<RoarTimingsNative>().ref.melMs = d,
-      'encode_ms': (p) => p.cast<RoarTimingsNative>().ref.encodeMs = d,
-      'decode_ms': (p) => p.cast<RoarTimingsNative>().ref.decodeMs = d,
-      'total_ms': (p) => p.cast<RoarTimingsNative>().ref.totalMs = d,
     });
 
     checkStruct('roar_live_params', sizeOf<RoarLiveParamsNative>(), {

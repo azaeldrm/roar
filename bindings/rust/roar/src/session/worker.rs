@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use super::engine::PieceBackend;
-use super::options::{DictationEvent, EventCallback};
-use crate::cancel::Canceller;
+use super::options::{DictationEvent, EventCallback, Timings};
 use crate::chunker::{CutReason, Piece};
-use crate::engine::{RunOptions, Timings};
+use crate::engine::{next_job, TranscribeOptions, TranscribeResult};
 use crate::error::{Error, ErrorKind};
 use crate::live::Live;
-use crate::{merge_texts, MAX_PIECE_SAMPLES};
+use crate::merge_texts;
 
 #[derive(Clone)]
 pub(super) struct EventEmitter {
@@ -87,22 +86,20 @@ impl LiveSignal {
 }
 
 pub(super) struct SharedSessionState {
-    /// Set by user cancellation (`cancel()`, `DictationCancelHandle::cancel()`, unfinished `Drop`).
     pub(super) cancelled: AtomicBool,
-    /// Set whenever the worker should stop immediately (user cancel or internal finish/mute abort).
     pub(super) stop_worker: AtomicBool,
     pub(super) active_job: AtomicI64,
-    pub(super) canceller: Canceller,
+    pub(super) backend: Arc<dyn PieceBackend>,
     pub(super) live_signal: Option<Arc<LiveSignal>>,
 }
 
 impl SharedSessionState {
-    pub(super) fn new(canceller: Canceller, live_signal: Option<Arc<LiveSignal>>) -> Self {
+    pub(super) fn new(backend: Arc<dyn PieceBackend>, live_signal: Option<Arc<LiveSignal>>) -> Self {
         Self {
             cancelled: AtomicBool::new(false),
             stop_worker: AtomicBool::new(false),
             active_job: AtomicI64::new(0),
-            canceller,
+            backend,
             live_signal,
         }
     }
@@ -120,8 +117,6 @@ impl SharedSessionState {
         self.abort_worker();
     }
 
-    /// Stops any active and queued work in this session's worker without marking the session as
-    /// user-cancelled (so internal errors in `finish()` surface as the original error).
     pub(super) fn abort_worker(&self) {
         self.stop_worker.store(true, Ordering::SeqCst);
         if let Some(sig) = &self.live_signal {
@@ -129,14 +124,12 @@ impl SharedSessionState {
         }
         let job = self.active_job.load(Ordering::SeqCst);
         if job != 0 {
-            self.canceller.cancel(job);
+            self.backend.cancel(job);
         }
     }
 }
 
 /// Cloneable, thread-safe handle to cancel a running [`DictationSession`] from any thread.
-///
-/// Safe to call before, during `feed_pcm`, during `finish`, or from inside an event callback.
 #[derive(Clone)]
 pub struct DictationCancelHandle {
     pub(super) state: Arc<SharedSessionState>,
@@ -192,6 +185,15 @@ pub(super) struct WorkerOutcome {
     pub(super) error: Option<Error>,
 }
 
+fn timings_from_result(r: &TranscribeResult) -> Timings {
+    Timings {
+        mel_ms: r.mel_ms,
+        encode_ms: r.encode_ms,
+        decode_ms: r.decode_ms,
+        total_ms: r.total_ms,
+    }
+}
+
 fn add_timings(acc: &mut Timings, t: Timings) {
     acc.mel_ms += t.mel_ms;
     acc.encode_ms += t.encode_ms;
@@ -199,13 +201,16 @@ fn add_timings(acc: &mut Timings, t: Timings) {
     acc.total_ms += t.total_ms;
 }
 
-fn build_piece_run_options(
+fn build_piece_options(
     config: &WorkerConfig,
     language: Option<&str>,
-    canceller: &Canceller,
+    strict: Option<bool>,
     job: i64,
-) -> RunOptions {
-    let mut opts = RunOptions::new().canceller(canceller, job);
+) -> TranscribeOptions {
+    let mut opts = TranscribeOptions::new().job(job);
+    if let Some(s) = strict {
+        opts = opts.strict(s);
+    }
     if config.accepts_hints {
         if let Some(h) = config.hints.as_deref().filter(|s| !s.is_empty()) {
             opts = opts.hints(h);
@@ -218,7 +223,7 @@ fn build_piece_run_options(
 }
 
 pub(super) fn run_worker(
-    backend: Box<dyn PieceBackend>,
+    backend: Arc<dyn PieceBackend>,
     rx: mpsc::Receiver<WorkItem>,
     state: Arc<SharedSessionState>,
     emitter: EventEmitter,
@@ -237,19 +242,14 @@ pub(super) fn run_worker(
                 if first_error.is_some() || state.should_stop() {
                     continue;
                 }
-                let job = state.canceller.next_job();
+                let job = next_job();
                 state.active_job.store(job, Ordering::SeqCst);
                 if state.should_stop() {
-                    state.canceller.cancel(job);
+                    backend.cancel(job);
                     state.active_job.store(0, Ordering::SeqCst);
                     continue;
                 }
-                let run_opts = build_piece_run_options(
-                    &config,
-                    used_language.as_deref(),
-                    &state.canceller,
-                    job,
-                );
+                let run_opts = build_piece_options(&config, used_language.as_deref(), None, job);
                 let res = backend.transcribe(&samples, &run_opts, &state.stop_worker);
                 state.active_job.store(0, Ordering::SeqCst);
 
@@ -284,7 +284,8 @@ pub(super) fn run_worker(
                                 }
                             }
                         }
-                        add_timings(&mut timings, transcript.timings);
+                        let piece_timings = timings_from_result(&transcript);
+                        add_timings(&mut timings, piece_timings);
                         pieces += 1;
                         emitter.emit(DictationEvent::PieceDone {
                             index: piece.index,
@@ -292,7 +293,7 @@ pub(super) fn run_worker(
                             end_sample: piece.end,
                             has_overlap: piece.has_overlap,
                             reason: piece.reason,
-                            timings: transcript.timings,
+                            timings: piece_timings,
                             language: transcript.language,
                         });
                     }
@@ -314,24 +315,16 @@ pub(super) fn run_worker(
                 if first_error.is_some() || state.should_stop() {
                     break;
                 }
-                let job = state.canceller.next_job();
+                let job = next_job();
                 state.active_job.store(job, Ordering::SeqCst);
                 if state.should_stop() {
-                    state.canceller.cancel(job);
+                    backend.cancel(job);
                     state.active_job.store(0, Ordering::SeqCst);
                     break;
                 }
-                let run_opts = build_piece_run_options(
-                    &config,
-                    used_language.as_deref(),
-                    &state.canceller,
-                    job,
-                );
-                let res = if samples.len() <= MAX_PIECE_SAMPLES {
-                    backend.transcribe(&samples, &run_opts, &state.stop_worker)
-                } else {
-                    backend.transcribe_long(&samples, strict, &run_opts, &state.stop_worker)
-                };
+                let run_opts =
+                    build_piece_options(&config, used_language.as_deref(), Some(strict), job);
+                let res = backend.transcribe(&samples, &run_opts, &state.stop_worker);
                 state.active_job.store(0, Ordering::SeqCst);
 
                 match res {
@@ -347,7 +340,8 @@ pub(super) fn run_worker(
                             }
                         }
                         assembled = transcript.text.trim().to_owned();
-                        add_timings(&mut timings, transcript.timings);
+                        let piece_timings = timings_from_result(&transcript);
+                        add_timings(&mut timings, piece_timings);
                         pieces += 1;
                         emitter.emit(DictationEvent::PieceDone {
                             index: 0,
@@ -355,7 +349,7 @@ pub(super) fn run_worker(
                             end_sample: samples.len(),
                             has_overlap: false,
                             reason: CutReason::Stop,
-                            timings: transcript.timings,
+                            timings: piece_timings,
                             language: transcript.language,
                         });
                     }
@@ -438,15 +432,15 @@ fn drain_live(
             return (true, Some(err));
         }
 
-        let job_id = state.canceller.next_job();
+        let job_id = next_job();
         state.active_job.store(job_id, Ordering::SeqCst);
         if state.should_stop() {
-            state.canceller.cancel(job_id);
+            backend.cancel(job_id);
             state.active_job.store(0, Ordering::SeqCst);
             return (true, None);
         }
 
-        let mut run_opts = RunOptions::new().canceller(&state.canceller, job_id);
+        let mut run_opts = TranscribeOptions::new().job(job_id);
         if accepts_hints {
             if let Some(h) = job.hints.as_deref().filter(|s| !s.is_empty()) {
                 run_opts = run_opts.hints(h);
@@ -471,12 +465,12 @@ fn drain_live(
                 if let Err(err) = live.accept(
                     Some(&transcript.text),
                     transcript.language.as_deref(),
-                    transcript.timings.total_ms,
-                    backend.backend(),
+                    transcript.total_ms,
+                    transcript.route,
                 ) {
                     return (true, Some(err));
                 }
-                add_timings(&mut step.timings, transcript.timings);
+                add_timings(&mut step.timings, timings_from_result(&transcript));
                 if job.final_phrase {
                     step.pieces += 1;
                 }
@@ -486,7 +480,7 @@ fn drain_live(
                     return (true, None);
                 }
                 if !job.final_phrase {
-                    let _ = live.accept(None, None, 0.0, backend.backend());
+                    let _ = live.accept(None, None, 0.0, backend.route());
                     continue;
                 }
                 return (true, Some(err));
@@ -496,7 +490,7 @@ fn drain_live(
 }
 
 pub(super) fn run_live_worker(
-    backend: Box<dyn PieceBackend>,
+    backend: Arc<dyn PieceBackend>,
     live: Arc<Live>,
     signal: Arc<LiveSignal>,
     state: Arc<SharedSessionState>,

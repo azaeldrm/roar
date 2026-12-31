@@ -206,6 +206,7 @@ fn check_struct(
 #[test]
 fn abi_version_matches_native_and_layout() {
     let doc = Parser::new(LAYOUT_JSON).parse_doc();
+    assert_eq!(roar_sys::ROAR_ABI_VERSION, 1);
     assert_eq!(roar_sys::ROAR_ABI_VERSION, doc.abi_version);
     // SAFETY: `roar_abi_version` takes no arguments and returns a constant ABI version.
     let runtime_abi = unsafe { roar_sys::roar_abi_version() };
@@ -215,10 +216,50 @@ fn abi_version_matches_native_and_layout() {
 #[cfg(all(target_pointer_width = "64", not(windows)))]
 #[test]
 fn struct_layouts_match_lp64_json() {
+    use core::ffi::{c_char, c_double, c_float, c_void};
     use roar_sys::*;
 
     let doc = Parser::new(LAYOUT_JSON).parse_doc();
-    assert_eq!(doc.structs.len(), 12);
+    assert_eq!(doc.structs.len(), 13);
+
+    check_struct(
+        &doc,
+        "roar_hardware_event",
+        size_of::<roar_hardware_event>(),
+        align_of::<roar_hardware_event>(),
+        &[
+            (
+                "struct_size",
+                offset_of!(roar_hardware_event, struct_size),
+                size_of::<usize>(),
+            ),
+            (
+                "type",
+                offset_of!(roar_hardware_event, r#type),
+                size_of::<i32>(),
+            ),
+            (
+                "route",
+                offset_of!(roar_hardware_event, route),
+                size_of::<i32>(),
+            ),
+            (
+                "reason",
+                offset_of!(roar_hardware_event, reason),
+                size_of::<i32>(),
+            ),
+            (
+                "job",
+                offset_of!(roar_hardware_event, job),
+                size_of::<i64>(),
+            ),
+            (
+                "waited_ms",
+                offset_of!(roar_hardware_event, waited_ms),
+                size_of::<c_double>(),
+            ),
+        ],
+    );
 
     check_struct(
         &doc,
@@ -234,28 +275,43 @@ fn struct_layouts_match_lp64_json() {
             (
                 "id",
                 offset_of!(roar_model_info, id),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "name",
                 offset_of!(roar_model_info, name),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "family",
+                offset_of!(roar_model_info, family),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "license",
+                offset_of!(roar_model_info, license),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "memory_bytes",
+                offset_of!(roar_model_info, memory_bytes),
+                size_of::<u64>(),
             ),
             (
                 "file_name",
                 offset_of!(roar_model_info, file_name),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             ("size", offset_of!(roar_model_info, size), size_of::<u64>()),
             (
                 "sha256",
                 offset_of!(roar_model_info, sha256),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "url",
                 offset_of!(roar_model_info, url),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             ("gpu", offset_of!(roar_model_info, gpu), size_of::<i32>()),
             (
@@ -269,15 +325,191 @@ fn struct_layouts_match_lp64_json() {
                 size_of::<i32>(),
             ),
             ("npu", offset_of!(roar_model_info, npu), size_of::<i32>()),
+        ],
+    );
+
+    check_struct(
+        &doc,
+        "roar_options",
+        size_of::<roar_options>(),
+        align_of::<roar_options>(),
+        &[
             (
-                "npu_decoder",
-                offset_of!(roar_model_info, npu_decoder),
+                "struct_size",
+                offset_of!(roar_options, struct_size),
+                size_of::<usize>(),
+            ),
+            (
+                "model_path",
+                offset_of!(roar_options, model_path),
+                size_of::<*const c_char>(),
+            ),
+            ("route", offset_of!(roar_options, route), size_of::<i32>()),
+            (
+                "threads",
+                offset_of!(roar_options, threads),
                 size_of::<i32>(),
             ),
             (
-                "gpu_backend",
-                offset_of!(roar_model_info, gpu_backend),
+                "low_priority",
+                offset_of!(roar_options, low_priority),
                 size_of::<i32>(),
+            ),
+            (
+                "npu_wait_ms",
+                offset_of!(roar_options, npu_wait_ms),
+                size_of::<i32>(),
+            ),
+            (
+                "dsp_lib_dir",
+                offset_of!(roar_options, dsp_lib_dir),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "pipeline_cache_dir",
+                offset_of!(roar_options, pipeline_cache_dir),
+                size_of::<*const c_char>(),
+            ),
+            ("strict", offset_of!(roar_options, strict), size_of::<i32>()),
+            (
+                "disable_vulkan",
+                offset_of!(roar_options, disable_vulkan),
+                size_of::<i32>(),
+            ),
+        ],
+    );
+
+    check_struct(
+        &doc,
+        "roar_transcribe_params",
+        size_of::<roar_transcribe_params>(),
+        align_of::<roar_transcribe_params>(),
+        &[
+            (
+                "struct_size",
+                offset_of!(roar_transcribe_params, struct_size),
+                size_of::<usize>(),
+            ),
+            (
+                "samples",
+                offset_of!(roar_transcribe_params, samples),
+                size_of::<*const c_float>(),
+            ),
+            (
+                "sample_count",
+                offset_of!(roar_transcribe_params, sample_count),
+                size_of::<usize>(),
+            ),
+            (
+                "job",
+                offset_of!(roar_transcribe_params, job),
+                size_of::<i64>(),
+            ),
+            (
+                "listener",
+                offset_of!(roar_transcribe_params, listener),
+                size_of::<roar_transcribe_fn>(),
+            ),
+            (
+                "listener_user",
+                offset_of!(roar_transcribe_params, listener_user),
+                size_of::<*mut c_void>(),
+            ),
+            (
+                "hints",
+                offset_of!(roar_transcribe_params, hints),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "language",
+                offset_of!(roar_transcribe_params, language),
+                size_of::<*const c_char>(),
+            ),
+            (
+                "strict",
+                offset_of!(roar_transcribe_params, strict),
+                size_of::<i32>(),
+            ),
+        ],
+    );
+
+    check_struct(
+        &doc,
+        "roar_result",
+        size_of::<roar_result>(),
+        align_of::<roar_result>(),
+        &[
+            (
+                "struct_size",
+                offset_of!(roar_result, struct_size),
+                size_of::<usize>(),
+            ),
+            ("job", offset_of!(roar_result, job), size_of::<i64>()),
+            ("route", offset_of!(roar_result, route), size_of::<i32>()),
+            (
+                "fell_back",
+                offset_of!(roar_result, fell_back),
+                size_of::<i32>(),
+            ),
+            (
+                "fallback_reason",
+                offset_of!(roar_result, fallback_reason),
+                size_of::<i32>(),
+            ),
+            (
+                "hardware_wait_ms",
+                offset_of!(roar_result, hardware_wait_ms),
+                size_of::<c_double>(),
+            ),
+            (
+                "first_output_ms",
+                offset_of!(roar_result, first_output_ms),
+                size_of::<c_double>(),
+            ),
+            (
+                "total_ms",
+                offset_of!(roar_result, total_ms),
+                size_of::<c_double>(),
+            ),
+            (
+                "stopped",
+                offset_of!(roar_result, stopped),
+                size_of::<i32>(),
+            ),
+            (
+                "text",
+                offset_of!(roar_result, text),
+                size_of::<*mut c_char>(),
+            ),
+            (
+                "language",
+                offset_of!(roar_result, language),
+                size_of::<*mut c_char>(),
+            ),
+            (
+                "route_detail",
+                offset_of!(roar_result, route_detail),
+                size_of::<*mut c_char>(),
+            ),
+            (
+                "audio_ms",
+                offset_of!(roar_result, audio_ms),
+                size_of::<i64>(),
+            ),
+            (
+                "mel_ms",
+                offset_of!(roar_result, mel_ms),
+                size_of::<c_double>(),
+            ),
+            (
+                "encode_ms",
+                offset_of!(roar_result, encode_ms),
+                size_of::<c_double>(),
+            ),
+            (
+                "decode_ms",
+                offset_of!(roar_result, decode_ms),
+                size_of::<c_double>(),
             ),
         ],
     );
@@ -344,7 +576,7 @@ fn struct_layouts_match_lp64_json() {
             (
                 "voice_rms",
                 offset_of!(roar_chunker_params, voice_rms),
-                size_of::<core::ffi::c_double>(),
+                size_of::<c_double>(),
             ),
         ],
     );
@@ -360,15 +592,11 @@ fn struct_layouts_match_lp64_json() {
                 offset_of!(roar_block, struct_size),
                 size_of::<usize>(),
             ),
-            (
-                "rms",
-                offset_of!(roar_block, rms),
-                size_of::<core::ffi::c_double>(),
-            ),
+            ("rms", offset_of!(roar_block, rms), size_of::<c_double>()),
             (
                 "level",
                 offset_of!(roar_block, level),
-                size_of::<core::ffi::c_float>(),
+                size_of::<c_float>(),
             ),
             ("muted", offset_of!(roar_block, muted), size_of::<i32>()),
             (
@@ -418,114 +646,6 @@ fn struct_layouts_match_lp64_json() {
 
     check_struct(
         &doc,
-        "roar_engine_params",
-        size_of::<roar_engine_params>(),
-        align_of::<roar_engine_params>(),
-        &[
-            (
-                "struct_size",
-                offset_of!(roar_engine_params, struct_size),
-                size_of::<usize>(),
-            ),
-            (
-                "model_path",
-                offset_of!(roar_engine_params, model_path),
-                size_of::<*const core::ffi::c_char>(),
-            ),
-            (
-                "backend",
-                offset_of!(roar_engine_params, backend),
-                size_of::<i32>(),
-            ),
-            (
-                "threads",
-                offset_of!(roar_engine_params, threads),
-                size_of::<i32>(),
-            ),
-            (
-                "decoder_backend",
-                offset_of!(roar_engine_params, decoder_backend),
-                size_of::<i32>(),
-            ),
-            (
-                "dsp_lib_dir",
-                offset_of!(roar_engine_params, dsp_lib_dir),
-                size_of::<*const core::ffi::c_char>(),
-            ),
-            (
-                "pipeline_cache_dir",
-                offset_of!(roar_engine_params, pipeline_cache_dir),
-                size_of::<*const core::ffi::c_char>(),
-            ),
-            (
-                "low_priority",
-                offset_of!(roar_engine_params, low_priority),
-                size_of::<i32>(),
-            ),
-        ],
-    );
-
-    check_struct(
-        &doc,
-        "roar_run_params",
-        size_of::<roar_run_params>(),
-        align_of::<roar_run_params>(),
-        &[
-            (
-                "struct_size",
-                offset_of!(roar_run_params, struct_size),
-                size_of::<usize>(),
-            ),
-            (
-                "hints",
-                offset_of!(roar_run_params, hints),
-                size_of::<*const core::ffi::c_char>(),
-            ),
-            (
-                "language",
-                offset_of!(roar_run_params, language),
-                size_of::<*const core::ffi::c_char>(),
-            ),
-            (
-                "canceller",
-                offset_of!(roar_run_params, canceller),
-                size_of::<*mut roar_canceller>(),
-            ),
-            ("job", offset_of!(roar_run_params, job), size_of::<i64>()),
-        ],
-    );
-
-    check_struct(
-        &doc,
-        "roar_timings",
-        size_of::<roar_timings>(),
-        align_of::<roar_timings>(),
-        &[
-            (
-                "mel_ms",
-                offset_of!(roar_timings, mel_ms),
-                size_of::<core::ffi::c_double>(),
-            ),
-            (
-                "encode_ms",
-                offset_of!(roar_timings, encode_ms),
-                size_of::<core::ffi::c_double>(),
-            ),
-            (
-                "decode_ms",
-                offset_of!(roar_timings, decode_ms),
-                size_of::<core::ffi::c_double>(),
-            ),
-            (
-                "total_ms",
-                offset_of!(roar_timings, total_ms),
-                size_of::<core::ffi::c_double>(),
-            ),
-        ],
-    );
-
-    check_struct(
-        &doc,
         "roar_live_params",
         size_of::<roar_live_params>(),
         align_of::<roar_live_params>(),
@@ -568,12 +688,12 @@ fn struct_layouts_match_lp64_json() {
             (
                 "hints",
                 offset_of!(roar_live_params, hints),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "language",
                 offset_of!(roar_live_params, language),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
         ],
     );
@@ -592,7 +712,7 @@ fn struct_layouts_match_lp64_json() {
             (
                 "level",
                 offset_of!(roar_live_fed, level),
-                size_of::<core::ffi::c_float>(),
+                size_of::<c_float>(),
             ),
             ("muted", offset_of!(roar_live_fed, muted), size_of::<i32>()),
             ("ready", offset_of!(roar_live_fed, ready), size_of::<i32>()),
@@ -613,17 +733,17 @@ fn struct_layouts_match_lp64_json() {
             (
                 "committed",
                 offset_of!(roar_live_update, committed),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "partial",
                 offset_of!(roar_live_update, partial),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "language",
                 offset_of!(roar_live_update, language),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "changed",
@@ -661,31 +781,49 @@ fn struct_layouts_match_lp64_json() {
             (
                 "hints",
                 offset_of!(roar_live_job, hints),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
             (
                 "language",
                 offset_of!(roar_live_job, language),
-                size_of::<*const core::ffi::c_char>(),
+                size_of::<*const c_char>(),
             ),
         ],
     );
 }
 
 #[test]
-fn all_60_symbols_link() {
+fn all_62_symbols_link() {
     use roar_sys::*;
 
-    // Force the linker to resolve all 60 bound C ABI symbols.
-    let addrs: [usize; 60] = [
+    // Force the linker to resolve all 62 bound C ABI symbols.
+    let addrs: [usize; 62] = [
         roar_abi_version as *const () as usize,
         roar_status_name as *const () as usize,
         roar_string_free as *const () as usize,
+        roar_next_job as *const () as usize,
+        roar_last_error as *const () as usize,
         roar_log_set as *const () as usize,
+        roar_model_info_init as *const () as usize,
         roar_model_count as *const () as usize,
         roar_model_at as *const () as usize,
         roar_model_find as *const () as usize,
-        roar_model_info_init_sized as *const () as usize,
+        roar_options_init as *const () as usize,
+        roar_transcribe_params_init as *const () as usize,
+        roar_result_init as *const () as usize,
+        roar_result_free as *const () as usize,
+        roar_load as *const () as usize,
+        roar_unload as *const () as usize,
+        roar_verify_model as *const () as usize,
+        roar_get_model_info as *const () as usize,
+        roar_transcribe as *const () as usize,
+        roar_cancel as *const () as usize,
+        roar_yield as *const () as usize,
+        roar_resume as *const () as usize,
+        roar_hardware_listener_set as *const () as usize,
+        roar_engine_route as *const () as usize,
+        roar_is_hardware_yielded as *const () as usize,
+        roar_is_supported as *const () as usize,
         roar_wav_samples as *const () as usize,
         roar_wav_read as *const () as usize,
         roar_wav_size_pcm16 as *const () as usize,
@@ -708,23 +846,7 @@ fn all_60_symbols_link() {
         roar_pieces_free as *const () as usize,
         roar_merge_texts as *const () as usize,
         roar_threads_for as *const () as usize,
-        roar_canceller_create as *const () as usize,
-        roar_cancel as *const () as usize,
-        roar_canceller_free as *const () as usize,
-        roar_engine_params_init_sized as *const () as usize,
-        roar_engine_load as *const () as usize,
-        roar_engine_free as *const () as usize,
-        roar_engine_backend as *const () as usize,
-        roar_engine_decoder_backend as *const () as usize,
-        roar_run_params_init as *const () as usize,
-        roar_transcribe as *const () as usize,
-        roar_transcribe_long as *const () as usize,
-        roar_result_text as *const () as usize,
-        roar_result_language as *const () as usize,
-        roar_result_detail as *const () as usize,
-        roar_result_timings as *const () as usize,
-        roar_result_free as *const () as usize,
-        roar_live_params_init_sized as *const () as usize,
+        roar_live_params_init as *const () as usize,
         roar_live_create as *const () as usize,
         roar_live_free as *const () as usize,
         roar_live_fed_init as *const () as usize,

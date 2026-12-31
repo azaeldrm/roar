@@ -7,39 +7,113 @@ import "C"
 
 import "fmt"
 
-// Backend selects the execution processor for an engine or decoder.
-type Backend int32
+// CurrentJob targets the currently running job when passed to Engine.Cancel.
+const CurrentJob int64 = 0
+
+// NextJob returns a monotonic job counter starting at 1, staying below 2^53. Thread-safe.
+func NextJob() int64 {
+	return int64(C.roar_next_job())
+}
+
+// Route selects the compute route for an engine (Draft 7 shared engine contract).
+type Route int32
 
 const (
-	BackendCPU     Backend = C.ROAR_BACKEND_CPU
-	BackendGPU     Backend = C.ROAR_BACKEND_GPU
-	BackendHexagon Backend = C.ROAR_BACKEND_HEXAGON
-	// BackendOpenCL (deprecated) is retained for C ABI compatibility (enum value 3).
-	// OpenCL was removed from Roar; loading an engine with BackendOpenCL fails
-	// with ErrBackend. Use BackendVulkan instead.
-	BackendOpenCL Backend = C.ROAR_BACKEND_OPENCL
-	BackendVulkan Backend = C.ROAR_BACKEND_VULKAN
-	BackendAuto   Backend = C.ROAR_BACKEND_AUTO
+	RouteAuto Route = C.ROAR_ROUTE_AUTO
+	RouteNPU  Route = C.ROAR_ROUTE_NPU
+	RouteGPU  Route = C.ROAR_ROUTE_GPU
+	RouteCPU  Route = C.ROAR_ROUTE_CPU
 )
 
-func (b Backend) String() string {
-	switch b {
-	case BackendCPU:
-		return "cpu"
-	case BackendGPU:
-		return "gpu"
-	case BackendHexagon:
-		return "hexagon"
-	case BackendOpenCL:
-		return "opencl"
-	case BackendVulkan:
-		return "vulkan"
-	case BackendAuto:
+func (r Route) String() string {
+	switch r {
+	case RouteAuto:
 		return "auto"
+	case RouteNPU:
+		return "npu"
+	case RouteGPU:
+		return "gpu"
+	case RouteCPU:
+		return "cpu"
 	default:
-		return fmt.Sprintf("backend(%d)", int32(b))
+		return fmt.Sprintf("route(%d)", int32(r))
 	}
 }
+
+// HardwareEventType mirrors C roar_hardware_event_type.
+type HardwareEventType int32
+
+const (
+	EventYielded    HardwareEventType = C.ROAR_EVENT_YIELDED
+	EventResumed    HardwareEventType = C.ROAR_EVENT_RESUMED
+	EventWaiting    HardwareEventType = C.ROAR_EVENT_WAITING
+	EventFellBack   HardwareEventType = C.ROAR_EVENT_FELL_BACK
+	EventReturned   HardwareEventType = C.ROAR_EVENT_RETURNED
+	EventNPUDropped HardwareEventType = C.ROAR_EVENT_NPU_DROPPED
+)
+
+func (t HardwareEventType) String() string {
+	switch t {
+	case EventYielded:
+		return "YIELDED"
+	case EventResumed:
+		return "RESUMED"
+	case EventWaiting:
+		return "WAITING"
+	case EventFellBack:
+		return "FELL_BACK"
+	case EventReturned:
+		return "RETURNED"
+	case EventNPUDropped:
+		return "NPU_DROPPED"
+	default:
+		return fmt.Sprintf("event(%d)", int32(t))
+	}
+}
+
+// HardwareReason mirrors C roar_hardware_reason.
+type HardwareReason int32
+
+const (
+	ReasonNone         HardwareReason = C.ROAR_REASON_NONE
+	ReasonNPUBusy      HardwareReason = C.ROAR_REASON_NPU_BUSY
+	ReasonNPUFailed    HardwareReason = C.ROAR_REASON_NPU_FAILED
+	ReasonNotSupported HardwareReason = C.ROAR_REASON_NOT_SUPPORTED
+	ReasonAppRequest   HardwareReason = C.ROAR_REASON_APP_REQUEST
+)
+
+func (r HardwareReason) String() string {
+	switch r {
+	case ReasonNone:
+		return "NONE"
+	case ReasonNPUBusy:
+		return "NPU_BUSY"
+	case ReasonNPUFailed:
+		return "NPU_FAILED"
+	case ReasonNotSupported:
+		return "NOT_SUPPORTED"
+	case ReasonAppRequest:
+		return "APP_REQUEST"
+	default:
+		return fmt.Sprintf("reason(%d)", int32(r))
+	}
+}
+
+// HardwareEvent reports a hardware lifecycle transition from Engine.SetHardwareListener.
+type HardwareEvent struct {
+	Type     HardwareEventType
+	Route    Route
+	Reason   HardwareReason
+	Job      int64
+	WaitedMs float64
+}
+
+// HardwareListener receives hardware lifecycle events. Never called with spoken text.
+type HardwareListener func(event HardwareEvent)
+
+// TranscribeListener receives (committed, partial) updates during Engine.Transcribe.
+// Return true to continue, or false to stop normally (result.Stopped == true).
+type TranscribeListener func(committed, partial string) bool
 
 // CutReason describes why the chunker or splitter ended a piece.
 type CutReason int32
@@ -85,26 +159,21 @@ func (k FinishKind) String() string {
 	}
 }
 
-// ModelInfo describes one entry from Roar's built-in model catalog.
+// ModelInfo describes a catalog entry or loaded model.
 type ModelInfo struct {
-	ID       string
-	Name     string
-	FileName string
-	Size     uint64
-	SHA256   string
-	URL      string
-	// GPU reports whether the model can run on a GPU backend.
-	GPU bool
-	// Hints reports whether the model accepts prompt or phrase-boost hints.
-	Hints bool
-	// Strict reports whether the model requires stricter speech detection
-	// (a continuous voiced stretch) to avoid hallucinated words on silence.
-	// Pass this value as the strict argument to TranscribeLong, Split,
-	// Chunker.Finish, and Chunker.SpeechSpan.
-	Strict     bool
-	NPU        bool
-	NPUDecoder Backend
-	GPUBackend Backend
+	ID          string
+	Name        string
+	Family      string
+	License     string
+	MemoryBytes uint64
+	FileName    string
+	Size        uint64
+	SHA256      string
+	URL         string
+	GPU         bool
+	Hints       bool
+	Strict      bool
+	NPU         bool
 }
 
 // Piece identifies one audio slice [Start, End) to transcribe.
@@ -161,65 +230,85 @@ type Timings struct {
 	TotalMs  float64
 }
 
-// Transcript is the output of Engine.Transcribe, Engine.TranscribeLong, or
-// Engine.TranscribeFile.
+// TranscribeResult is the output of Engine.Transcribe or Engine.TranscribeFile.
 //
-// Its String and GoString methods intentionally redact Text so formatting a
-// Transcript with %s, %v, %+v, or %#v never leaks spoken words into logs.
-type Transcript struct {
-	Text string
-	// Language is the detected short language code (e.g. "en"), or the
-	// RunOptions.Language passed by the caller when the model used it;
-	// empty when neither.
-	Language string
-	Detail   string
-	Timings  Timings
+// String and GoString redact Text so formatting never leaks spoken words into logs.
+type TranscribeResult struct {
+	Job            int64
+	Route          Route
+	FellBack       bool
+	FallbackReason HardwareReason
+	HardwareWaitMs float64
+	FirstOutputMs  float64
+	TotalMs        float64
+	Stopped        bool
+	Text           string
+	Language       string
+	RouteDetail    string
+	AudioMs        int64
+	MelMs          float64
+	EncodeMs       float64
+	DecodeMs       float64
+}
+
+// Timings returns the per-stage timing breakdown for this result.
+func (r TranscribeResult) Timings() Timings {
+	return Timings{
+		MelMs:    r.MelMs,
+		EncodeMs: r.EncodeMs,
+		DecodeMs: r.DecodeMs,
+		TotalMs:  r.TotalMs,
+	}
 }
 
 // String formats metadata only and never includes spoken words.
-func (t Transcript) String() string {
-	return fmt.Sprintf("Transcript{textBytes:%d, language:%q, detail:%q, totalMs:%.1f}",
-		len(t.Text), t.Language, t.Detail, t.Timings.TotalMs)
+func (r TranscribeResult) String() string {
+	return fmt.Sprintf("TranscribeResult{job:%d, route:%s, detail:%q, fellBack:%t, stopped:%t, textBytes:%d, language:%q, totalMs:%.1f}",
+		r.Job, r.Route, r.RouteDetail, r.FellBack, r.Stopped, len(r.Text), r.Language, r.TotalMs)
 }
 
 // GoString formats metadata only so %#v never includes spoken words.
-func (t Transcript) GoString() string {
-	return fmt.Sprintf("roar.Transcript{Text:<redacted %d bytes>, Language:%q, Detail:%q, Timings:%#v}",
-		len(t.Text), t.Language, t.Detail, t.Timings)
+func (r TranscribeResult) GoString() string {
+	return fmt.Sprintf("roar.TranscribeResult{Job:%d, Route:%s, RouteDetail:%q, FellBack:%t, Stopped:%t, Text:<redacted %d bytes>, Language:%q, TotalMs:%.1f}",
+		r.Job, r.Route, r.RouteDetail, r.FellBack, r.Stopped, len(r.Text), r.Language, r.TotalMs)
 }
 
-// EngineOptions configures Engine creation in Open and OpenModel.
-type EngineOptions struct {
+// Options configures Engine loading in Load and OpenModel.
+type Options struct {
 	// Model is an optional model returned by ModelStore.Ensure or ModelStore.Verify.
-	// When set, Open uses Model.Path (unless ModelPath is also set) and carries
-	// Model.Strict and Model.Hints onto the Engine for TranscribeFile and Session.
 	Model *StoredModel
 	// ModelPath is the path to the GGUF model file (optional when Model is set).
 	ModelPath string
-	// Backend selects the execution backend. Zero value is BackendCPU; pass
-	// BackendAuto to try Hexagon, GPU, and then CPU.
-	Backend Backend
-	// Threads is the CPU thread count (1 to 8). Zero is raised to 1 by the native library.
-	Threads          int
-	DecoderBackend   Backend
-	DSPLibDir        string
+	// Route selects the compute route (default RouteAuto).
+	Route Route
+	// Threads is the CPU thread count (0: engine picks).
+	Threads int
+	// LowPriority requests low GPU priority (default true when nil).
+	LowPriority *bool
+	// NPUWaitMs is how long a job waits for a busy NPU (0 uses default 250 ms).
+	NPUWaitMs int
+	// DSPLibDir is an optional path to libroar_dsp_skel_v*.so.
+	DSPLibDir string
+	// PipelineCacheDir is an optional directory for the Vulkan pipeline cache.
 	PipelineCacheDir string
-	LowPriority      bool
+	// Strict overrides the engine default strict speech gating (nil: auto from model/catalog).
+	Strict *bool
+	// DisableVulkan disables Vulkan GPU acceleration (crash guard).
+	DisableVulkan bool
 }
 
-// RunOptions configures a single transcription call.
-type RunOptions struct {
+// TranscribeOptions configures a single transcription call.
+type TranscribeOptions struct {
+	// Job is the job identifier (0 allocates one via NextJob()).
+	Job int64
 	// Hints is a ", "-separated list of prompt or phrase-boost terms (most important last).
-	// Use BuildHints to construct it cleanly.
 	Hints string
 	// Language is an optional short language code (empty auto-detects).
-	// Transcript.Language reports the detected language, or this value when the
-	// model used it (empty when neither).
 	Language string
-	// Canceller is an optional low-level canceller. When set, Job must be non-zero.
-	Canceller *Canceller
-	// Job is the non-zero job identifier used with Canceller.
-	Job int64
+	// Strict overrides strict speech detection for this call (nil: engine default).
+	Strict *bool
+	// Listener optionally receives progress updates; returning false stops early.
+	Listener TranscribeListener
 }
 
 func pieceFromC(p C.roar_piece) Piece {

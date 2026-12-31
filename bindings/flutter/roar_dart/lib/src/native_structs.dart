@@ -2,23 +2,54 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
+/// Native signature for `roar_log_fn`.
+typedef RoarLogFnNative =
+    Void Function(Int32 level, Pointer<Utf8> line, Pointer<Void> user);
+
+/// Native signature for `roar_hardware_fn`.
+typedef RoarHardwareFnNative =
+    Void Function(Pointer<RoarHardwareEventNative> event, Pointer<Void> user);
+
+/// Native signature for `roar_transcribe_fn`.
+typedef RoarTranscribeFnNative =
+    Int32 Function(
+      Pointer<Utf8> committed,
+      Pointer<Utf8> partial,
+      Pointer<Void> user,
+    );
+
+/// Opaque native handle for `roar_engine`.
+final class RoarEngineOpaque extends Opaque {}
+
 /// Opaque native handle for `roar_chunker`.
 final class RoarChunkerOpaque extends Opaque {}
 
 /// Opaque native handle for `roar_pieces`.
 final class RoarPiecesOpaque extends Opaque {}
 
-/// Opaque native handle for `roar_canceller`.
-final class RoarCancellerOpaque extends Opaque {}
-
-/// Opaque native handle for `roar_engine`.
-final class RoarEngineOpaque extends Opaque {}
-
-/// Opaque native handle for `roar_result`.
-final class RoarResultOpaque extends Opaque {}
-
 /// Opaque native handle for `roar_live`.
 final class RoarLiveOpaque extends Opaque {}
+
+/// Native C struct layout for `roar_hardware_event`.
+final class RoarHardwareEventNative extends Struct {
+  @Size()
+  external int structSize;
+
+  @Int32()
+  external int type;
+
+  @Int32()
+  external int route;
+
+  @Int32()
+  external int reason;
+
+  @Int64()
+  external int job;
+
+  @Double()
+  external double waitedMs;
+}
 
 /// Native C struct layout for `roar_model_info`.
 final class RoarModelInfoNative extends Struct {
@@ -28,6 +59,13 @@ final class RoarModelInfoNative extends Struct {
   external Pointer<Utf8> id;
 
   external Pointer<Utf8> name;
+
+  external Pointer<Utf8> family;
+
+  external Pointer<Utf8> license;
+
+  @Uint64()
+  external int memoryBytes;
 
   external Pointer<Utf8> fileName;
 
@@ -49,12 +87,109 @@ final class RoarModelInfoNative extends Struct {
 
   @Int32()
   external int npu;
+}
+
+/// Native C struct layout for `roar_options`.
+final class RoarOptionsNative extends Struct {
+  @Size()
+  external int structSize;
+
+  external Pointer<Utf8> modelPath;
 
   @Int32()
-  external int npuDecoder;
+  external int route;
 
   @Int32()
-  external int gpuBackend;
+  external int threads;
+
+  @Int32()
+  external int lowPriority;
+
+  @Int32()
+  external int npuWaitMs;
+
+  external Pointer<Utf8> dspLibDir;
+
+  external Pointer<Utf8> pipelineCacheDir;
+
+  @Int32()
+  external int strict;
+
+  @Int32()
+  external int disableVulkan;
+}
+
+/// Native C struct layout for `roar_transcribe_params`.
+final class RoarTranscribeParamsNative extends Struct {
+  @Size()
+  external int structSize;
+
+  external Pointer<Float> samples;
+
+  @Size()
+  external int sampleCount;
+
+  @Int64()
+  external int job;
+
+  external Pointer<NativeFunction<RoarTranscribeFnNative>> listener;
+
+  external Pointer<Void> listenerUser;
+
+  external Pointer<Utf8> hints;
+
+  external Pointer<Utf8> language;
+
+  @Int32()
+  external int strict;
+}
+
+/// Native C struct layout for `roar_result`.
+final class RoarResultNative extends Struct {
+  @Size()
+  external int structSize;
+
+  @Int64()
+  external int job;
+
+  @Int32()
+  external int route;
+
+  @Int32()
+  external int fellBack;
+
+  @Int32()
+  external int fallbackReason;
+
+  @Double()
+  external double hardwareWaitMs;
+
+  @Double()
+  external double firstOutputMs;
+
+  @Double()
+  external double totalMs;
+
+  @Int32()
+  external int stopped;
+
+  external Pointer<Utf8> text;
+
+  external Pointer<Utf8> language;
+
+  external Pointer<Utf8> routeDetail;
+
+  @Int64()
+  external int audioMs;
+
+  @Double()
+  external double melMs;
+
+  @Double()
+  external double encodeMs;
+
+  @Double()
+  external double decodeMs;
 }
 
 /// Native C struct layout for `roar_piece`.
@@ -143,60 +278,6 @@ final class RoarFinishNative extends Struct {
 
   @Int64()
   external int audioMs;
-}
-
-/// Native C struct layout for `roar_engine_params`.
-final class RoarEngineParamsNative extends Struct {
-  @Size()
-  external int structSize;
-
-  external Pointer<Utf8> modelPath;
-
-  @Int32()
-  external int backend;
-
-  @Int32()
-  external int threads;
-
-  @Int32()
-  external int decoderBackend;
-
-  external Pointer<Utf8> dspLibDir;
-
-  external Pointer<Utf8> pipelineCacheDir;
-
-  @Int32()
-  external int lowPriority;
-}
-
-/// Native C struct layout for `roar_run_params`.
-final class RoarRunParamsNative extends Struct {
-  @Size()
-  external int structSize;
-
-  external Pointer<Utf8> hints;
-
-  external Pointer<Utf8> language;
-
-  external Pointer<RoarCancellerOpaque> canceller;
-
-  @Int64()
-  external int job;
-}
-
-/// Native C struct layout for `roar_timings`.
-final class RoarTimingsNative extends Struct {
-  @Double()
-  external double melMs;
-
-  @Double()
-  external double encodeMs;
-
-  @Double()
-  external double decodeMs;
-
-  @Double()
-  external double totalMs;
 }
 
 /// Native C struct layout for `roar_live_params`.

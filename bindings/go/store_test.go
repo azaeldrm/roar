@@ -126,7 +126,7 @@ func newSyntheticStore(t *testing.T, client *http.Client, builtins map[string]Mo
 		if m, ok := builtins[id]; ok {
 			return m, nil
 		}
-		return ModelInfo{}, &Error{Status: StatusInvalidArg, Op: "find_model", Detail: "unknown model id"}
+		return ModelInfo{}, &Error{Kind: ErrorInvalidUse, Op: "find_model", Detail: "unknown model id"}
 	}
 	return store
 }
@@ -181,17 +181,17 @@ func TestModelStoreRealCatalogIntegration(t *testing.T) {
 	if err := store.SetMirror("nano", ""); err != nil {
 		t.Fatalf("SetMirror(nano, clear) error: %v", err)
 	}
-	if err := store.SetMirror("nano", "http://mirror.example.com/nano.gguf"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("SetMirror(http) error = %v, want ErrInvalidArg", err)
+	if err := store.SetMirror("nano", "http://mirror.example.com/nano.gguf"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("SetMirror(http) error = %v, want ErrInvalidUse", err)
 	}
-	if err := store.SetMirror("nano", "https://user:@mirror.example.com/nano.gguf"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("SetMirror(userinfo) error = %v, want ErrInvalidArg", err)
+	if err := store.SetMirror("nano", "https://user:@mirror.example.com/nano.gguf"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("SetMirror(userinfo) error = %v, want ErrInvalidUse", err)
 	}
-	if err := store.SetMirror("nano", "https://mirror.example.com:8443/nano.gguf"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("SetMirror(non-default port) error = %v, want ErrInvalidArg", err)
+	if err := store.SetMirror("nano", "https://mirror.example.com:8443/nano.gguf"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("SetMirror(non-default port) error = %v, want ErrInvalidUse", err)
 	}
-	if err := store.SetMirror("does-not-exist", "https://mirror.example.com/x.gguf"); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("SetMirror(unknown) error = %v, want ErrInvalidArg", err)
+	if err := store.SetMirror("does-not-exist", "https://mirror.example.com/x.gguf"); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("SetMirror(unknown) error = %v, want ErrInvalidUse", err)
 	}
 	if _, err := store.Verify("nano"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Verify(absent nano) error = %v, want os.ErrNotExist", err)
@@ -679,17 +679,17 @@ func TestModelStoreFreshResumeAndRedirects(t *testing.T) {
 		store := newSyntheticStore(t, fx.client, map[string]ModelInfo{builtin.ID: builtin})
 
 		// Validation errors.
-		if err := store.Register(CustomModel{ID: "1bad", URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("invalid id error = %v, want ErrInvalidArg", err)
+		if err := store.Register(CustomModel{ID: "1bad", URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("invalid id error = %v, want ErrInvalidUse", err)
 		}
-		if err := store.Register(CustomModel{ID: builtin.ID, URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("colliding id error = %v, want ErrInvalidArg", err)
+		if err := store.Register(CustomModel{ID: builtin.ID, URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("colliding id error = %v, want ErrInvalidUse", err)
 		}
-		if err := store.Register(CustomModel{ID: "both", Path: "/a", URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("both path and url error = %v, want ErrInvalidArg", err)
+		if err := store.Register(CustomModel{ID: "both", Path: "/a", URL: "https://custom.example.com/m.gguf", SHA256: digest}); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("both path and url error = %v, want ErrInvalidUse", err)
 		}
-		if err := store.Register(CustomModel{ID: "nohash", URL: "https://custom.example.com/m.gguf"}); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("missing sha256 error = %v, want ErrInvalidArg", err)
+		if err := store.Register(CustomModel{ID: "nohash", URL: "https://custom.example.com/m.gguf"}); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("missing sha256 error = %v, want ErrInvalidUse", err)
 		}
 
 		// Custom URL without explicit Size (learns size from HTTP Content-Length).
@@ -705,8 +705,8 @@ func TestModelStoreFreshResumeAndRedirects(t *testing.T) {
 			ID:     "my-url-model",
 			URL:    "https://custom.example.com/model.gguf",
 			SHA256: digest,
-		}); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("duplicate Register error = %v, want ErrInvalidArg", err)
+		}); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("duplicate Register error = %v, want ErrInvalidUse", err)
 		}
 
 		m, err := store.Ensure(context.Background(), "my-url-model", nil)
@@ -740,14 +740,14 @@ func TestModelStoreFreshResumeAndRedirects(t *testing.T) {
 			t.Fatalf("local StoredModel mismatch: %+v", lm)
 		}
 		// Delete refuses caller-owned local file and leaves it intact.
-		if err := store.Delete("my-local"); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("Delete(local) error = %v, want ErrInvalidArg", err)
+		if err := store.Delete("my-local"); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("Delete(local) error = %v, want ErrInvalidUse", err)
 		}
 		if _, err := os.Stat(localPath); err != nil {
 			t.Fatalf("local file was unexpectedly deleted: %v", err)
 		}
-		if err := store.SetMirror("my-local", "https://mirror.example.com/m.gguf"); !errors.Is(err, ErrInvalidArg) {
-			t.Fatalf("SetMirror(local) error = %v, want ErrInvalidArg", err)
+		if err := store.SetMirror("my-local", "https://mirror.example.com/m.gguf"); !errors.Is(err, ErrInvalidUse) {
+			t.Fatalf("SetMirror(local) error = %v, want ErrInvalidUse", err)
 		}
 	})
 
@@ -913,7 +913,7 @@ func TestModelStoreFreshResumeAndRedirects(t *testing.T) {
 				if id == builtin.ID {
 					return builtin, nil
 				}
-				return ModelInfo{}, &Error{Status: StatusInvalidArg, Op: "find_model", Detail: "unknown model id"}
+				return ModelInfo{}, &Error{Kind: ErrorInvalidUse, Op: "find_model", Detail: "unknown model id"}
 			}
 			return s
 		}
@@ -980,7 +980,7 @@ func TestModelStoreFreshResumeAndRedirects(t *testing.T) {
 			if id == builtin.ID {
 				return builtin, nil
 			}
-			return ModelInfo{}, &Error{Status: StatusInvalidArg, Op: "find_model", Detail: "unknown model id"}
+			return ModelInfo{}, &Error{Kind: ErrorInvalidUse, Op: "find_model", Detail: "unknown model id"}
 		}
 
 		_, err := storeRO.Ensure(context.Background(), builtin.ID, nil)

@@ -111,13 +111,13 @@ impl std::error::Error for StoreError {}
 impl From<StoreError> for Error {
     fn from(err: StoreError) -> Self {
         let kind = match err.kind {
-            StoreErrorKind::InvalidModel => ErrorKind::InvalidArg,
-            StoreErrorKind::NotFound | StoreErrorKind::Checksum => ErrorKind::Load,
+            StoreErrorKind::InvalidModel => ErrorKind::ModelInvalid,
+            StoreErrorKind::NotFound | StoreErrorKind::Checksum => ErrorKind::ModelInvalid,
             StoreErrorKind::Cancelled => ErrorKind::Cancelled,
-            StoreErrorKind::Io | StoreErrorKind::NotEnoughSpace => ErrorKind::Io,
+            StoreErrorKind::Io | StoreErrorKind::NotEnoughSpace => ErrorKind::Internal,
             StoreErrorKind::Connection
             | StoreErrorKind::ServerStatus
-            | StoreErrorKind::DownloadDisabled => ErrorKind::Failed,
+            | StoreErrorKind::DownloadDisabled => ErrorKind::Internal,
         };
         Error::new(kind, Some(err.to_string()))
     }

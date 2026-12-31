@@ -176,10 +176,10 @@ final class _DictationState implements _DictationBackend {
   @override
   void checkFeedAllowed() {
     if (_cancelled) {
-      throw const RoarCancelledException('dictation session was cancelled');
+      throw RoarCancelledException('dictation session was cancelled');
     }
     if (_muted) {
-      throw const RoarMutedException();
+      throw RoarMutedException();
     }
     if (_finishRequested) {
       throw StateError('DictationSession has already finished');
@@ -206,7 +206,7 @@ final class _DictationState implements _DictationBackend {
   Future<DictationResult> finish({String? finalHints}) {
     if (_cancelled) {
       return Future<DictationResult>.error(
-        const RoarCancelledException('dictation session was cancelled'),
+        RoarCancelledException('dictation session was cancelled'),
       );
     }
     if (_finishRequested) {
@@ -223,7 +223,7 @@ final class _DictationState implements _DictationBackend {
     _finishCompleter = completer;
 
     if (_muted) {
-      completer.completeError(const RoarMutedException());
+      completer.completeError(RoarMutedException());
       return completer.future;
     }
     if (_fatalError != null) {
@@ -265,7 +265,7 @@ final class _DictationState implements _DictationBackend {
     final completer = _finishCompleter;
     if (completer != null && !completer.isCompleted) {
       completer.completeError(
-        const RoarCancelledException('dictation session was cancelled'),
+        RoarCancelledException('dictation session was cancelled'),
       );
     }
   }
@@ -298,8 +298,8 @@ final class _DictationState implements _DictationBackend {
     if (message is _ChunkerErrorMsg) {
       _chunkerDone = true;
       _closeChunkerPorts();
-      final status = RoarStatus.fromCode(message.statusCode);
-      _onFatalError(RoarException(status, message.detail), StackTrace.current);
+      final kind = ErrorKind.fromCode(message.statusCode);
+      _onFatalError(RoarException(kind, message.detail ?? ''), StackTrace.current);
       return;
     }
 
@@ -316,7 +316,7 @@ final class _DictationState implements _DictationBackend {
       _activeCancelToken = null;
       token?.cancel();
 
-      const err = RoarMutedException();
+      final err = RoarMutedException();
       _emitStreamError(err, StackTrace.current);
       _closeLevels();
       final completer = _finishCompleter;
@@ -462,12 +462,12 @@ final class _DictationState implements _DictationBackend {
     }
     if (_cancelled) {
       completer.completeError(
-        const RoarCancelledException('dictation session was cancelled'),
+        RoarCancelledException('dictation session was cancelled'),
       );
       return;
     }
     if (_muted) {
-      completer.completeError(const RoarMutedException());
+      completer.completeError(RoarMutedException());
       return;
     }
     if (_fatalError != null) {
@@ -492,7 +492,7 @@ final class _DictationState implements _DictationBackend {
         case RoarFinishKind.silent:
           _closeLevels();
           if (!completer.isCompleted) {
-            completer.completeError(const RoarSilentException());
+            completer.completeError(RoarSilentException());
           }
           return;
 
@@ -500,24 +500,15 @@ final class _DictationState implements _DictationBackend {
           final audio = msg.audio!.materialize().asFloat32List(0, msg.audioLen);
           final token = RoarCancelToken();
           _activeCancelToken = token;
-          final Transcript transcript;
+          final TranscribeResult transcript;
           try {
-            if (audio.length > roarMaxPieceSamples) {
-              transcript = await _transcriber.transcribeLong(
-                audio,
-                strict: _strict,
-                hints: _modelHints(_finalHints),
-                language: _lockedLanguage,
-                cancelToken: token,
-              );
-            } else {
-              transcript = await _transcriber.transcribe(
-                audio,
-                hints: _modelHints(_finalHints),
-                language: _lockedLanguage,
-                cancelToken: token,
-              );
-            }
+            transcript = await _transcriber.transcribe(
+              audio,
+              strict: audio.length > roarMaxPieceSamples ? _strict : null,
+              hints: _modelHints(_finalHints),
+              language: _lockedLanguage,
+              cancelToken: token,
+            );
           } finally {
             if (identical(_activeCancelToken, token)) {
               _activeCancelToken = null;
@@ -526,7 +517,7 @@ final class _DictationState implements _DictationBackend {
           if (_cancelled) {
             if (!completer.isCompleted) {
               completer.completeError(
-                const RoarCancelledException('dictation session was cancelled'),
+                RoarCancelledException('dictation session was cancelled'),
               );
             }
             return;
@@ -547,7 +538,7 @@ final class _DictationState implements _DictationBackend {
             );
             final token = RoarCancelToken();
             _activeCancelToken = token;
-            final Transcript transcript;
+            final TranscribeResult transcript;
             try {
               transcript = await _transcriber.transcribe(
                 tailAudio,
@@ -563,7 +554,7 @@ final class _DictationState implements _DictationBackend {
             if (_cancelled) {
               if (!completer.isCompleted) {
                 completer.completeError(
-                  const RoarCancelledException(
+                  RoarCancelledException(
                     'dictation session was cancelled',
                   ),
                 );
@@ -583,7 +574,7 @@ final class _DictationState implements _DictationBackend {
       _closeLevels();
       if (finalText.isEmpty) {
         if (!completer.isCompleted) {
-          completer.completeError(const RoarSilentException());
+          completer.completeError(RoarSilentException());
         }
         return;
       }
@@ -608,7 +599,7 @@ final class _DictationState implements _DictationBackend {
       if (_cancelled) {
         if (!completer.isCompleted) {
           completer.completeError(
-            const RoarCancelledException('dictation session was cancelled'),
+            RoarCancelledException('dictation session was cancelled'),
           );
         }
         return;
@@ -622,7 +613,7 @@ final class _DictationState implements _DictationBackend {
   }
 
   void _recordTranscript(
-    Transcript transcript, {
+    TranscribeResult transcript, {
     required bool hasOverlap,
     required String? mergeHints,
   }) {

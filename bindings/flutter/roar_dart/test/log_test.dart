@@ -34,13 +34,13 @@ void main() {
     // worker isolate (a foreign thread relative to the calling isolate).
     await expectLater(
       RoarEngine.load(
-        const RoarEngineOptions(
+        const RoarOptions(
           modelPath: 'nonexistent-model-for-log-test.gguf',
         ),
         library: lib,
       ),
       throwsA(
-        isA<RoarException>().having((e) => e.status, 'status', RoarStatus.load),
+        isA<RoarException>().having((e) => e.kind, 'kind', ErrorKind.modelInvalid),
       ),
     );
 
@@ -60,7 +60,7 @@ void main() {
 
     await expectLater(
       RoarEngine.load(
-        const RoarEngineOptions(
+        const RoarOptions(
           modelPath: 'nonexistent-model-for-log-test-2.gguf',
         ),
         library: lib,
@@ -75,7 +75,7 @@ void main() {
     final countAfterUnset = secondReceived.length;
     await expectLater(
       RoarEngine.load(
-        const RoarEngineOptions(
+        const RoarOptions(
           modelPath: 'nonexistent-model-for-log-test-3.gguf',
         ),
         library: lib,

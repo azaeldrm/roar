@@ -56,13 +56,13 @@ final class _FakeCall {
 
 final class _FakeTranscriber implements DictationTranscriber {
   _FakeTranscriber({
-    this.backend = RoarBackend.vulkan,
+    this.backend = Route.gpu,
     this.delay = Duration.zero,
     this.handler,
   });
 
   @override
-  final RoarBackend backend;
+  final Route route;
   final Duration delay;
   final Future<Transcript> Function(
     int callIndex,
@@ -79,7 +79,7 @@ final class _FakeTranscriber implements DictationTranscriber {
     calls.add(call);
     if (token != null && token.isCancelled) {
       cancelledCalls++;
-      throw const RoarCancelledException('cancelled before start');
+      throw RoarCancelledException('cancelled before start');
     }
     if (handler != null) {
       return handler!(idx, call, token);
@@ -92,7 +92,7 @@ final class _FakeTranscriber implements DictationTranscriber {
       void onCancel() {
         timer.cancel();
         if (!completer.isCompleted) {
-          completer.completeError(const RoarCancelledException('fake cancel'));
+          completer.completeError(RoarCancelledException('fake cancel'));
         }
       }
 
@@ -110,7 +110,7 @@ final class _FakeTranscriber implements DictationTranscriber {
     }
     if (token != null && token.isCancelled) {
       cancelledCalls++;
-      throw const RoarCancelledException('cancelled');
+      throw RoarCancelledException('cancelled');
     }
     // Simulate a model that reports detected language when auto-detecting and
     // returns the passed language (or null if the model doesn't report it).
@@ -129,7 +129,7 @@ final class _FakeTranscriber implements DictationTranscriber {
   }
 
   @override
-  Future<Transcript> transcribe(
+  Future<TranscribeResult> transcribe(
     Float32List samples, {
     String? hints,
     String? language,
@@ -138,24 +138,6 @@ final class _FakeTranscriber implements DictationTranscriber {
     _FakeCall(
       isLong: false,
       strict: false,
-      sampleCount: samples.length,
-      hints: hints,
-      language: language,
-    ),
-    cancelToken,
-  );
-
-  @override
-  Future<Transcript> transcribeLong(
-    Float32List samples, {
-    bool strict = false,
-    String? hints,
-    String? language,
-    RoarCancelToken? cancelToken,
-  }) => _run(
-    _FakeCall(
-      isLong: true,
-      strict: strict,
       sampleCount: samples.length,
       hints: hints,
       language: language,
@@ -507,7 +489,7 @@ void main() {
         final fake = _FakeTranscriber(
           handler: (idx, call, _) async {
             if (idx == 0) {
-              throw const RoarException(RoarStatus.failed, 'boom on piece 0');
+              throw RoarException(ErrorKind.internal, 'boom on piece 0');
             }
             return const Transcript(
               text: 'should never run',
@@ -668,7 +650,7 @@ void main() {
       },
     );
 
-    test('single finish over 30 s routes to transcribeLong', () async {
+    test('single finish over 30 s transcribes in one call', () async {
       final fake = _FakeTranscriber();
       final session = DictationSession.withTranscriber(
         transcriber: fake,
@@ -686,7 +668,7 @@ void main() {
       session.feed(_tonePcm16(32 * roarSampleRate));
       final res = await session.finish();
       expect(res.pieces, equals(1));
-      expect(fake.calls.single.isLong, isTrue);
+      expect(fake.calls.single.sampleCount, greaterThan(roarMaxPieceSamples));
     });
 
     test('CPU backend defaults minMs to 30000 vs non-CPU 12000', () async {
@@ -701,7 +683,7 @@ void main() {
         _tonePcm16(2 * roarSampleRate),
       );
 
-      final gpuFake = _FakeTranscriber(backend: RoarBackend.vulkan);
+      final gpuFake = _FakeTranscriber(route: Route.gpu);
       final gpuSession = DictationSession.withTranscriber(
         transcriber: gpuFake,
         library: lib,
@@ -710,7 +692,7 @@ void main() {
       final gpuRes = await gpuSession.finish();
       expect(gpuRes.pieces, equals(2));
 
-      final cpuFake = _FakeTranscriber(backend: RoarBackend.cpu);
+      final cpuFake = _FakeTranscriber(route: Route.cpu);
       final cpuSession = DictationSession.withTranscriber(
         transcriber: cpuFake,
         library: lib,
@@ -798,9 +780,9 @@ void main() {
         jfkFloat = lib.readWav(await File(wavPath!).readAsBytes());
         jfkPcm16 = _floatToPcm16(jfkFloat);
         engine = await RoarEngine.load(
-          RoarEngineOptions(
+          RoarOptions(
             modelPath: modelPath!,
-            backend: RoarBackend.auto,
+            route: Route.auto,
             threads: 4,
           ),
           library: lib,
@@ -863,7 +845,7 @@ void main() {
       );
 
       test(
-        'streaming DictationSession looped > 30 s with silences matches transcribeLong without blocking UI isolate',
+        'streaming DictationSession looped > 30 s with silences matches full transcribe without blocking UI isolate',
         timeout: const Timeout(Duration(minutes: 3)),
         () async {
           // Build 3x jfk with 1.0 s silence gaps (~35 s total).
@@ -920,8 +902,8 @@ void main() {
             await sub.cancel();
           }
 
-          // Compare against transcribeLong WITHOUT printing either transcript.
-          final offline = await engine.transcribeLong(fullFloat);
+          // Compare against full transcribe WITHOUT printing either transcript.
+          final offline = await engine.transcribe(fullFloat);
           final streamedWords = streamed.text
               .trim()
               .split(RegExp(r'\s+'))

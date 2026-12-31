@@ -70,7 +70,7 @@ pub fn verify_file_sha256(
     check_str_no_nul(path)?
     check_str_no_nul(expected_sha256)?
     if expected_sha256.len() != 64u64 {
-        fail Error.InvalidArg { detail: "expected sha256 must be 64 hex characters" }
+        fail Error.InvalidUse { detail: "expected sha256 must be 64 hex characters" }
     }
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.Read)?
@@ -171,25 +171,27 @@ pub fn transcribe_file(
 
     let engine = Engine.load(EngineConfig {
         model_path: model_path.clone(),
-        backend: options.backend,
+        route: options.route,
         threads: options.threads,
-        decoder_backend: options.decoder_backend,
+        low_priority: options.low_priority,
+        npu_wait_ms: options.npu_wait_ms,
         dsp_lib_dir: options.dsp_lib_dir.clone(),
         pipeline_cache_dir: options.pipeline_cache_dir.clone(),
-        low_priority: options.low_priority,
+        strict: if strict { 1i32 } else { 0i32 },
+        disable_vulkan: options.disable_vulkan,
     })?
     defer engine.close()
 
     let raw_hints = non_empty_trimmed(options.hints)
     let eff_hints: Option<str> = if accepts_hints { raw_hints } else { .None }
     let eff_lang = non_empty_trimmed(options.language)
-    let run_opts = RunOptions { hints: eff_hints, language: eff_lang }
-
-    if samples.len() <= MAX_PIECE_SAMPLES {
-        engine.transcribe(samples.view_of(), run_opts)?
-    } else {
-        engine.transcribe_long(samples.view_of(), strict, run_opts)?
+    let run_opts = RunOptions {
+        hints: eff_hints,
+        language: eff_lang,
+        strict: if strict { 1i32 } else { 0i32 },
     }
+
+    engine.transcribe(samples.view_of(), run_opts)?
 }
 
 // ============================================================================
@@ -402,14 +404,14 @@ priv fn dictation_capture_block(mut d: Dictation, block: [i16]) needs { Native, 
     }
     let raw_c: RawChunker = match d.chunker {
         .Some(c) => c,
-        .None => fail Error.Failed { detail: "dictation chunker missing" },
+        .None => fail Error.Internal { detail: "dictation chunker missing" },
     }
     let raw_blk = raw_block_zero()
-    Native.block_init(mut raw_blk)
+    Native.block_init(mut raw_blk, std.ffi.CSize.from_u64(std.mem.size_of<RawBlock>()))
     let opt_pcm: Option<[i16]> = if d.pcm.len() == 0u64 { .None } else { .Some(d.pcm.view_of()) }
     let rc_cap = Native.chunker_capture(raw_c, opt_pcm, offset, block.len.to_i32(), mut raw_blk)
     if rc_cap != STATUS_OK {
-        fail status_to_error(rc_cap, move status_name_or_unknown(rc_cap))
+        fail status_to_error(rc_cap, move last_error_or_status(rc_cap))
     }
     let piece_opt: Option<Piece> = if raw_blk.has_piece != 0i32 { .Some(raw_piece_to_public(raw_blk.piece)) } else { .None }
     let blk = Block {
@@ -510,8 +512,6 @@ pub fn Dictation.is_muted(d: Dictation) -> bool { d.muted }
 /// `caller_cancel`, or enclosing scope cancellation into `Roar.cancel_job(job)` only.
 priv fn roar_run_with_cancel(
     samples: [f32],
-    long_mode: bool,
-    strict: bool,
     options: RunOptions,
     session_cancel: std.tasks.CancelSource,
     caller_cancel: std.tasks.CancelSource,
@@ -543,11 +543,7 @@ priv fn roar_run_with_cancel(
         }
         defer std.tasks.Task.join_ok(move watcher)
         defer done.cancel()
-        if long_mode {
-            Roar.transcribe_long_job(samples, strict, options, job)?
-        } else {
-            Roar.transcribe_job(samples, options, job)?
-        }
+        Roar.transcribe_job(samples, options, job)?
     }
 }
 
@@ -624,15 +620,15 @@ pub fn Dictation.finish(mut d: Dictation) -> DictationResult needs { Native, Roa
         .None => try {
             let raw_c: RawChunker = match d.chunker {
                 .Some(c) => c,
-                .None => fail Error.Failed { detail: "dictation chunker missing" },
+                .None => fail Error.Internal { detail: "dictation chunker missing" },
             }
             let raw_fin = raw_finish_zero()
-            Native.finish_init(mut raw_fin)
+            Native.finish_init(mut raw_fin, std.ffi.CSize.from_u64(std.mem.size_of<RawFinish>()))
             let opt_pcm: Option<[i16]> = if d.pcm.len() == 0u64 { .None } else { .Some(d.pcm.view_of()) }
             let s = if d.strict { 1i32 } else { 0i32 }
             let rc_fin = Native.chunker_finish(raw_c, opt_pcm, s, mut raw_fin)
             if rc_fin != STATUS_OK {
-                fail status_to_error(rc_fin, move status_name_or_unknown(rc_fin))
+                fail status_to_error(rc_fin, move last_error_or_status(rc_fin))
             }
             let tail: Option<Piece> = if raw_fin.has_tail != 0i32 { .Some(raw_piece_to_public(raw_fin.tail)) } else { .None }
             Finish {
@@ -670,12 +666,11 @@ pub fn Dictation.finish(mut d: Dictation) -> DictationResult needs { Native, Roa
             let run_opts = RunOptions {
                 hints: d.model_hints.clone(),
                 language: d.explicit_language.clone(),
+                strict: if d.strict { 1i32 } else { 0i32 },
             }
             let res: Transcript = try {
                 roar_run_with_cancel(
                     audio.view_of(),
-                    audio.len() > MAX_PIECE_SAMPLES,
-                    d.strict,
                     run_opts,
                     d.session_cancel,
                     d.caller_cancel,
@@ -780,8 +775,6 @@ priv fn dictation_worker_loop(
                 let res_opt: Option<Transcript> = try {
                     Option<Transcript>.Some(roar_run_with_cancel(
                         item.audio.view_of(),
-                        false,
-                        false,
                         run_opts,
                         session_cancel,
                         caller_cancel,
@@ -911,8 +904,6 @@ priv fn live_worker_drain(
         let tr_res: std.Result<Transcript, Error> = try {
             std.Result<Transcript, Error>.Ok(roar_run_with_cancel(
                 audio.view_of(),
-                false,
-                false,
                 run_opts,
                 session_cancel,
                 caller_cancel,
@@ -923,19 +914,19 @@ priv fn live_worker_drain(
         if session_cancel.is_cancelled() || caller_cancel.is_cancelled() {
             fail Error.Cancelled { detail: "dictation cancelled" }
         }
-        let backend = Roar.backend()
+        let route = Roar.route()
         let res: Transcript = match tr_res {
             .Ok(t) => t,
             .Err(e) => {
                 if !job.final_phrase && !(e is Error.Cancelled { .. }) {
                     // Failed guess is skipped; core pauses guessing until the next phrase.
-                    raw_live_accept(raw_live, .None, .None, 0.0, backend)?
+                    raw_live_accept(raw_live, .None, .None, 0.0, route)?
                     continue
                 }
                 fail e
             }
         }
-        raw_live_accept(raw_live, .Some(res.text()), res.language.clone(), res.timings.total_ms, backend)?
+        raw_live_accept(raw_live, .Some(res.text()), res.language.clone(), res.timings.total_ms, route)?
         lw.timings = add_timings(lw.timings, res.timings)
         if job.final_phrase {
             if lw.locked_lang is .None {
@@ -1091,11 +1082,11 @@ priv fn dictation_setup(
     } else {
         let min_ms: i32 = match config.min_ms {
             .Some(v) => v,
-            .None => if Roar.backend() == Backend.Cpu { 30000i32 } else { 12000i32 },
+            .None => if Roar.route() == Route.Cpu { 30000i32 } else { 12000i32 },
         }
         let def_params = Chunker.default_params()?
         let raw_p = raw_chunker_params_zero()
-        Native.chunker_params_init(mut raw_p)
+        Native.chunker_params_init(mut raw_p, std.ffi.CSize.from_u64(std.mem.size_of<RawChunkerParams>()))
         raw_p.rate = def_params.rate
         raw_p.min_ms = min_ms
         raw_p.max_ms = def_params.max_ms
@@ -1104,7 +1095,7 @@ priv fn dictation_setup(
         raw_p.fallback_overlap_ms = def_params.fallback_overlap_ms
         raw_p.voice_rms = def_params.voice_rms
         let .Some(raw_chunker) = Native.chunker_create(.Some(raw_p)) else {
-            fail Error.InvalidArg { detail: "invalid chunker parameters" }
+            fail Error.InvalidUse { detail: "invalid chunker parameters" }
         }
         (.Some(raw_chunker), .None, .None, .None, .None)
     }

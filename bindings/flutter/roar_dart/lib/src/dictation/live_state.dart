@@ -89,7 +89,7 @@ final class _LiveDictationState implements _DictationBackend {
     Pointer<Utf8> hintsPtr = nullptr;
     Pointer<Utf8> langPtr = nullptr;
     try {
-      bindings.liveParamsInitSized(paramsPtr, sizeOf<RoarLiveParamsNative>());
+      bindings.liveParamsInit(paramsPtr, sizeOf<RoarLiveParamsNative>());
       final ref = paramsPtr.ref;
       if (minMs != null) ref.minMs = minMs;
       if (maxMs != null) ref.maxMs = maxMs;
@@ -105,8 +105,8 @@ final class _LiveDictationState implements _DictationBackend {
       }
       final handle = bindings.liveCreate(paramsPtr);
       if (handle == nullptr) {
-        throw const RoarException(
-          RoarStatus.invalidArg,
+        throw RoarException(
+          ErrorKind.invalidUse,
           'invalid live dictation parameters or out of memory',
         );
       }
@@ -170,10 +170,10 @@ final class _LiveDictationState implements _DictationBackend {
   @override
   void checkFeedAllowed() {
     if (_cancelled) {
-      throw const RoarCancelledException('dictation session was cancelled');
+      throw RoarCancelledException('dictation session was cancelled');
     }
     if (_muted) {
-      throw const RoarMutedException();
+      throw RoarMutedException();
     }
     if (_finishRequested) {
       throw StateError('DictationSession has already finished');
@@ -235,11 +235,14 @@ final class _LiveDictationState implements _DictationBackend {
     final bool ready;
     try {
       pcmPtr.asTypedList(block.length).setAll(0, block);
-      bindings.liveFedInit(fedPtr);
+      bindings.liveFedInit(fedPtr, sizeOf<RoarLiveFedNative>());
       final status = bindings.liveFeed(_live, pcmPtr, block.length, fedPtr);
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         _onFatalError(
-          RoarException(RoarStatus.fromCode(status), 'roar_live_feed'),
+          RoarException(
+            ErrorKind.fromCode(status),
+            bindings.lastError().toDartString(),
+          ),
           StackTrace.current,
         );
         return false;
@@ -286,7 +289,7 @@ final class _LiveDictationState implements _DictationBackend {
   Future<DictationResult> finish({String? finalHints}) {
     if (_cancelled) {
       return Future<DictationResult>.error(
-        const RoarCancelledException('dictation session was cancelled'),
+        RoarCancelledException('dictation session was cancelled'),
       );
     }
     if (_finishRequested) {
@@ -302,7 +305,7 @@ final class _LiveDictationState implements _DictationBackend {
     _finishCompleter = completer;
 
     if (_muted) {
-      completer.completeError(const RoarMutedException());
+      completer.completeError(RoarMutedException());
       return completer.future;
     }
     if (_fatalError != null) {
@@ -327,11 +330,14 @@ final class _LiveDictationState implements _DictationBackend {
       if (effectiveHints != null) {
         hintsPtr = toNativeUtf8Checked(effectiveHints, 'hints');
       }
-      bindings.finishInit(finishPtr);
+      bindings.finishInit(finishPtr, sizeOf<RoarFinishNative>());
       final status = bindings.liveFinish(_live, hintsPtr, finishPtr);
-      if (status != RoarStatus.ok.code) {
+      if (status != 0) {
         _onFatalError(
-          RoarException(RoarStatus.fromCode(status), 'roar_live_finish'),
+          RoarException(
+            ErrorKind.fromCode(status),
+            bindings.lastError().toDartString(),
+          ),
           StackTrace.current,
         );
         return completer.future;
@@ -400,7 +406,7 @@ final class _LiveDictationState implements _DictationBackend {
         _encodeMs += step.timings.encodeMs;
         _decodeMs += step.timings.decodeMs;
         _totalMs += step.timings.totalMs;
-        if (step.ran && step.finalPhrase && step.status == RoarStatus.ok) {
+        if (step.ran && step.finalPhrase && step.statusCode == 0) {
           _transcribedPieces++;
         }
         final detected = step.language;
@@ -439,7 +445,7 @@ final class _LiveDictationState implements _DictationBackend {
           final completer = _finishCompleter;
           if (completer != null && !completer.isCompleted) {
             if (_lastCommitted.trim().isEmpty) {
-              completer.completeError(const RoarSilentException());
+              completer.completeError(RoarSilentException());
             } else {
               completer.complete(
                 DictationResult(
@@ -482,7 +488,7 @@ final class _LiveDictationState implements _DictationBackend {
 
     _releaseLive();
 
-    const err = RoarMutedException();
+    final err = RoarMutedException();
     _emitStreamError(err, StackTrace.current);
     _closeStreams();
     final completer = _finishCompleter;
@@ -533,7 +539,7 @@ final class _LiveDictationState implements _DictationBackend {
     final completer = _finishCompleter;
     if (completer != null && !completer.isCompleted) {
       completer.completeError(
-        const RoarCancelledException('dictation session was cancelled'),
+        RoarCancelledException('dictation session was cancelled'),
       );
     }
   }

@@ -1,14 +1,10 @@
-/// High-level, memory-safe Blood API for Roar's on-device speech-to-text engine.
+/// High-level, memory-safe Blood API for Roar's on-device speech-to-text engine (Draft 7, ABI 1).
 ///
 /// Ownership and threading:
-/// - [[Engine]], [[Chunker]], [[Pieces]], [[Canceller]], and [[LogSink]] are linear
-///   handles: the compiler rejects leaking them, double-closing them, or using them
-///   after `.close()`.
-/// - [[Engine]] enforces single-call exclusivity (`mut e: Engine`) and may move across
-///   threads.
-/// - [[Canceller]] is `Portable + Shareable` (backed by `std.sync.Shared`), so it can be
-///   shared into a forked `PoolTasks` task to cancel a running transcription; the C
-///   canceller is freed only when the final handle closes.
+/// - [[Engine]], [[Chunker]], [[Pieces]], [[Live]], and [[LogSink]] are linear handles:
+///   the compiler rejects leaking them, double-closing them, or using them after `.close()`.
+/// - [[Engine]] enforces single-call exclusivity (`mut e: Engine`) and may move across threads.
+/// - [[Engine.cancel]] cancels a job id (allocated via [[next_job]]) directly on the engine.
 /// - [[Engine.transcribe_cancellable]] / [[Engine.transcribe_scoped]] bridge Blood's
 ///   `std.tasks.CancelToken` (and `with_timeout` / `CancelSource`) directly onto
 ///   `roar_cancel` via a scoped watcher task under `std.tasks.PoolTasks`.
@@ -21,7 +17,7 @@ priv linear struct HandleGuard {}
 priv fn HandleGuard.open() -> HandleGuard { HandleGuard {} }
 priv fn HandleGuard.close(move g: HandleGuard) { let HandleGuard {} = move g }
 
-/// Verifies that the linked `libroar` matches `ABI_VERSION` (2).
+/// Verifies that the linked `libroar` matches `ABI_VERSION` (1).
 priv fn require_abi() needs { Native } fails { Error } {
     let actual = Native.abi_version()
     if actual != ABI_VERSION {
@@ -30,7 +26,7 @@ priv fn require_abi() needs { Native } fails { Error } {
 }
 
 // ============================================================================
-// ABI version, status names, model catalog
+// ABI version, job counter, status names, model catalog
 // ============================================================================
 
 /// Returns the linked `libroar` C ABI revision (`ROAR_ABI_VERSION`).
@@ -38,12 +34,17 @@ pub fn abi_version() -> i32 needs { Native } {
     Native.abi_version()
 }
 
+/// Allocates a monotonic non-zero job id (`roar_next_job`). Thread-safe.
+pub fn next_job() -> i64 needs { Native } {
+    Native.next_job()
+}
+
 /// Returns Roar's static name for a raw status code (`roar_status_name`).
 pub fn status_name(status: i32) -> str needs { Native } fails { Error } {
     require_abi()?
     match Native.status_name(status) {
         .Some(c) => cstr_to_owned(c)?,
-        .None => "unknown",
+        .None => "UNKNOWN",
     }
 }
 
@@ -51,6 +52,9 @@ priv fn raw_model_info_to_public(info: RawModelInfo) -> ModelInfo needs { Native
     ModelInfo {
         id: raw_addr_to_str(info.id.to_u64())?,
         name: raw_addr_to_str(info.name.to_u64())?,
+        family: raw_addr_to_str(info.family.to_u64())?,
+        license: raw_addr_to_str(info.license.to_u64())?,
+        memory_bytes: info.memory_bytes,
         file_name: raw_addr_to_str(info.file_name.to_u64())?,
         size: info.size,
         sha256: raw_addr_to_str(info.sha256.to_u64())?,
@@ -59,8 +63,6 @@ priv fn raw_model_info_to_public(info: RawModelInfo) -> ModelInfo needs { Native
         hints: info.hints != 0i32,
         strict: info.strict != 0i32,
         npu: info.npu != 0i32,
-        npu_decoder: Backend.from_i32(info.npu_decoder),
-        gpu_backend: Backend.from_i32(info.gpu_backend),
     }
 }
 
@@ -74,10 +76,10 @@ pub fn model_count() -> i32 needs { Native } fails { Error } {
 pub fn model_at(index: i32) -> ModelInfo needs { Native } fails { Error } {
     require_abi()?
     let raw = raw_model_info_zero()
-    Native.model_info_init_sized(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawModelInfo>()))
+    Native.model_info_init(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawModelInfo>()))
     let rc = Native.model_at(index, mut raw)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     raw_model_info_to_public(raw)?
 }
@@ -86,13 +88,13 @@ pub fn model_at(index: i32) -> ModelInfo needs { Native } fails { Error } {
 pub fn find_model(id: str) -> ModelInfo needs { Native } fails { Error } {
     require_abi()?
     let raw = raw_model_info_zero()
-    Native.model_info_init_sized(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawModelInfo>()))
+    Native.model_info_init(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawModelInfo>()))
     let rc: i32 = provide { std.mem.Arena } {
         let cid = cstr_from_str_checked(id)?
         Native.model_find(cid, mut raw)
     }
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     raw_model_info_to_public(raw)?
 }
@@ -106,6 +108,31 @@ pub fn models() -> Vec<ModelInfo> needs { Native } fails { Error } {
         out.push(model_at(i)?)
     }
     out
+}
+
+/// Returns true if the requested route is supported on this device (`roar_is_supported`).
+pub fn is_supported(route: Route, dsp_lib_dir: Option<str>) -> bool needs { Native } fails { Error } {
+    require_abi()?
+    let res: i32 = provide { std.mem.Arena } {
+        let c_dsp: Option<std.ffi.CStr> = match dsp_lib_dir {
+            .Some(d) => .Some(cstr_from_str_checked(d)?),
+            .None => .None,
+        }
+        Native.is_supported(route.to_i32(), c_dsp)
+    }
+    res != 0i32
+}
+
+/// Verifies a model file using Roar's native validator (`roar_verify_model`).
+pub fn verify_model_file(model_path: str) needs { Native } fails { Error } {
+    require_abi()?
+    let rc: i32 = provide { std.mem.Arena } {
+        let c_path = cstr_from_str_checked(model_path)?
+        Native.verify_model(c_path)
+    }
+    if rc != STATUS_OK {
+        fail status_to_error(rc, move last_error_or_status(rc))
+    }
 }
 
 // ============================================================================
@@ -124,8 +151,9 @@ pub fn wav_samples(bytes: [u8]) -> u64 needs { Native } fails { Error } {
         std.ffi.CSize.from_u64(256u64),
     )
     if n < 0i64 {
-        let detail = error_buf_to_str(err_buf[0..256]) ?? "invalid wav"
-        fail Error.Format { detail }
+        let detail = error_buf_to_str(err_buf[0..256]) ?? last_error_str()
+        let final_detail = if detail.is_empty() { "invalid wav" } else { detail }
+        fail Error.Input { detail: final_detail }
     }
     n.to_u64()
 }
@@ -147,7 +175,7 @@ pub fn wav_read(bytes: [u8]) -> Vec<f32> needs { Native } fails { Error } {
         std.ffi.CSize.from_u64(256u64),
     )
     if rc != STATUS_OK {
-        let detail = error_buf_to_str(err_buf[0..256]) ?? status_name_or_unknown(rc)
+        let detail = error_buf_to_str(err_buf[0..256]) ?? last_error_or_status(rc)
         fail status_to_error(rc, move detail)
     }
     out
@@ -164,7 +192,7 @@ pub fn wav_write_pcm16(samples: [f32]) -> Vec<u8> needs { Native } fails { Error
     require_abi()?
     let total = Native.wav_size_pcm16(std.ffi.CSize.from_u64(samples.len)).to_u64()
     if total == 0u64 {
-        fail Error.InvalidArg { detail: "wav size exceeds 4 GiB limit" }
+        fail Error.InvalidUse { detail: "wav size exceeds 4 GiB limit" }
     }
     let out: Vec<u8> = Vec.with_capacity(total)
     for _ in 0u64..total { out.push(0u8) }
@@ -176,7 +204,7 @@ pub fn wav_write_pcm16(samples: [f32]) -> Vec<u8> needs { Native } fails { Error
         std.ffi.CSize.from_u64(total),
     )
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     out
 }
@@ -195,7 +223,7 @@ pub fn piece_samples(start: i32, end: i32) -> u64 needs { Native } fails { Error
 pub fn pcm16_to_float(pcm: [i16], start: i32, end: i32) -> Vec<f32> needs { Native } fails { Error } {
     require_abi()?
     if start < 0i32 || end < start || end.to_u64() > pcm.len {
-        fail Error.InvalidArg { detail: "pcm slice range out of bounds" }
+        fail Error.InvalidUse { detail: "pcm slice range out of bounds" }
     }
     let cap = Native.piece_samples(start, end).to_u64()
     if cap == 0u64 { return [] }
@@ -210,7 +238,7 @@ pub fn pcm16_to_float(pcm: [i16], start: i32, end: i32) -> Vec<f32> needs { Nati
         std.ffi.CSize.from_u64(cap),
     )
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     out
 }
@@ -239,7 +267,7 @@ pub fn merge_texts(prev: str, next: str, has_overlap: bool, hints: Option<str>) 
 pub fn threads_for(max_freqs: [i64], cores: i32) -> i32 needs { Native } fails { Error } {
     require_abi()?
     if max_freqs.len > std.i32.MAX.to_u64() {
-        fail Error.InvalidArg { detail: "max_freqs exceeds i32 length" }
+        fail Error.InvalidUse { detail: "max_freqs exceeds i32 length" }
     }
     let opt_freqs: Option<[i64]> = if max_freqs.len == 0u64 { .None } else { .Some(max_freqs) }
     Native.threads_for(opt_freqs, max_freqs.len.to_i32(), cores)
@@ -261,7 +289,7 @@ pub struct Chunker {
 pub fn Chunker.default_params() -> ChunkerParams needs { Native } fails { Error } {
     require_abi()?
     let raw = raw_chunker_params_zero()
-    Native.chunker_params_init(mut raw)
+    Native.chunker_params_init(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawChunkerParams>()))
     ChunkerParams {
         rate: raw.rate,
         min_ms: raw.min_ms,
@@ -277,7 +305,7 @@ pub fn Chunker.default_params() -> ChunkerParams needs { Native } fails { Error 
 pub fn Chunker.new() -> Chunker needs { Native } fails { Error } {
     require_abi()?
     let .Some(raw) = Native.chunker_create(.None) else {
-        fail Error.InvalidArg { detail: "roar_chunker_create failed" }
+        fail Error.InvalidUse { detail: last_error_or_status(STATUS_INVALID_USE) }
     }
     Chunker { guard: HandleGuard.open(), raw }
 }
@@ -286,7 +314,7 @@ pub fn Chunker.new() -> Chunker needs { Native } fails { Error } {
 pub fn Chunker.with_params(params: ChunkerParams) -> Chunker needs { Native } fails { Error } {
     require_abi()?
     let raw_p = raw_chunker_params_zero()
-    Native.chunker_params_init(mut raw_p)
+    Native.chunker_params_init(mut raw_p, std.ffi.CSize.from_u64(std.mem.size_of<RawChunkerParams>()))
     raw_p.rate = params.rate
     raw_p.min_ms = params.min_ms
     raw_p.max_ms = params.max_ms
@@ -295,20 +323,19 @@ pub fn Chunker.with_params(params: ChunkerParams) -> Chunker needs { Native } fa
     raw_p.fallback_overlap_ms = params.fallback_overlap_ms
     raw_p.voice_rms = params.voice_rms
     let .Some(raw) = Native.chunker_create(.Some(raw_p)) else {
-        fail Error.InvalidArg { detail: "invalid chunker parameters" }
+        fail Error.InvalidUse { detail: last_error_or_status(STATUS_INVALID_USE) }
     }
     Chunker { guard: HandleGuard.open(), raw }
 }
 
 /// Feeds `pcm[offset..offset + count]` with a known RMS (`roar_chunker_feed`).
-/// Returns `.Some(piece)` when a cut fires.
 pub fn Chunker.feed(mut c: Chunker, pcm: [i16], offset: i32, count: i32, rms: f64) -> Option<Piece> needs { Native } fails { Error } {
     if offset < 0i32 || count <= 0i32 {
-        fail Error.InvalidArg { detail: "invalid offset or count" }
+        fail Error.InvalidUse { detail: "invalid offset or count" }
     }
     let end = offset.to_u64() + count.to_u64()
     if end > pcm.len {
-        fail Error.InvalidArg { detail: "feed range exceeds pcm buffer" }
+        fail Error.InvalidUse { detail: "feed range exceeds pcm buffer" }
     }
     let raw_piece = raw_piece_zero()
     let fired = Native.chunker_feed(c.raw, .Some(pcm), offset, count, rms, mut raw_piece)
@@ -316,25 +343,20 @@ pub fn Chunker.feed(mut c: Chunker, pcm: [i16], offset: i32, count: i32, rms: f6
 }
 
 /// Measures and feeds `pcm[offset..offset + count]` (`roar_chunker_capture`).
-///
-/// Important: when `Block.muted` is `true` (a full second of exact zeros from the start),
-/// Roar did NOT feed that block into the chunker. The caller must drop that block from
-/// `pcm` and NOT advance `offset` for the next capture call so sample indices stay aligned
-/// with the chunker's internal sample count.
 pub fn Chunker.capture(mut c: Chunker, pcm: [i16], offset: i32, count: i32) -> Block needs { Native } fails { Error } {
     if offset < 0i32 || count < 0i32 {
-        fail Error.InvalidArg { detail: "negative offset or count" }
+        fail Error.InvalidUse { detail: "negative offset or count" }
     }
     let end = offset.to_u64() + count.to_u64()
     if end > pcm.len {
-        fail Error.InvalidArg { detail: "capture range exceeds pcm buffer" }
+        fail Error.InvalidUse { detail: "capture range exceeds pcm buffer" }
     }
     let raw_blk = raw_block_zero()
-    Native.block_init(mut raw_blk)
+    Native.block_init(mut raw_blk, std.ffi.CSize.from_u64(std.mem.size_of<RawBlock>()))
     let opt_pcm: Option<[i16]> = if pcm.len == 0u64 { .None } else { .Some(pcm) }
     let rc = Native.chunker_capture(c.raw, opt_pcm, offset, count, mut raw_blk)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let piece: Option<Piece> = if raw_blk.has_piece != 0i32 { .Some(raw_piece_to_public(raw_blk.piece)) } else { .None }
     Block {
@@ -348,12 +370,12 @@ pub fn Chunker.capture(mut c: Chunker, pcm: [i16], offset: i32, count: i32) -> B
 /// Finishes a live recording and returns how to transcribe the remainder (`roar_chunker_finish`).
 pub fn Chunker.finish(mut c: Chunker, pcm: [i16], strict: bool) -> Finish needs { Native } fails { Error } {
     let raw_fin = raw_finish_zero()
-    Native.finish_init(mut raw_fin)
+    Native.finish_init(mut raw_fin, std.ffi.CSize.from_u64(std.mem.size_of<RawFinish>()))
     let opt_pcm: Option<[i16]> = if pcm.len == 0u64 { .None } else { .Some(pcm) }
     let s = if strict { 1i32 } else { 0i32 }
     let rc = Native.chunker_finish(c.raw, opt_pcm, s, mut raw_fin)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let tail: Option<Piece> = if raw_fin.has_tail != 0i32 { .Some(raw_piece_to_public(raw_fin.tail)) } else { .None }
     Finish {
@@ -403,7 +425,7 @@ priv fn raw_live_create(params: Option<LiveParams>) -> RawLive needs { Native } 
         .None => Native.live_create(.None),
         .Some(p) => provide { std.mem.Arena } {
             let raw_p = raw_live_params_zero()
-            Native.live_params_init_sized(mut raw_p, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveParams>()))
+            Native.live_params_init(mut raw_p, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveParams>()))
             raw_p.first_ms = p.first_ms
             raw_p.interval_ms = p.interval_ms
             raw_p.min_ms = p.min_ms
@@ -422,36 +444,36 @@ priv fn raw_live_create(params: Option<LiveParams>) -> RawLive needs { Native } 
         },
     }
     let .Some(raw) = raw_opt else {
-        fail Error.InvalidArg { detail: "invalid live parameters" }
+        fail Error.InvalidUse { detail: last_error_or_status(STATUS_INVALID_USE) }
     }
     raw
 }
 
 priv fn raw_live_feed(raw: RawLive, pcm: [i16]) -> LiveFed needs { Native } fails { Error } {
     let fed = raw_live_fed_zero()
-    Native.live_fed_init(mut fed)
+    Native.live_fed_init(mut fed, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveFed>()))
     let opt_pcm: Option<[i16]> = if pcm.len == 0u64 { .None } else { .Some(pcm) }
     let rc = Native.live_feed(raw, opt_pcm, std.ffi.CSize.from_u64(pcm.len), mut fed)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     LiveFed { level: fed.level, muted: fed.muted != 0i32, ready: fed.ready != 0i32 }
 }
 
 priv fn raw_live_feed_float(raw: RawLive, samples: [f32]) -> LiveFed needs { Native } fails { Error } {
     let fed = raw_live_fed_zero()
-    Native.live_fed_init(mut fed)
+    Native.live_fed_init(mut fed, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveFed>()))
     let opt_samples: Option<[f32]> = if samples.len == 0u64 { .None } else { .Some(samples) }
     let rc = Native.live_feed_float(raw, opt_samples, std.ffi.CSize.from_u64(samples.len), mut fed)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     LiveFed { level: fed.level, muted: fed.muted != 0i32, ready: fed.ready != 0i32 }
 }
 
 priv fn raw_live_finish(raw: RawLive, hints: Option<str>) -> Finish needs { Native } fails { Error } {
     let raw_fin = raw_finish_zero()
-    Native.finish_init(mut raw_fin)
+    Native.finish_init(mut raw_fin, std.ffi.CSize.from_u64(std.mem.size_of<RawFinish>()))
     let rc: i32 = provide { std.mem.Arena } {
         let c_hints: Option<std.ffi.CStr> = match hints {
             .Some(h) => .Some(cstr_from_str_checked(h)?),
@@ -460,7 +482,7 @@ priv fn raw_live_finish(raw: RawLive, hints: Option<str>) -> Finish needs { Nati
         Native.live_finish(raw, c_hints, mut raw_fin)
     }
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let tail: Option<Piece> = if raw_fin.has_tail != 0i32 { .Some(raw_piece_to_public(raw_fin.tail)) } else { .None }
     Finish {
@@ -482,7 +504,7 @@ priv fn raw_live_update_to_public(u: RawLiveUpdate) -> LiveUpdate needs { Native
 
 priv fn raw_live_next(raw: RawLive) -> Option<LiveJob> needs { Native } fails { Error } {
     let job = raw_live_job_zero()
-    Native.live_job_init(mut job)
+    Native.live_job_init(mut job, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveJob>()))
     if Native.live_next(raw, mut job) == 0i32 {
         return .None
     }
@@ -505,7 +527,7 @@ priv fn raw_live_audio(raw: RawLive, sample_count: u64) -> Vec<f32> needs { Nati
     for _ in 0u64..sample_count { out.push(0.0f32) }
     let rc = Native.live_audio(raw, mut out, std.ffi.CSize.from_u64(sample_count))
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     out
 }
@@ -515,7 +537,7 @@ priv fn raw_live_accept(
     text: Option<str>,
     language: Option<str>,
     ms: f64,
-    backend: Backend,
+    route: Route,
 ) needs { Native } fails { Error } {
     let rc: i32 = provide { std.mem.Arena } {
         let c_text: Option<std.ffi.CStr> = match text {
@@ -526,19 +548,19 @@ priv fn raw_live_accept(
             .Some(l) => .Some(cstr_from_str_checked(l)?),
             .None => .None,
         }
-        Native.live_accept(raw, c_text, c_lang, ms, backend.to_i32())
+        Native.live_accept(raw, c_text, c_lang, ms, route.to_i32())
     }
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
 }
 
 priv fn raw_live_text(raw: RawLive) -> LiveUpdate needs { Native } fails { Error } {
     let u = raw_live_update_zero()
-    Native.live_update_init(mut u)
+    Native.live_update_init(mut u, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveUpdate>()))
     let rc = Native.live_text(raw, mut u)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     raw_live_update_to_public(u)?
 }
@@ -552,21 +574,16 @@ priv fn release_shared_raw_live(move s: std.sync.Shared<RawLive>) needs { Native
 }
 
 /// Linear owning handle for a live text session (`roar_live`).
-///
-/// `committed + partial`, joined exactly as they are, is the text so far. `committed` only
-/// ever grows during a session; `partial` is a guess that may change, shrink, or become empty.
-///
-/// Release once with [[Live.close]] (typically `defer live.close()`).
 pub struct Live {
     priv guard: HandleGuard,
     priv raw: RawLive,
 }
 
-/// Queries Roar's default live text parameters (`roar_live_params_init_sized`).
+/// Queries Roar's default live text parameters (`roar_live_params_init`).
 pub fn Live.default_params() -> LiveParams needs { Native } fails { Error } {
     require_abi()?
     let raw = raw_live_params_zero()
-    Native.live_params_init_sized(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveParams>()))
+    Native.live_params_init(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveParams>()))
     LiveParams {
         first_ms: raw.first_ms,
         interval_ms: raw.interval_ms,
@@ -606,35 +623,15 @@ pub fn Live.finish(mut l: Live, hints: Option<str>) -> Finish needs { Native } f
     raw_live_finish(l.raw, hints)?
 }
 
-priv fn live_step_raw(
-    raw_live: RawLive,
-    raw_engine: RawEngine,
-    c_opt: Option<RawCanceller>,
-    job: i64,
-) -> LiveUpdate needs { Native } fails { Error } {
-    let u = raw_live_update_zero()
-    Native.live_update_init(mut u)
-    let rc = Native.live_step(raw_live, raw_engine, c_opt, job, mut u)
-    if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
-    }
-    raw_live_update_to_public(u)?
-}
-
 /// Transcribes the next due guess or phrase and returns the text snapshot (`roar_live_step`).
 pub fn Live.step(mut l: Live, mut engine: Engine, job: i64) -> LiveUpdate needs { Native } fails { Error } {
-    live_step_raw(l.raw, engine.raw, .None, job)?
-}
-
-/// Transcribes the next due guess or phrase with an explicit [[Canceller]] (`roar_live_step`).
-pub fn Live.step_with_canceller(
-    mut l: Live,
-    mut engine: Engine,
-    canceller: Canceller,
-    job: i64,
-) -> LiveUpdate needs { Native } fails { Error } {
-    let raw_c = canceller.inner.with { r => r }
-    live_step_raw(l.raw, engine.raw, .Some(raw_c), job)?
+    let u = raw_live_update_zero()
+    Native.live_update_init(mut u, std.ffi.CSize.from_u64(std.mem.size_of<RawLiveUpdate>()))
+    let rc = Native.live_step(l.raw, engine.raw, job, mut u)
+    if rc != STATUS_OK {
+        fail status_to_error(rc, move last_error_or_status(rc))
+    }
+    raw_live_update_to_public(u)?
 }
 
 /// Returns the next due job, if any (`roar_live_next`).
@@ -653,9 +650,9 @@ pub fn Live.accept(
     text: Option<str>,
     language: Option<str>,
     ms: f64,
-    backend: Backend,
+    route: Route,
 ) needs { Native } fails { Error } {
-    raw_live_accept(l.raw, text, language, ms, backend)?
+    raw_live_accept(l.raw, text, language, ms, route)?
 }
 
 /// Returns the text snapshot so far (`roar_live_text`).
@@ -675,10 +672,6 @@ pub fn Live.close(move l: Live) needs { Native } {
 // ============================================================================
 
 /// Linear owning handle for offline-split pieces (`roar_pieces`).
-///
-/// Owns the backing `samples` vector for the lifetime of the C `roar_pieces`
-/// object because `roar_pieces_get` may return pointers directly into `samples`.
-/// Release once with [[Pieces.close]].
 pub struct Pieces {
     priv guard: HandleGuard,
     priv raw: RawPieces,
@@ -686,27 +679,18 @@ pub struct Pieces {
 }
 
 /// Splits a finished recording into pieces of at most 30 s (`roar_split`).
-/// Takes ownership of `samples` so pointers returned by `roar_pieces_get` stay valid.
-///
-/// Notes from the C library:
-/// - `strict` turns on stricter speech detection (requiring a sustained voiced stretch);
-///   match the model's catalog `strict` flag (models like Cohere Nano hallucinate on silence
-///   without it).
-/// - Splitting empty audio returns `0` pieces (`pieces.len() == 0`).
-/// - Pieces shorter than 1.1 s (`MIN_PIECE_SAMPLES` = 17,600) are zero-padded to 1.1 s,
-///   so a piece's returned audio can be longer than `end - start`.
 pub fn Pieces.split(move samples: Vec<f32>, strict: bool) -> Pieces needs { Native } fails { Error } {
     require_abi()?
     let raw_out: Option<RawPieces> = .None
-    let opt_samples: Option<[f32]> = if samples.len() == 0u64 { .None } else { .Some(samples.view_of()) }
+    let opt_samples: Option<[f32]> = if samples.len == 0u64 { .None } else { .Some(samples.view_of()) }
     let s = if strict { 1i32 } else { 0i32 }
-    let rc = Native.split(opt_samples, std.ffi.CSize.from_u64(samples.len()), s, mut raw_out)
+    let rc = Native.split(opt_samples, std.ffi.CSize.from_u64(samples.len), s, mut raw_out)
     if rc != STATUS_OK {
         if raw_out is .Some(r) { Native.pieces_free(.Some(r)) }
-        fail status_to_error(rc, status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let .Some(raw) = raw_out else {
-        fail Error.Failed { detail: "roar_split succeeded without output handle" }
+        fail Error.Internal { detail: "roar_split succeeded without output handle" }
     }
     Pieces { guard: HandleGuard.open(), raw, samples }
 }
@@ -723,13 +707,13 @@ pub fn Pieces.get(p: Pieces, index: i32) -> (Piece, Vec<f32>) needs { Native } f
     let count = std.ffi.CSize.from_u64(0u64)
     let rc = Native.pieces_get(p.raw, index, mut raw_piece, mut pcm_ptr, mut count)
     if rc != STATUS_OK {
-        fail status_to_error(rc, move status_name_or_unknown(rc))
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let n = count.to_u64()
     let audio: Vec<f32> = Vec.with_capacity(n)
     if n > 0u64 {
         let .Some(src) = pcm_ptr else {
-            fail Error.Failed { detail: "roar_pieces_get returned null pcm for non-empty piece" }
+            fail Error.Internal { detail: "roar_pieces_get returned null pcm for non-empty piece" }
         }
         for _ in 0u64..n { audio.push(0.0f32) }
         let _ = Native.c_memcpy_f32(mut audio, src, std.ffi.CSize.from_u64(n * 4u64))
@@ -746,69 +730,6 @@ pub fn Pieces.close(move p: Pieces) needs { Native } {
 }
 
 // ============================================================================
-// Canceller (linear, Portable + Shareable)
-// ============================================================================
-
-/// Linear, thread-safe cancellation handle (`roar_canceller`).
-///
-/// Backed by `std.sync.Shared`: call [[Canceller.share]] to hand a clone to another
-/// task, call [[Canceller.cancel]] from any thread, and close every handle with
-/// [[Canceller.close]]. The C canceller is freed when the final handle closes.
-///
-/// Note: Roar remembers only the last cancelled job number on a canceller, so use
-/// distinct non-zero job numbers per run and avoid sharing one canceller across two
-/// concurrent runs.
-pub struct Canceller {
-    priv inner: std.sync.Shared<RawCanceller>,
-}
-
-/// Allocates a new [[Canceller]] (`roar_canceller_create`).
-pub fn Canceller.new() -> Canceller needs { Native } fails { Error } {
-    require_abi()?
-    let .Some(raw) = Native.canceller_create() else {
-        fail Error.OutOfMemory { detail: "roar_canceller_create failed" }
-    }
-    Canceller { inner: std.sync.Shared.new<RawCanceller>(raw) }
-}
-
-/// Produces another owning handle to the same C canceller. Must also be closed.
-pub fn Canceller.share(c: Canceller) -> Canceller {
-    Canceller { inner: c.inner.share() }
-}
-
-/// Cancels `job` (must be non-zero) from any thread (`roar_cancel`).
-/// Fails `Error.InvalidArg` when `job == 0`.
-///
-/// Note: `libroar` polls cancellation between encoder and decoder steps, so cancelling
-/// early in a piece on CPU usually takes 2–3 s (up to ~6 s on a busy machine), and
-/// milliseconds while decoding.
-pub fn Canceller.cancel(c: Canceller, job: i64) needs { Native } fails { Error } {
-    if job == 0i64 {
-        fail Error.InvalidArg { detail: "job id must be non-zero" }
-    }
-    canceller_cancel_raw(c, job)
-}
-
-priv fn canceller_cancel_raw(c: Canceller, job: i64) needs { Native } {
-    let raw = c.inner.with { r => r }
-    Native.cancel(raw, job)
-}
-
-/// Releases this handle; frees the C canceller when the final handle closes (`roar_canceller_free`).
-pub fn Canceller.close(move c: Canceller) needs { Native } {
-    let Canceller { inner } = move c
-    let to_free: Option<RawCanceller> = .None
-    std.sync.Shared.release_with<RawCanceller>(move inner) { move raw => to_free = .Some(raw) }
-    if to_free is .Some(raw) {
-        Native.canceller_free(.Some(raw))
-    }
-}
-
-priv fn canceller_raw_addr(c: Canceller) -> u64 {
-    c.inner.with { r => r.raw }
-}
-
-// ============================================================================
 // Engine (linear handle, one call at a time)
 // ============================================================================
 
@@ -819,107 +740,129 @@ priv fn canceller_raw_addr(c: Canceller) -> u64 {
 pub struct Engine {
     priv guard: HandleGuard,
     priv raw: RawEngine,
-    priv next_job: i64,
 }
 
-/// Loads a GGUF speech-to-text model (`roar_engine_load`).
+/// Loads a GGUF speech-to-text model (`roar_load`).
 /// Rejects interior NUL in `model_path`, `dsp_lib_dir`, and `pipeline_cache_dir`.
 pub fn Engine.load(config: EngineConfig) -> Engine needs { Native } fails { Error } {
     require_abi()?
     let raw_out: Option<RawEngine> = .None
-    let raw_detail: Option<RawAddr> = .None
     let rc: i32 = provide { std.mem.Arena } {
-        let params = raw_engine_params_zero()
-        Native.engine_params_init_sized(mut params, std.ffi.CSize.from_u64(std.mem.size_of<RawEngineParams>()))
+        let opts = raw_options_zero()
+        Native.options_init(mut opts, std.ffi.CSize.from_u64(std.mem.size_of<RawOptions>()))
         let c_model = cstr_from_str_checked(config.model_path)?
-        params.model_path = std.ffi.CSize.from_u64(c_model.as_ptr())
-        params.backend = config.backend.to_i32()
-        params.threads = config.threads
-        params.decoder_backend = config.decoder_backend.to_i32()
+        opts.model_path = std.ffi.CSize.from_u64(c_model.as_ptr())
+        opts.route = config.route.to_i32()
+        opts.threads = config.threads
+        opts.low_priority = if config.low_priority { 1i32 } else { 0i32 }
+        opts.npu_wait_ms = config.npu_wait_ms
         if config.dsp_lib_dir is .Some(d) {
             let c_dsp = cstr_from_str_checked(d)?
-            params.dsp_lib_dir = std.ffi.CSize.from_u64(c_dsp.as_ptr())
+            opts.dsp_lib_dir = std.ffi.CSize.from_u64(c_dsp.as_ptr())
         }
         if config.pipeline_cache_dir is .Some(p) {
             let c_cache = cstr_from_str_checked(p)?
-            params.pipeline_cache_dir = std.ffi.CSize.from_u64(c_cache.as_ptr())
+            opts.pipeline_cache_dir = std.ffi.CSize.from_u64(c_cache.as_ptr())
         }
-        params.low_priority = if config.low_priority { 1i32 } else { 0i32 }
-        Native.engine_load(params, mut raw_out, mut raw_detail)
+        opts.strict = config.strict
+        opts.disable_vulkan = if config.disable_vulkan { 1i32 } else { 0i32 }
+        Native.load(opts, mut raw_out)
     }
     if rc != STATUS_OK {
-        if raw_out is .Some(r) { Native.engine_free(.Some(r)) }
-        let detail = opt_raw_addr_to_str(raw_detail)?
-        let final_detail = if detail.is_empty() { status_name_or_unknown(rc) } else { detail }
-        fail status_to_error(rc, move final_detail)
+        if raw_out is .Some(r) { Native.unload(.Some(r)) }
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
     let .Some(raw) = raw_out else {
-        fail Error.Load { detail: "roar_engine_load succeeded without output handle" }
+        fail Error.ModelInvalid { detail: "roar_load succeeded without output handle" }
     }
-    Engine { guard: HandleGuard.open(), raw, next_job: 1i64 }
+    Engine { guard: HandleGuard.open(), raw }
 }
 
-/// Backend actually loaded for the engine's encoder (`roar_engine_backend`).
-pub fn Engine.backend(e: Engine) -> Backend needs { Native } {
-    Backend.from_i32(Native.engine_backend(e.raw))
+/// Active route loaded for the engine (`roar_engine_route`).
+pub fn Engine.route(e: Engine) -> Route needs { Native } {
+    Route.from_i32(Native.engine_route(e.raw))
 }
 
-/// Backend actually loaded for the engine's decoder (`roar_engine_decoder_backend`).
-pub fn Engine.decoder_backend(e: Engine) -> Backend needs { Native } {
-    Backend.from_i32(Native.engine_decoder_backend(e.raw))
-}
-
-priv fn engine_next_job(mut e: Engine) -> i64 {
-    let job = e.next_job
-    e.next_job = if job == std.i64.MAX { 1i64 } else { job + 1i64 }
-    job
-}
-
-priv fn decode_result_and_free(rc: i32, res_opt: Option<RawResult>) -> Transcript needs { Native } fails { Error } {
-    defer if res_opt is .Some(r) { Native.result_free(.Some(r)) }
+/// Model metadata for the loaded engine (`roar_get_model_info`).
+pub fn Engine.model_info(e: Engine) -> ModelInfo needs { Native } fails { Error } {
+    let raw = raw_model_info_zero()
+    Native.model_info_init(mut raw, std.ffi.CSize.from_u64(std.mem.size_of<RawModelInfo>()))
+    let rc = Native.get_model_info(e.raw, mut raw)
     if rc != STATUS_OK {
-        let detail: Option<str> = match res_opt {
-            .Some(r) => match Native.result_detail(r) {
-                .Some(c) => try { Option<str>.Some(c.to_str()?) } catch { std.Malformed { .. } => .None },
-                .None => .None,
-            },
-            .None => .None,
-        }
-        let final_detail = detail ?? status_name_or_unknown(rc)
-        fail status_to_error(rc, move final_detail)
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
-    let .Some(r) = res_opt else {
-        fail Error.Failed { detail: "roar returned ok without result" }
+    raw_model_info_to_public(raw)?
+}
+
+/// Cancels `job` (`roar_cancel`). Passing `CURRENT_JOB` (`0`) cancels the active job.
+pub fn Engine.cancel(e: Engine, job: i64) needs { Native } {
+    Native.cancel(e.raw, job)
+}
+
+/// Yields NPU/GPU hardware (`roar_yield`).
+pub fn Engine.yield_hardware(e: Engine, timeout_ms: i32) needs { Native } fails { Error } {
+    let rc = Native.yield_hardware(e.raw, timeout_ms)
+    if rc != STATUS_OK {
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
-    let text = match Native.result_text(r) {
-        .Some(c) => cstr_to_owned(c)?,
-        .None => "",
+}
+
+/// Resumes NPU/GPU hardware (`roar_resume`).
+pub fn Engine.resume_hardware(e: Engine) needs { Native } fails { Error } {
+    let rc = Native.resume_hardware(e.raw)
+    if rc != STATUS_OK {
+        fail status_to_error(rc, move last_error_or_status(rc))
     }
-    let language: Option<str> = match Native.result_language(r) {
-        .Some(c) => .Some(cstr_to_owned(c)?),
-        .None => .None,
+}
+
+/// Returns true if hardware is currently yielded (`roar_is_hardware_yielded`).
+pub fn Engine.is_hardware_yielded(e: Engine) -> bool needs { Native } {
+    Native.is_hardware_yielded(e.raw) != 0i32
+}
+
+priv fn decode_result_struct(res: RawResult) -> Transcript needs { Native } fails { Error } {
+    let text = raw_addr_to_str(res.text.to_u64())?
+    let lang_addr = res.language.to_u64()
+    let language: Option<str> = if lang_addr == 0u64 { .None } else { .Some(raw_addr_to_str(lang_addr)?) }
+    let route_detail = raw_addr_to_str(res.route_detail.to_u64())?
+    Transcript {
+        text,
+        language,
+        route_detail,
+        job: res.job,
+        route: Route.from_i32(res.route),
+        fell_back: res.fell_back != 0i32,
+        fallback_reason: HardwareReason.from_i32(res.fallback_reason),
+        hardware_wait_ms: res.hardware_wait_ms,
+        first_output_ms: res.first_output_ms,
+        stopped: res.stopped != 0i32,
+        audio_ms: res.audio_ms,
+        timings: Timings {
+            mel_ms: res.mel_ms,
+            encode_ms: res.encode_ms,
+            decode_ms: res.decode_ms,
+            total_ms: res.total_ms,
+        },
     }
-    let detail = match Native.result_detail(r) {
-        .Some(c) => cstr_to_owned(c)?,
-        .None => "",
-    }
-    let timings = raw_timings_to_public(Native.result_timings(r))
-    Transcript.new(text, language, detail, timings)
 }
 
 priv fn engine_run_raw(
     raw_engine: RawEngine,
     samples: [f32],
-    long_mode: bool,
-    strict: bool,
     options: RunOptions,
-    canceller_addr: u64,
     job: i64,
 ) -> Transcript needs { Native } fails { Error } {
-    let res_opt: Option<RawResult> = .None
+    let res = raw_result_zero()
+    Native.result_init(mut res, std.ffi.CSize.from_u64(std.mem.size_of<RawResult>()))
+    defer Native.result_free(mut res)
     let rc: i32 = provide { std.mem.Arena } {
-        let params = raw_run_params_zero()
-        Native.run_params_init(mut params)
+        let params = raw_transcribe_params_zero()
+        Native.transcribe_params_init(mut params, std.ffi.CSize.from_u64(std.mem.size_of<RawTranscribeParams>()))
+        if samples.len > 0u64 {
+            params.samples = std.ffi.CSize.from_u64(samples.as_ptr())
+        }
+        params.sample_count = std.ffi.CSize.from_u64(samples.len)
+        params.job = job
         if options.hints is .Some(h) {
             let c_hints = cstr_from_str_checked(h)?
             params.hints = std.ffi.CSize.from_u64(c_hints.as_ptr())
@@ -928,79 +871,32 @@ priv fn engine_run_raw(
             let c_lang = cstr_from_str_checked(l)?
             params.language = std.ffi.CSize.from_u64(c_lang.as_ptr())
         }
-        params.canceller = std.ffi.CSize.from_u64(canceller_addr)
-        params.job = job
-        let opt_samples: Option<[f32]> = if samples.len == 0u64 { .None } else { .Some(samples) }
-        if long_mode {
-            let s = if strict { 1i32 } else { 0i32 }
-            Native.transcribe_long(raw_engine, opt_samples, std.ffi.CSize.from_u64(samples.len), s, .Some(params), mut res_opt)
-        } else {
-            Native.transcribe(raw_engine, opt_samples, std.ffi.CSize.from_u64(samples.len), .Some(params), mut res_opt)
-        }
+        params.strict = options.strict
+        Native.transcribe(raw_engine, params, mut res)
     }
-    decode_result_and_free(rc, res_opt)?
+    if rc != STATUS_OK {
+        fail status_to_error(rc, move last_error_or_status(rc))
+    }
+    decode_result_struct(res)?
 }
 
-/// Transcribes a single audio piece (at most 30 s / `MAX_PIECE_SAMPLES` for Whisper)
-/// (`roar_transcribe`).
-///
-/// Warning: passing more than 30 s to single-piece `transcribe` silently loses speech
-/// while returning ok. Use [[Engine.transcribe_long]] (or [[transcribe_file]]) for audio
-/// over 30 s.
-///
-/// `Transcript.language` returns the language detected, or the explicit language passed in
-/// [[RunOptions]] when the model used it, and `.None` when neither.
+/// Transcribes audio of any length (`roar_transcribe`).
 pub fn Engine.transcribe(mut e: Engine, samples: [f32], options: RunOptions) -> Transcript needs { Native } fails { Error } {
-    let job = engine_next_job(mut e)
-    engine_run_raw(e.raw, samples, false, false, options, 0u64, job)?
+    let job = Native.next_job()
+    engine_run_raw(e.raw, samples, options, job)?
 }
 
-/// Transcribes an audio buffer of any length by splitting and merging (`roar_transcribe_long`).
-///
-/// `strict` enables stricter speech detection (match the model's catalog `strict` flag).
-/// `Transcript.language` returns the detected language, or the passed language when used.
-pub fn Engine.transcribe_long(mut e: Engine, samples: [f32], strict: bool, options: RunOptions) -> Transcript needs { Native } fails { Error } {
-    let job = engine_next_job(mut e)
-    engine_run_raw(e.raw, samples, true, strict, options, 0u64, job)?
-}
-
-/// Transcribes a single piece using an explicit [[Canceller]] and non-zero `job` number.
-pub fn Engine.transcribe_with_canceller(
+/// Transcribes audio of any length with an explicit `job` id (`roar_transcribe`).
+pub fn Engine.transcribe_job(
     mut e: Engine,
     samples: [f32],
     options: RunOptions,
-    canceller: Canceller,
     job: i64,
 ) -> Transcript needs { Native } fails { Error } {
-    if job == 0i64 {
-        fail Error.InvalidArg { detail: "job id must be non-zero" }
-    }
-    let c_addr = canceller_raw_addr(canceller)
-    engine_run_raw(e.raw, samples, false, false, options, c_addr, job)?
+    engine_run_raw(e.raw, samples, options, job)?
 }
 
-/// Transcribes a recording of any length using an explicit [[Canceller]] and non-zero `job` number.
-pub fn Engine.transcribe_long_with_canceller(
-    mut e: Engine,
-    samples: [f32],
-    strict: bool,
-    options: RunOptions,
-    canceller: Canceller,
-    job: i64,
-) -> Transcript needs { Native } fails { Error } {
-    if job == 0i64 {
-        fail Error.InvalidArg { detail: "job id must be non-zero" }
-    }
-    let c_addr = canceller_raw_addr(canceller)
-    engine_run_raw(e.raw, samples, true, strict, options, c_addr, job)?
-}
-
-/// Verifies that the active `std.tasks.Tasks` scheduler has at least 2 parallel workers so a
-/// watcher task can fire `roar_cancel` while a C transcription call blocks the calling thread.
-///
-/// Fails `Error.SchedulerWidth` when `Tasks.width() < 2` (for example `BLOOD_THREADS=1`,
-/// single-CPU/1-quota containers, `Tasks.Deterministic`, or `wasm32`), preventing silent
-/// non-cancellation or inline-fork deadlocks.
+/// Verifies that the active `std.tasks.Tasks` scheduler has at least 2 parallel workers.
 priv fn require_cancel_scheduler() needs { std.tasks.Tasks } fails { Error } {
     let w = std.tasks.Tasks.width()
     if w < 2u64 {
@@ -1008,18 +904,9 @@ priv fn require_cancel_scheduler() needs { std.tasks.Tasks } fails { Error } {
     }
 }
 
-/// Bridges a Blood `CancelToken` onto a per-run `roar_canceller` using a scoped watcher task.
-///
-/// Requires a concurrent `Tasks` provider with `Tasks.width() >= 2` (such as `std.tasks.PoolTasks`
-/// with at least 2 threads) so the watcher runs on another OS thread while the C transcription
-/// call blocks. Fails up front with `Error.SchedulerWidth` if `Tasks.width() < 2` (including
-/// `BLOOD_THREADS=1` and `Tasks.Deterministic`), so callers never hang or silently lose
-/// cancellation. The watcher is woken and joined inside the `scope` before `Canceller` is freed.
 priv fn engine_run_cancellable(
     mut e: Engine,
     samples: [f32],
-    long_mode: bool,
-    strict: bool,
     options: RunOptions,
     token: std.tasks.CancelToken,
 ) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
@@ -1027,10 +914,7 @@ priv fn engine_run_cancellable(
     if token.is_cancelled() {
         fail Error.Cancelled { detail: "cancelled before start" }
     }
-    let job = engine_next_job(mut e)
-    let canceller = Canceller.new()?
-    defer canceller.close()
-    let c_addr = canceller_raw_addr(canceller)
+    let job = Native.next_job()
     let raw_engine = e.raw
     let done = std.tasks.CancelSource.new()
     defer done.close()
@@ -1041,14 +925,14 @@ priv fn engine_run_cancellable(
                 let done_tok = done.token()
                 loop {
                     if token.is_cancelled() {
-                        canceller_cancel_raw(canceller, job)
+                        Native.cancel(raw_engine, job)
                         break
                     }
                     if done_tok.is_cancelled() {
                         break
                     }
                     if child_tok.is_cancelled() {
-                        canceller_cancel_raw(canceller, job)
+                        Native.cancel(raw_engine, job)
                         break
                     }
                     let _ = done_tok.wait_timeout(5_000_000u64)
@@ -1057,34 +941,21 @@ priv fn engine_run_cancellable(
         }
         defer std.tasks.Task.join_ok(move watcher)
         defer done.cancel()
-        engine_run_raw(raw_engine, samples, long_mode, strict, options, c_addr, job)?
+        engine_run_raw(raw_engine, samples, options, job)?
     }
 }
 
-/// Transcribes a single piece, forwarding `token` cancellation into `roar_cancel`.
-/// Run under `provide { std.tasks.PoolTasks }` so the watcher runs concurrently.
+/// Transcribes audio of any length, forwarding `token` cancellation into `roar_cancel`.
 pub fn Engine.transcribe_cancellable(
     mut e: Engine,
     samples: [f32],
     options: RunOptions,
     token: std.tasks.CancelToken,
 ) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
-    engine_run_cancellable(mut e, samples, false, false, options, token)?
+    engine_run_cancellable(mut e, samples, options, token)?
 }
 
-/// Transcribes audio of any length, forwarding `token` cancellation into `roar_cancel`.
-/// Run under `provide { std.tasks.PoolTasks }` so the watcher runs concurrently.
-pub fn Engine.transcribe_long_cancellable(
-    mut e: Engine,
-    samples: [f32],
-    strict: bool,
-    options: RunOptions,
-    token: std.tasks.CancelToken,
-) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
-    engine_run_cancellable(mut e, samples, true, strict, options, token)?
-}
-
-/// Transcribes a single piece using the current scope's `CancelToken` (works directly with `with_timeout`).
+/// Transcribes audio of any length using the current scope's `CancelToken` (works with `with_timeout`).
 pub fn Engine.transcribe_scoped(
     mut e: Engine,
     samples: [f32],
@@ -1092,27 +963,15 @@ pub fn Engine.transcribe_scoped(
 ) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
     scope {
         let tok = std.tasks.scope_token()
-        engine_run_cancellable(mut e, samples, false, false, options, tok)?
+        engine_run_cancellable(mut e, samples, options, tok)?
     }
 }
 
-/// Transcribes audio of any length using the current scope's `CancelToken` (works directly with `with_timeout`).
-pub fn Engine.transcribe_long_scoped(
-    mut e: Engine,
-    samples: [f32],
-    strict: bool,
-    options: RunOptions,
-) -> Transcript needs { Native, std.tasks.Tasks } fails { Error } {
-    scope {
-        let tok = std.tasks.scope_token()
-        engine_run_cancellable(mut e, samples, true, strict, options, tok)?
-    }
-}
-
-/// Frees the underlying C engine (`roar_engine_free`).
+/// Clears any hardware listener and frees the underlying C engine (`roar_unload`).
 pub fn Engine.close(move e: Engine) needs { Native } {
-    let Engine { guard, raw, .. } = move e
-    Native.engine_free(.Some(raw))
+    let Engine { guard, raw } = move e
+    Native.hardware_listener_set(raw, .None, .None)
+    Native.unload(.Some(raw))
     HandleGuard.close(move guard)
 }
 
@@ -1121,16 +980,6 @@ pub fn Engine.close(move e: Engine) needs { Native } {
 // ============================================================================
 
 /// Linear handle capturing log lines emitted by `libroar` via `roar_log_set`.
-///
-/// Bounds & safety:
-/// - Keeps at most `capacity` newest entries in an in-place ring buffer (default
-///   `DEFAULT_LOG_CAPACITY = 1024`), counting any evicted oldest entries in [[LogSink.dropped]].
-/// - `LogSink` passes an opaque 64-bit generation-tagged `std.hot` handle (not a raw pointer)
-///   as `user`. Closing a sink retires its slot without clearing `roar_log_set(NULL, NULL)`, so
-///   installing a second `LogSink` and closing the first never silences the second, while any
-///   callbacks carrying the retired handle observe `.Invalid` and return immediately with zero
-///   allocations and zero use-after-free.
-/// - Call [[clear_log]] explicitly if you want to clear the process-wide callback (`roar_log_set(NULL, NULL)`).
 pub struct LogSink {
     priv guard: HandleGuard,
     priv handle: u64,
@@ -1146,7 +995,7 @@ pub fn LogSink.install() -> LogSink needs { Native } fails { Error } {
 pub fn LogSink.install_with_capacity(max_entries: u64) -> LogSink needs { Native } fails { Error } {
     require_abi()?
     if max_entries == 0u64 {
-        fail Error.InvalidArg { detail: "log sink capacity must be at least 1" }
+        fail Error.InvalidUse { detail: "log sink capacity must be at least 1" }
     }
     let handle = match std.hot.try_box_new_shared_with_key<LogBuffer>(log_buffer_new(max_entries), LOG_BOX_KEY) {
         .Ok(h) => h,
@@ -1201,11 +1050,6 @@ pub fn LogSink.drain(s: LogSink) -> Vec<LogEntry> {
 }
 
 /// Retires this sink's generation-tagged handle and returns any remaining entries in chronological order.
-///
-/// Does not call `roar_log_set(NULL, NULL)`, so closing an earlier sink never silences a newer
-/// sink installed after it. Stale callbacks arriving for the retired handle observe `.Invalid`
-/// and return immediately with zero allocations. Call [[clear_log]] to clear the process-wide
-/// native log callback explicitly.
 pub fn LogSink.close(move s: LogSink) -> Vec<LogEntry> {
     let LogSink { guard, handle, .. } = move s
     let out: Vec<LogEntry> = []
@@ -1234,7 +1078,6 @@ pub fn LogSink.uninstall(move s: LogSink) {
 }
 
 /// Explicitly clears the process-wide native log callback (`roar_log_set(NULL, NULL)`).
-/// Note: affects all active sinks in the process.
 pub fn clear_log() needs { Native } {
     Native.log_set(.None, .None)
 }

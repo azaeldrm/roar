@@ -13,14 +13,14 @@ import (
 )
 
 type failHookTranscriber struct {
-	be     Backend
-	onCall func() (*Transcript, error)
+	rt     Route
+	onCall func() (*TranscribeResult, error)
 }
 
-func (f *failHookTranscriber) transcribe(_ context.Context, _ []float32, _ *RunOptions) (*Transcript, error) {
+func (f *failHookTranscriber) transcribe(_ context.Context, _ []float32, _ *TranscribeOptions) (*TranscribeResult, error) {
 	return f.onCall()
 }
-func (f *failHookTranscriber) backend() Backend          { return f.be }
+func (f *failHookTranscriber) route() Route              { return f.rt }
 func (f *failHookTranscriber) strictDefault() bool       { return false }
 func (f *failHookTranscriber) acceptsHintsDefault() bool { return true }
 func (f *failHookTranscriber) isClosed() bool            { return false }
@@ -51,13 +51,13 @@ func TestLiveLowLevelLifecycleAndNextAccept(t *testing.T) {
 	// Bad options rejected.
 	bad := opts
 	bad.MaxMs = 30001
-	if _, err := NewLive(&bad); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("NewLive(bad MaxMs) err = %v, want ErrInvalidArg", err)
+	if _, err := NewLive(&bad); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("NewLive(bad MaxMs) err = %v, want ErrInvalidUse", err)
 	}
 	bad = opts
 	bad.Hints = "a\x00b"
-	if _, err := NewLive(&bad); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("NewLive(NUL hints) err = %v, want ErrInvalidArg", err)
+	if _, err := NewLive(&bad); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("NewLive(NUL hints) err = %v, want ErrInvalidUse", err)
 	}
 
 	live, err := NewLive(nil)
@@ -88,7 +88,7 @@ func TestLiveLowLevelLifecycleAndNextAccept(t *testing.T) {
 		t.Fatalf("Audio error: %v", err)
 	}
 	guess := "Hello."
-	if err := live.Accept(&guess, "en", 100, BackendCPU); err != nil {
+	if err := live.Accept(&guess, "en", 100, RouteCPU); err != nil {
 		t.Fatalf("Accept guess error: %v", err)
 	}
 	upd, err := live.Text()
@@ -116,14 +116,14 @@ func TestLiveLowLevelLifecycleAndNextAccept(t *testing.T) {
 		t.Fatalf("expected final phrase job, got (%+v, %v, %v)", job, ok, err)
 	}
 	phrase := "Hello world."
-	if err := live.Accept(&phrase, "en", 120, BackendCPU); err != nil {
+	if err := live.Accept(&phrase, "en", 120, RouteCPU); err != nil {
 		t.Fatalf("Accept phrase error: %v", err)
 	}
 	if _, err := live.Finish(nil); err != nil {
 		t.Fatalf("Finish error: %v", err)
 	}
-	if _, err := live.Feed(loud); !errors.Is(err, ErrInvalidArg) {
-		t.Fatalf("Feed after Finish err = %v, want ErrInvalidArg", err)
+	if _, err := live.Feed(loud); !errors.Is(err, ErrInvalidUse) {
+		t.Fatalf("Feed after Finish err = %v, want ErrInvalidUse", err)
 	}
 	if _, ok, err := live.Next(); err != nil || ok {
 		t.Fatalf("Next at end = (%v, %v), want (false, nil)", ok, err)
@@ -157,7 +157,7 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 	zeros := make([]int16, sessionBlockSamples)
 
 	t.Run("committed_grows_and_equals_final", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendVulkan, acceptsHints: true, detectLng: "en"}
+		ft := &fakeTranscriber{rt: RouteGPU, acceptsHints: true, detectLng: "en"}
 		var mu sync.Mutex
 		var updates []LiveTranscript
 		var prevCommitted string
@@ -221,7 +221,7 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 	})
 
 	t.Run("silence_and_muted", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU, strict: true}
+		ft := &fakeTranscriber{rt: RouteCPU, strict: true}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{Live: true})
 		if err != nil {
 			t.Fatalf("startSession error: %v", err)
@@ -259,12 +259,12 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 		var failAll atomic.Bool
 		failAll.Store(true)
 		ft := &failHookTranscriber{
-			be: BackendCPU,
-			onCall: func() (*Transcript, error) {
+			rt: RouteCPU,
+			onCall: func() (*TranscribeResult, error) {
 				if failAll.Load() {
-					return nil, &Error{Status: StatusFailed, Op: "fake_transcribe", Detail: "injected failure"}
+					return nil, newError(ErrorInternal, "fake_transcribe", "injected failure", nil)
 				}
-				return &Transcript{Text: "ok", Language: "en"}, nil
+				return &TranscribeResult{Text: "ok", Language: "en"}, nil
 			},
 		}
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{Live: true})
@@ -277,13 +277,13 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			_ = s.Feed(quiet)
 		}
-		if _, err := s.Finish(context.Background()); !errors.Is(err, ErrFailed) {
-			t.Fatalf("Finish after phrase failure err = %v, want ErrFailed", err)
+		if _, err := s.Finish(context.Background()); !errors.Is(err, ErrInternal) {
+			t.Fatalf("Finish after phrase failure err = %v, want ErrInternal", err)
 		}
 	})
 
 	t.Run("cancel_during_step_stops_updates", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendVulkan, delay: 120 * time.Millisecond}
+		ft := &fakeTranscriber{rt: RouteGPU, delay: 120 * time.Millisecond}
 		var updates atomic.Int32
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{
 			Live: true,
@@ -310,7 +310,7 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 	})
 
 	t.Run("close_from_callback_no_deadlock_and_panic_recovered", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendVulkan}
+		ft := &fakeTranscriber{rt: RouteGPU}
 		var sess *Session
 		var err error
 		done := make(chan struct{})
@@ -349,7 +349,7 @@ func TestLiveSessionFakeTranscriber(t *testing.T) {
 	})
 
 	t.Run("live_off_ignores_on_transcript", func(t *testing.T) {
-		ft := &fakeTranscriber{be: BackendCPU}
+		ft := &fakeTranscriber{rt: RouteCPU}
 		var called atomic.Int32
 		s, err := startSessionWithTranscriber(context.Background(), ft, SessionOptions{
 			Live: false,
@@ -377,27 +377,21 @@ func TestLiveRealModelAndSession(t *testing.T) {
 	if envModel := os.Getenv("ROAR_LIVE_TEST_MODEL"); envModel != "" {
 		modelPath = envModel
 	}
-	eng, err := Open(EngineOptions{
+	eng, err := Load(Options{
 		ModelPath: modelPath,
-		Backend:   BackendCPU,
+		Route:     RouteCPU,
 		Threads:   4,
 	})
 	if err != nil {
-		t.Fatalf("Open error: %v", err)
+		t.Fatalf("Load error: %v", err)
 	}
 	defer eng.Close()
 
-	// 1. Low-level Live.Step with Canceller.
 	live, err := NewLive(nil)
 	if err != nil {
 		t.Fatalf("NewLive error: %v", err)
 	}
 	defer live.Close()
-	canc, err := NewCanceller()
-	if err != nil {
-		t.Fatalf("NewCanceller error: %v", err)
-	}
-	defer canc.Close()
 
 	pcm16 := float32ToPCM16(samples)
 	if _, err := live.Feed(pcm16); err != nil {
@@ -407,8 +401,8 @@ func TestLiveRealModelAndSession(t *testing.T) {
 		t.Fatalf("Live.Finish error: %v", err)
 	}
 	var lastUpd LiveUpdate
-	for job := int64(1); !lastUpd.Done; job++ {
-		lastUpd, err = live.Step(eng, canc, job)
+	for !lastUpd.Done {
+		lastUpd, err = live.Step(eng, NextJob())
 		if err != nil {
 			t.Fatalf("Live.Step error: %v", err)
 		}

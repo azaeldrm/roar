@@ -1,6 +1,6 @@
 # Roar Go Connector
 
-Version: `0.1.3` | License: MIT | C ABI: `2` | Go `1.24+` (cgo, standard library only)
+Version: `0.1.3` | License: MIT | C ABI: `1` | Go `1.24+` (cgo, standard library only)
 
 Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 
@@ -243,14 +243,14 @@ All low-level C ABI primitives stay exported under the high-level pipeline.
 
 ### ABI version and catalog
 
-`ABIVersion()` reports the loaded library's C ABI revision (must match `ExpectedABIVersion == 2`). `Models()` lists every built-in model in catalog order and `FindModel(id)` looks one up by ID.
+`ABIVersion()` reports the loaded library's C ABI revision (must match `ExpectedABIVersion == 1`). `Models()` lists every built-in model in catalog order and `FindModel(id)` looks one up by ID.
 
 | `ModelInfo` field | Meaning |
 |---|---|
 | `ID`, `Name`, `FileName` | Model ID (`"whisper"`, `"whisperSmall"`, `"nano"`, `"cohere2b"`, `"parakeetUltra"`, `"parakeet110m"`), display name, GGUF file name |
 | `Size`, `SHA256`, `URL` | Exact byte size, lowercase hex SHA-256, default HTTPS URL |
-| `GPU`, `GPUBackend` | GPU support flag and preferred GPU backend (`BackendVulkan`) |
-| `NPU`, `NPUDecoder` | Hexagon NPU support flag and decoder backend |
+| `GPU`, `Family`, `License`, `MemoryBytes` | GPU support flag, family, license, and memory estimate |
+| `NPU` | Hexagon NPU support flag |
 | `Hints` | Whether the model accepts prompt or phrase-boost hints |
 | `Strict` | Whether the model needs stricter speech detection (true for Cohere, false for Whisper and Parakeet) |
 
@@ -271,26 +271,25 @@ func inspectCatalog() (int, roar.ModelInfo, error) {
 
 `Open(opts EngineOptions)` loads a GGUF file directly. `OpenModel(model *StoredModel, opts ...EngineOptions)` loads a model from `ModelStore` (accepting 0 or 1 `EngineOptions` value) and carries `model.Strict` and `model.Hints` onto the `Engine` for `TranscribeFile` and `Session`.
 
-When `opts` is omitted in `OpenModel`, it defaults to `BackendAuto` and `ThreadsFor(nil, runtime.NumCPU())` (2 to 6). When one `EngineOptions` struct is passed to `OpenModel`, empty `ModelPath` defaults to `model.Path` and zero `Threads` defaults to `ThreadsFor(nil, runtime.NumCPU())`, while `Backend` uses the struct's value (zero value is `BackendCPU`; set `Backend: roar.BackendAuto` explicitly if you want auto selection).
+When `opts` is omitted in `OpenModel`, it defaults to `RouteAuto` and `Threads: 0` (engine picks).
 
 | `EngineOptions` field | Type | Default in `Open` | Default in `OpenModel` |
 |---|---|---|---|
 | `Model` | `*StoredModel` | `nil` (`Strict=false`, `AcceptsHints=true`) | Always set to `model` |
 | `ModelPath` | `string` | Required (or `Model.Path`) | `model.Path` when empty |
-| `Backend` | `Backend` | `BackendCPU` (zero value) | `BackendAuto` if `opts` omitted; else `opts[0].Backend` |
+| `Route` | `Route` | `RouteAuto` (zero value) | `RouteAuto` |
 | `Threads` | `int` | `0` (raised to `1` by native library; valid `1..8`) | `ThreadsFor(nil, runtime.NumCPU())` when `0` |
-| `DecoderBackend` | `Backend` | `BackendCPU` | `BackendCPU` (used with `BackendHexagon`) |
 | `DSPLibDir` | `string` | `""` | `""` (directory holding `libroar_dsp_skel_v*.so`) |
 | `PipelineCacheDir` | `string` | `""` | `""` (Vulkan pipeline cache dir; first load only) |
 | `LowPriority` | `bool` | `false` | `false` (low Vulkan GPU priority; first load only) |
 
-Backends: `BackendCPU` (zero value), `BackendGPU`, `BackendHexagon`, `BackendOpenCL` (deprecated; OpenCL was removed — loading fails with `ErrBackend`, use `BackendVulkan`), `BackendVulkan`, `BackendAuto` (tries Hexagon+GPU, Hexagon+CPU, GPU, then CPU). Inspect the loaded backends with `eng.Backend()` and `eng.DecoderBackend()`.
+Routes: `RouteAuto` (zero value), `RouteNPU`, `RouteGPU`, `RouteCPU`. Inspect the active route with `eng.Route()`.
 
 ```go
 func openRawEngine(modelPath string) (*roar.Engine, error) {
 	return roar.Open(roar.EngineOptions{
 		ModelPath: modelPath,
-		Backend:   roar.BackendAuto,
+		Route:     roar.RouteAuto,
 		Threads:   4,
 	})
 }
@@ -298,12 +297,12 @@ func openRawEngine(modelPath string) (*roar.Engine, error) {
 
 ### Run options, single-piece `Transcribe`, and timings
 
-`RunOptions` configures `Hints` (`", "`-separated, most important last), `Language` (short code such as `"en"`, empty auto-detects), and optional low-level `Canceller` + non-zero `Job`.
+`RunOptions` configures `Hints` (`", "`-separated, most important last), `Language` (short code such as `"en"`, empty auto-detects), and optional `Job` (0 allocates via `NextJob()`).
 
 `Transcript` holds `Text`, `Language`, `Detail`, and `Timings` (`MelMs`, `EncodeMs`, `DecodeMs`, `TotalMs`).
 
 - **`Transcript.Language`:** reports the detected language, or the language you passed in `RunOptions.Language` when the model used it, and is empty when neither.
-- **30 s single-piece limit:** `Engine.Transcribe` handles one piece up to `MaxPieceSamples` (30 s). Audio over 30 s is accepted with status `ok` but silently loses speech past the window; use `TranscribeLong` or `TranscribeFile` for longer audio.
+- **30 s single-piece limit:** `Engine.Transcribe` handles one piece up to `MaxPieceSamples` (30 s). Audio over 30 s is accepted with status `ok` but silently loses speech past the window; `Transcribe` handles audio of any length.
 
 ```go
 func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (*roar.Transcript, error) {
@@ -316,7 +315,7 @@ func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (
 
 ### Long form, `Split`, and `strict`
 
-`Engine.TranscribeLong(ctx, samples, strict, opts)` splits recordings of any length at pauses (up to 30 s per piece), carries the detected language from the first piece, and merges pieces with `MergeTexts`. `Split(samples, strict)` exposes the offline splitter directly (`[]SplitPiece`).
+`Engine.Transcribe(ctx, samples, opts)` splits recordings of any length at pauses (up to 30 s per piece), carries the detected language from the first piece, and merges pieces with `MergeTexts`. `Split(samples, strict)` exposes the offline splitter directly (`[]SplitPiece`).
 
 - **`strict`:** enables stricter speech detection that requires a continuous voiced stretch, preventing models that make up words on silence (such as Cohere models) from hallucinating. Match the model's `ModelInfo.Strict` flag (`false` for Whisper and Parakeet, `true` for Cohere).
 - **Short and empty `Split` behavior:** `Split` returns no pieces for empty audio and pads any piece shorter than `MinPieceSamples` (1.1 s) with trailing zeros, so `len(sp.Audio)` can be longer than `sp.Piece.End - sp.Piece.Start`.
@@ -327,7 +326,7 @@ func splitAndTranscribe(ctx context.Context, eng *roar.Engine, samples []float32
 	if err != nil {
 		return nil, nil, err
 	}
-	tr, err := eng.TranscribeLong(ctx, samples, strict, nil)
+	tr, err := eng.Transcribe(ctx, samples, nil)
 	return tr, pieces, err
 }
 ```
@@ -390,12 +389,7 @@ func manualChunking(ctx context.Context, eng *roar.Engine, blocks [][]int16, str
 		if err != nil {
 			return "", err
 		}
-		var tr *roar.Transcript
-		if len(pcm) > roar.MaxPieceSamples {
-			tr, err = eng.TranscribeLong(ctx, pcm, strict, nil)
-		} else {
-			tr, err = eng.Transcribe(ctx, pcm, nil)
-		}
+		tr, err := eng.Transcribe(ctx, pcm, nil)
 		if err != nil {
 			return "", err
 		}
@@ -434,30 +428,9 @@ func wavRoundTrip(inBytes []byte) ([]byte, error) {
 }
 ```
 
-### Canceller
+### Manual job cancellation
 
-For manual cancellation outside `context.Context`, create a `Canceller` and pass a distinct non-zero `int64` `Job` in `RunOptions`. **Only the last cancelled job number is remembered** by the native canceller, so never reuse job numbers across overlapping jobs.
-
-```go
-func manualCancel(eng *roar.Engine, samples []float32) error {
-	canc, err := roar.NewCanceller()
-	if err != nil {
-		return err
-	}
-	defer canc.Close()
-
-	const jobID int64 = 1
-	go func() {
-		_ = canc.Cancel(jobID)
-	}()
-
-	_, err = eng.TranscribeLong(context.Background(), samples, false, &roar.RunOptions{
-		Canceller: canc,
-		Job:       jobID,
-	})
-	return err
-}
-```
+Call `eng.Cancel(job)` with a job ID from `roar.NextJob()` (or `roar.CurrentJob` / `0` to cancel the active job).
 
 ### Errors
 
@@ -469,11 +442,11 @@ Match sentinel errors with `errors.Is`, and inspect structured native details wi
 | `ErrOOM` | Native out-of-memory error |
 | `ErrLoad` | Model file missing, unreadable, or not a usable GGUF |
 | `ErrBackend` | Requested backend is unavailable in this build or on this machine |
-| `ErrCancelled` | Cancelled by `context.Context`, `Canceller.Cancel(job)`, or `Session.Cancel()`; also unwraps `ctx.Err()` |
+| `ErrCancelled` | Cancelled by `context.Context`, or `Session.Cancel()`; also unwraps `ctx.Err()` |
 | `ErrFailed` | Native transcription error (see `(*roar.Error).Detail`) |
 | `ErrFormat` | Invalid or unsupported WAV input |
-| `ErrClosed` | Handle (`Engine`, `Chunker`, `Canceller`, or `Session`) already closed or finished |
-| `ErrABIMismatch` | Loaded `libroar` ABI version does not equal `ExpectedABIVersion` (2) |
+| `ErrClosed` | Handle (`Engine`, `Chunker`, or `Session`) already closed or finished |
+| `ErrABIMismatch` | Loaded `libroar` ABI version does not equal `ExpectedABIVersion` (1) |
 | `ErrMuted` | `Session` detected 1 s of exact zeros from the start (dead microphone) |
 | `ErrNoSpeech` | `Session.Finish` heard no speech |
 | `ErrConnection` | `ModelStore` network, TLS, stall timeout, or truncated transfer error |
@@ -498,7 +471,7 @@ func configureLogging() {
 
 ### Library lookup
 
-The module bundles `roar.h` (ABI 2), so no extra include path is needed. By default it links with `-lroar`:
+The module bundles `roar.h` (ABI 1), so no extra include path is needed. By default it links with `-lroar`:
 
 - **Linux:** set `LIBRARY_PATH` (or `CGO_LDFLAGS="-L/path/to/lib"`) when building, and `LD_LIBRARY_PATH` (or `-Wl,-rpath,/path/to/lib`) when running.
 - **macOS:** set `LIBRARY_PATH` (or `CGO_LDFLAGS="-L/path/to/lib"`) when building, and `DYLD_LIBRARY_PATH` (or rpath) when running.
@@ -510,15 +483,15 @@ The module bundles `roar.h` (ABI 2), so no extra include path is needed. By defa
 
 ### Threading and cancellation
 
-- **One run at a time per `Engine`:** `Transcribe`, `TranscribeLong`, and `TranscribeFile` are serialized by a context-aware mutex, so multiple goroutines may safely share one `*Engine`.
+- **One run at a time per `Engine`:** `Transcribe` and `TranscribeFile` are serialized by a context-aware mutex, so multiple goroutines may safely share one `*Engine`.
 - **Context cancellation:** a done `ctx` never enters C; lock waits respect `ctx`; active calls use a private canceller watched by a goroutine that is stopped and joined before freeing. Cancelled calls match both `errors.Is(err, roar.ErrCancelled)` and `errors.Is(err, ctx.Err())`.
 - **Cancellation latency:** native cancellation is polled between encoder and decoder steps, not inside the encoder. Cancelling early in a piece on CPU usually takes 2 to 3 s (up to about 6 s on a busy machine), and milliseconds while decoding.
-- **Closing:** `Engine.Close()` and `Canceller.Close()` wait for active runs, free native memory, and are idempotent. While `Canceller.Close()` is waiting on an active run, `Canceller.Cancel(job int64)` remains non-blocking so the run can still be cancelled. `Session.Close()` cancels an unfinished session and waits for its worker to exit.
+- **Closing:** `Engine.Close()` waits for active runs, free native memory, and are idempotent. `Session.Close()` cancels an unfinished session and waits for its worker to exit.
 
 ### Limits and known behavior
 
 - Audio must be 16 kHz mono (`SampleRate = 16000`).
-- `Transcribe` silently loses speech past 30 s with status `ok`; use `TranscribeLong` or `TranscribeFile` for longer audio.
+- `Transcribe` silently loses speech past 30 s with status `ok`; `Transcribe` handles audio of any length.
 - `Split` returns no pieces for empty audio and pads pieces under 1.1 s (`MinPieceSamples`) with zeros, so a piece's audio can be longer than `end - start`.
 - `EngineOptions.Threads == 0` is raised to `1` by the native library.
 - `Session` keeps the recording's full `int16` PCM in memory until `Finish` or `Close` (~115 MB per hour).

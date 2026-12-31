@@ -40,7 +40,7 @@ static SET_LOCK: Mutex<()> = Mutex::new(());
 static HANDLER: RwLock<Option<LogCallback>> = RwLock::new(None);
 
 unsafe extern "C" fn log_trampoline(
-    level: roar_sys::roar_log_level,
+    level: i32,
     line: *const c_char,
     _user: *mut c_void,
 ) {
