@@ -1,445 +1,346 @@
-//! JNI bindings for `SpeechCpu`, `SpeechVulkan`, and `SpeechHexagon`.
-//!
-//! Each class owns its own process-lifetime (leaked via `Box::leak` / `OnceLock`) state and
-//! canceller so process teardown never destroys a mutex or global handle while a worker exits.
+//! Per-instance JNI bindings for `dev.azaeldrm.roar.Core` (Draft 6 engine contract).
 
-use std::ffi::CStr;
-use std::mem::{align_of, size_of};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::mem::size_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::engine::{
-    roar_cancel, roar_canceller_create, roar_engine_free, roar_engine_load,
-    roar_engine_params_init_sized, roar_result_detail, roar_result_free, roar_result_language,
-    roar_result_text, roar_result_timings, roar_run_params_init, roar_transcribe,
+    roar_cancel, roar_engine_route, roar_hardware_listener_set, roar_is_hardware_yielded,
+    roar_is_supported, roar_load, roar_options_init, roar_result_free, roar_result_init,
+    roar_resume, roar_transcribe, roar_transcribe_params_init, roar_unload, roar_verify_model,
+    roar_yield, RoarEngine,
 };
-use crate::roar_status_name;
+use crate::log::roar_log_set;
 use crate::types::{
-    RoarCanceller, RoarEngine, RoarEngineParams, RoarResultHandle, RoarRunParams,
-    ROAR_BACKEND_CPU, ROAR_BACKEND_HEXAGON, ROAR_BACKEND_VULKAN, ROAR_ERR_OOM, ROAR_OK,
+    RoarHardwareEvent, RoarOptions, RoarResult, RoarTranscribeParams, ROAR_ERR_INTERNAL,
+    ROAR_ERR_INVALID_USE, ROAR_OK,
 };
+use crate::{roar_abi_version, roar_last_error, roar_next_job};
 
 use super::sys::{
-    jboolean, jbyteArray, jdouble, jint, jintArray, jlong, jobject, jstring, table, throw_iae,
-    JNIEnv, JNI_FALSE, JNI_TRUE,
+    exception_check, exception_clear, jboolean, jdouble, jdoubleArray, jfloat, jfloatArray, jint,
+    jintArray, jlong, jlongArray, jmethodID, jobject, jobjectArray, jstring, jvalue, table,
+    JNIEnv, JNI_ABORT, JNI_FALSE,
 };
-use super::{cstr_to_java_bytes, cstring_from_bytes, jni_guard, read_bytes, UtfCharsGuard};
+use super::{
+    clear_string_array_0, cstring_from_bytes, get_env_for_thread, install_default_logger,
+    jni_guard, set_string_array_0, to_jbool, UtfCharsGuard,
+};
 
-struct LastState {
-    status: String,
-    lang: String,
-    last_oom: bool,
-    last_enc_us: i64,
-    last_dec_us: i64,
+struct GlobalCallback {
+    obj: jobject,
+    method: jmethodID,
 }
 
-impl Default for LastState {
-    fn default() -> Self {
-        Self {
-            status: "ok".to_string(),
-            lang: String::new(),
-            last_oom: false,
-            last_enc_us: 0,
-            last_dec_us: 0,
+unsafe impl Send for GlobalCallback {}
+unsafe impl Sync for GlobalCallback {}
+
+impl Drop for GlobalCallback {
+    fn drop(&mut self) {
+        if self.obj.is_null() {
+            return;
+        }
+        unsafe {
+            if let Some(env) = get_env_for_thread() {
+                (table(env).DeleteGlobalRef)(env, self.obj);
+            }
         }
     }
 }
 
-struct BackendJniState {
-    canceller: *mut RoarCanceller,
-    last: Mutex<LastState>,
+fn logger_slot() -> &'static RwLock<Option<Arc<GlobalCallback>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<GlobalCallback>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
 }
 
-// `RoarCanceller` wraps `roar_core::Canceller`, which is thread-safe for concurrent cancel/check.
-unsafe impl Send for BackendJniState {}
-unsafe impl Sync for BackendJniState {}
+fn hw_listeners() -> &'static Mutex<HashMap<usize, Arc<GlobalCallback>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<GlobalCallback>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-impl BackendJniState {
-    fn new_leaked() -> &'static Self {
-        let canceller = unsafe { roar_canceller_create() };
-        Box::leak(Box::new(Self {
-            canceller,
-            last: Mutex::new(LastState::default()),
-        }))
+unsafe fn resolve_callback(
+    env: JNIEnv,
+    listener: jobject,
+    method_name: &CStr,
+    sig: &CStr,
+) -> Option<GlobalCallback> {
+    if listener.is_null() {
+        return None;
     }
-
-    fn lock_last(&self) -> std::sync::MutexGuard<'_, LastState> {
-        self.last.lock().unwrap_or_else(|p| p.into_inner())
+    unsafe {
+        let t = table(env);
+        let cls = (t.GetObjectClass)(env, listener);
+        if cls.is_null() || exception_check(env) {
+            exception_clear(env);
+            return None;
+        }
+        let mid = (t.GetMethodID)(env, cls, method_name.as_ptr(), sig.as_ptr());
+        (t.DeleteLocalRef)(env, cls);
+        if mid.is_null() || exception_check(env) {
+            exception_clear(env);
+            return None;
+        }
+        let gref = (t.NewGlobalRef)(env, listener);
+        if gref.is_null() {
+            return None;
+        }
+        Some(GlobalCallback {
+            obj: gref,
+            method: mid,
+        })
     }
 }
 
-fn cpu_state() -> &'static BackendJniState {
-    static STATE: OnceLock<&'static BackendJniState> = OnceLock::new();
-    STATE.get_or_init(BackendJniState::new_leaked)
+unsafe extern "C" fn jni_log_trampoline(level: i32, line: *const c_char, _user: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let cb = {
+            let guard = logger_slot().read().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(Arc::clone)
+        };
+        let Some(cb) = cb else {
+            return;
+        };
+        unsafe {
+            let Some(env) = get_env_for_thread() else {
+                return;
+            };
+            let t = table(env);
+            let msg = if line.is_null() { c"".as_ptr() } else { line };
+            let jmsg = (t.NewStringUTF)(env, msg);
+            if jmsg.is_null() || exception_check(env) {
+                exception_clear(env);
+                return;
+            }
+            let args = [jvalue::int(level), jvalue::obj(jmsg)];
+            (t.CallVoidMethodA)(env, cb.obj, cb.method, args.as_ptr());
+            (t.DeleteLocalRef)(env, jmsg);
+            exception_clear(env);
+        }
+    }));
 }
 
-fn vulkan_state() -> &'static BackendJniState {
-    static STATE: OnceLock<&'static BackendJniState> = OnceLock::new();
-    STATE.get_or_init(BackendJniState::new_leaked)
+unsafe extern "C" fn jni_hardware_event_trampoline(
+    event: *const RoarHardwareEvent,
+    user: *mut c_void,
+) {
+    if event.is_null() || user.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let cb = &*(user as *const GlobalCallback);
+        let Some(env) = get_env_for_thread() else {
+            return;
+        };
+        let ev = &*event;
+        let t = table(env);
+        let args = [
+            jvalue::int(ev.event_type),
+            jvalue::int(ev.route),
+            jvalue::int(ev.reason),
+            jvalue::long(ev.job),
+            jvalue::double(ev.waited_ms),
+        ];
+        (t.CallVoidMethodA)(env, cb.obj, cb.method, args.as_ptr());
+        exception_clear(env);
+    }));
 }
 
-fn hexagon_state() -> &'static BackendJniState {
-    static STATE: OnceLock<&'static BackendJniState> = OnceLock::new();
-    STATE.get_or_init(BackendJniState::new_leaked)
+struct TranscribeCallbackCtx {
+    env: JNIEnv,
+    obj: jobject,
+    method: jmethodID,
+    threw: bool,
 }
 
-struct ResultGuard(*mut RoarResultHandle);
+unsafe extern "C" fn jni_transcribe_trampoline(
+    committed: *const c_char,
+    partial: *const c_char,
+    user: *mut c_void,
+) -> i32 {
+    if user.is_null() {
+        return 1;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let ctx = &mut *(user as *mut TranscribeCallbackCtx);
+        if ctx.threw {
+            return 0;
+        }
+        let t = table(ctx.env);
+        let c_ptr = if committed.is_null() {
+            c"".as_ptr()
+        } else {
+            committed
+        };
+        let p_ptr = if partial.is_null() {
+            c"".as_ptr()
+        } else {
+            partial
+        };
+        let jc = (t.NewStringUTF)(ctx.env, c_ptr);
+        if jc.is_null() || exception_check(ctx.env) {
+            ctx.threw = true;
+            return 0;
+        }
+        let jp = (t.NewStringUTF)(ctx.env, p_ptr);
+        if jp.is_null() || exception_check(ctx.env) {
+            (t.DeleteLocalRef)(ctx.env, jc);
+            ctx.threw = true;
+            return 0;
+        }
+        let args = [jvalue::obj(jc), jvalue::obj(jp)];
+        let cont = (t.CallBooleanMethodA)(ctx.env, ctx.obj, ctx.method, args.as_ptr());
+        (t.DeleteLocalRef)(ctx.env, jc);
+        (t.DeleteLocalRef)(ctx.env, jp);
+        if exception_check(ctx.env) {
+            ctx.threw = true;
+            return 0;
+        }
+        if cont != JNI_FALSE {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn last_error_str() -> String {
+    unsafe {
+        let p = roar_last_error();
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+unsafe fn set_opt_string_slot(env: JNIEnv, arr: jobjectArray, index: i32, s: *const c_char) {
+    if arr.is_null() || s.is_null() {
+        return;
+    }
+    unsafe {
+        let t = table(env);
+        let js = (t.NewStringUTF)(env, s);
+        if !js.is_null() {
+            (t.SetObjectArrayElement)(env, arr, index, js);
+            (t.DeleteLocalRef)(env, js);
+        }
+    }
+}
+
+unsafe fn set_str_slot(env: JNIEnv, arr: jobjectArray, index: i32, s: &str) {
+    let c = cstring_from_bytes(s.as_bytes());
+    unsafe {
+        set_opt_string_slot(env, arr, index, c.as_ptr());
+    }
+}
+
+struct FloatArrayElementsGuard {
+    env: JNIEnv,
+    arr: jfloatArray,
+    raw: *mut jfloat,
+}
+
+impl Drop for FloatArrayElementsGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (table(self.env).ReleaseFloatArrayElements)(
+                    self.env, self.arr, self.raw, JNI_ABORT,
+                );
+            }
+        }
+    }
+}
+
+struct ResultGuard(RoarResult);
 
 impl Drop for ResultGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                roar_result_free(self.0);
-            }
+        unsafe {
+            roar_result_free(&mut self.0);
         }
     }
 }
 
-unsafe fn load_engine(
+/* ---- 16 per-instance JNI methods on dev.azaeldrm.roar.Core ---- */
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeAbiVersion(
     env: JNIEnv,
-    state: &'static BackendJniState,
-    file: jstring,
-    threads: jint,
-    backend: i32,
-    decoder_backend: i32,
+    _thiz: jobject,
+) -> jint {
+    unsafe { jni_guard(env, 0, || roar_abi_version()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeNextJob(
+    env: JNIEnv,
+    _thiz: jobject,
+) -> jlong {
+    unsafe { jni_guard(env, 1, || roar_next_job()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeVerifyModel(
+    env: JNIEnv,
+    _thiz: jobject,
+    path: jstring,
+    out_error: jobjectArray,
+) -> jint {
+    unsafe {
+        jni_guard(env, ROAR_ERR_INTERNAL, || {
+            clear_string_array_0(env, out_error);
+            if path.is_null() {
+                set_string_array_0(env, out_error, "model path is null");
+                return ROAR_ERR_INVALID_USE;
+            }
+            let Some(pg) = UtfCharsGuard::get(env, path) else {
+                set_string_array_0(env, out_error, "failed to read model path");
+                return ROAR_ERR_INVALID_USE;
+            };
+            let st = roar_verify_model(pg.as_ptr());
+            drop(pg);
+            if st != ROAR_OK {
+                let msg = last_error_str();
+                set_string_array_0(env, out_error, &msg);
+            }
+            st
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeIsSupported(
+    env: JNIEnv,
+    _thiz: jobject,
+    route: jint,
     dsp_lib_dir: jstring,
-    pipeline_cache_dir: jstring,
-    low_priority: jboolean,
-) -> jlong {
-    unsafe {
-        if file.is_null() {
-            throw_iae(env, c"null model path");
-            return 0;
-        }
-        let Some(path_guard) = UtfCharsGuard::get(env, file) else {
-            state.lock_last().last_oom = true;
-            return 0;
-        };
-        let dsp_guard = if !dsp_lib_dir.is_null() {
-            match UtfCharsGuard::get(env, dsp_lib_dir) {
-                Some(g) => Some(g),
-                None => {
-                    state.lock_last().last_oom = true;
-                    return 0;
-                }
-            }
-        } else {
-            None
-        };
-        let cache_guard = if !pipeline_cache_dir.is_null() {
-            match UtfCharsGuard::get(env, pipeline_cache_dir) {
-                Some(g) => Some(g),
-                None => {
-                    state.lock_last().last_oom = true;
-                    return 0;
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut params = RoarEngineParams::default();
-        roar_engine_params_init_sized(&mut params, size_of::<RoarEngineParams>());
-        params.model_path = path_guard.as_ptr();
-        params.backend = backend;
-        params.threads = threads;
-        params.decoder_backend = decoder_backend;
-        params.dsp_lib_dir = dsp_guard
-            .as_ref()
-            .filter(|g| !g.is_empty())
-            .map_or(ptr::null(), UtfCharsGuard::as_ptr);
-        params.pipeline_cache_dir = cache_guard
-            .as_ref()
-            .filter(|g| !g.is_empty())
-            .map_or(ptr::null(), UtfCharsGuard::as_ptr);
-        params.low_priority = i32::from(low_priority != 0);
-
-        let mut engine: *mut RoarEngine = ptr::null_mut();
-        let mut detail: *const std::ffi::c_char = ptr::null();
-        let st = roar_engine_load(&params, &mut engine, &mut detail);
-        drop((cache_guard, dsp_guard, path_guard));
-
-        let status_ptr = if !detail.is_null() && *detail != 0 {
-            detail
-        } else {
-            roar_status_name(st)
-        };
-        let status_str = CStr::from_ptr(status_ptr).to_string_lossy().into_owned();
-        {
-            let mut last = state.lock_last();
-            last.last_oom = st == ROAR_ERR_OOM;
-            last.status = status_str;
-        }
-        if st != ROAR_OK || engine.is_null() {
-            return 0;
-        }
-        engine as usize as jlong
-    }
-}
-
-unsafe fn transcribe_common(
-    env: JNIEnv,
-    state: &'static BackendJniState,
-    handle: jlong,
-    pcm: jobject,
-    count: jint,
-    hints: jbyteArray,
-    language: jstring,
-    job: jlong,
-) -> jbyteArray {
-    unsafe {
-        if handle == 0 {
-            throw_iae(env, c"null engine handle");
-            return ptr::null_mut();
-        }
-        if pcm.is_null() {
-            throw_iae(env, c"null pcm buffer");
-            return ptr::null_mut();
-        }
-        let t = table(env);
-        let cap = (t.GetDirectBufferCapacity)(env, pcm);
-        let addr = (t.GetDirectBufferAddress)(env, pcm);
-        if cap < 0 || addr.is_null() {
-            throw_iae(env, c"pcm must be a direct FloatBuffer");
-            return ptr::null_mut();
-        }
-        if !(addr as usize).is_multiple_of(align_of::<f32>()) {
-            throw_iae(env, c"unaligned pcm buffer");
-            return ptr::null_mut();
-        }
-        if count < 1 || i64::from(count) > cap {
-            throw_iae(env, c"pcm count out of bounds");
-            return ptr::null_mut();
-        }
-
-        let hints_c = if !hints.is_null() {
-            let mut hints_b = Vec::new();
-            if !read_bytes(env, hints, &mut hints_b) {
-                return ptr::null_mut();
-            }
-            Some(cstring_from_bytes(&hints_b))
-        } else {
-            None
-        };
-        let lang_c = if !language.is_null() {
-            let Some(guard) = UtfCharsGuard::get(env, language) else {
-                return ptr::null_mut();
-            };
-            Some(cstring_from_bytes(guard.to_bytes()))
-        } else {
-            None
-        };
-
-        let mut params = RoarRunParams::default();
-        roar_run_params_init(&mut params);
-        params.hints = hints_c
-            .as_ref()
-            .filter(|c| !c.is_empty())
-            .map_or(ptr::null(), |c| c.as_ptr());
-        params.language = lang_c
-            .as_ref()
-            .filter(|c| !c.is_empty())
-            .map_or(ptr::null(), |c| c.as_ptr());
-        params.canceller = state.canceller;
-        params.job = job;
-
-        let engine = handle as usize as *mut RoarEngine;
-        let mut res: *mut RoarResultHandle = ptr::null_mut();
-        let st = roar_transcribe(engine, addr.cast::<f32>(), count as usize, &params, &mut res);
-
-        if !res.is_null() {
-            let guard = ResultGuard(res);
-            let tm = roar_result_timings(guard.0);
-            let detail = roar_result_detail(guard.0);
-            let status_ptr = if !detail.is_null() && *detail != 0 {
-                detail
-            } else {
-                roar_status_name(st)
-            };
-            let status_str = CStr::from_ptr(status_ptr).to_string_lossy().into_owned();
-            let lang = roar_result_language(guard.0);
-            let lang_str = if !lang.is_null() && *lang != 0 {
-                CStr::from_ptr(lang).to_string_lossy().into_owned()
-            } else {
-                String::new()
-            };
-            {
-                let mut last = state.lock_last();
-                last.last_enc_us = (tm.encode_ms * 1000.0) as i64;
-                last.last_dec_us = (tm.decode_ms * 1000.0) as i64;
-                last.status = status_str;
-                last.lang = lang_str;
-            }
-            let text = roar_result_text(guard.0);
-            return cstr_to_java_bytes(env, text);
-        }
-
-        {
-            let mut last = state.lock_last();
-            last.last_enc_us = 0;
-            last.last_dec_us = 0;
-            last.status = CStr::from_ptr(roar_status_name(st))
-                .to_string_lossy()
-                .into_owned();
-            last.lang.clear();
-        }
-        ptr::null_mut()
-    }
-}
-
-unsafe fn out_of_memory(state: &'static BackendJniState) -> jboolean {
-    if state.lock_last().last_oom {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
-}
-
-unsafe fn free_engine(handle: jlong) {
-    unsafe {
-        roar_engine_free(handle as usize as *mut RoarEngine);
-    }
-}
-
-unsafe fn abort_job(state: &'static BackendJniState, job: jlong) {
-    unsafe {
-        roar_cancel(state.canceller, job);
-    }
-}
-
-unsafe fn last_status(env: JNIEnv, state: &'static BackendJniState) -> jstring {
-    let copy = state.lock_last().status.clone();
-    let c = cstring_from_bytes(copy.as_bytes());
-    unsafe { (table(env).NewStringUTF)(env, c.as_ptr()) }
-}
-
-unsafe fn last_detected_language(env: JNIEnv, state: &'static BackendJniState) -> jstring {
-    let copy = state.lock_last().lang.clone();
-    if copy.is_empty() {
-        return ptr::null_mut();
-    }
-    let c = cstring_from_bytes(copy.as_bytes());
-    unsafe { (table(env).NewStringUTF)(env, c.as_ptr()) }
-}
-
-unsafe fn last_enc_ms(state: &'static BackendJniState) -> jdouble {
-    state.lock_last().last_enc_us as f64 / 1000.0
-}
-
-unsafe fn last_dec_ms(state: &'static BackendJniState) -> jdouble {
-    state.lock_last().last_dec_us as f64 / 1000.0
-}
-
-/* ---- SpeechCpu (9) ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeLoad(
-    env: JNIEnv,
-    _thiz: jobject,
-    file: jstring,
-    threads: jint,
-) -> jlong {
-    unsafe {
-        jni_guard(env, 0, || {
-            load_engine(
-                env,
-                cpu_state(),
-                file,
-                threads,
-                ROAR_BACKEND_CPU,
-                ROAR_BACKEND_CPU,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                JNI_FALSE,
-            )
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeOutOfMemory(
-    env: JNIEnv,
-    _thiz: jobject,
 ) -> jboolean {
-    unsafe { jni_guard(env, JNI_FALSE, || out_of_memory(cpu_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeFree(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
-) {
     unsafe {
-        jni_guard(env, (), || free_engine(handle));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeTranscribe(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
-    pcm: jobject,
-    count: jint,
-    hints: jbyteArray,
-    language: jstring,
-    job: jlong,
-) -> jbyteArray {
-    unsafe {
-        jni_guard(env, ptr::null_mut(), || {
-            transcribe_common(env, cpu_state(), handle, pcm, count, hints, language, job)
+        jni_guard(env, JNI_FALSE, || {
+            let dsp_guard = if !dsp_lib_dir.is_null() {
+                UtfCharsGuard::get(env, dsp_lib_dir)
+            } else {
+                None
+            };
+            let dsp_ptr = dsp_guard
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map_or(ptr::null(), UtfCharsGuard::as_ptr);
+            let ok = roar_is_supported(route, dsp_ptr) != 0;
+            drop(dsp_guard);
+            to_jbool(ok)
         })
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeLastDetectedLanguage(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_detected_language(env, cpu_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeLastEncMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_enc_ms(cpu_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_nativeLastDecMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_dec_ms(cpu_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_abort(
-    env: JNIEnv,
-    _thiz: jobject,
-    job: jlong,
-) {
-    unsafe {
-        jni_guard(env, (), || abort_job(cpu_state(), job));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechCpu_lastStatus(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_status(env, cpu_state())) }
-}
-
-/* ---- SpeechVulkan (10) ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeProbeGpu(
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeProbeGpu(
     env: JNIEnv,
     _thiz: jobject,
 ) -> jintArray {
@@ -466,238 +367,480 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeProbeGpu
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeLoad(
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeSetLogger(
     env: JNIEnv,
     _thiz: jobject,
-    file: jstring,
-    threads: jint,
-    pipeline_cache_dir: jstring,
-    low_priority: jboolean,
-) -> jlong {
-    unsafe {
-        jni_guard(env, 0, || {
-            load_engine(
-                env,
-                vulkan_state(),
-                file,
-                threads,
-                ROAR_BACKEND_VULKAN,
-                ROAR_BACKEND_CPU,
-                ptr::null_mut(),
-                pipeline_cache_dir,
-                low_priority,
-            )
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeOutOfMemory(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jboolean {
-    unsafe { jni_guard(env, JNI_FALSE, || out_of_memory(vulkan_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeFree(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
+    listener: jobject,
 ) {
     unsafe {
-        jni_guard(env, (), || free_engine(handle));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeTranscribe(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
-    pcm: jobject,
-    count: jint,
-    hints: jbyteArray,
-    language: jstring,
-    job: jlong,
-) -> jbyteArray {
-    unsafe {
-        jni_guard(env, ptr::null_mut(), || {
-            transcribe_common(
-                env,
-                vulkan_state(),
-                handle,
-                pcm,
-                count,
-                hints,
-                language,
-                job,
-            )
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastDetectedLanguage(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_detected_language(env, vulkan_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastEncMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_enc_ms(vulkan_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastDecMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_dec_ms(vulkan_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_abort(
-    env: JNIEnv,
-    _thiz: jobject,
-    job: jlong,
-) {
-    unsafe {
-        jni_guard(env, (), || abort_job(vulkan_state(), job));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechVulkan_lastStatus(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_status(env, vulkan_state())) }
-}
-
-/* ---- SpeechHexagon (9) ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeLoad(
-    env: JNIEnv,
-    _thiz: jobject,
-    file: jstring,
-    threads: jint,
-    gpu_decoder: jboolean,
-    dsp_lib_dir: jstring,
-) -> jlong {
-    unsafe {
-        jni_guard(env, 0, || {
-            let decoder_backend = if gpu_decoder != 0 {
-                ROAR_BACKEND_VULKAN
-            } else {
-                ROAR_BACKEND_CPU
+        jni_guard(env, (), || {
+            if listener.is_null() {
+                install_default_logger();
+                let mut slot = logger_slot().write().unwrap_or_else(|p| p.into_inner());
+                *slot = None;
+                return;
+            }
+            let Some(cb) = resolve_callback(env, listener, c"onLog", c"(ILjava/lang/String;)V")
+            else {
+                return;
             };
-            load_engine(
-                env,
-                hexagon_state(),
-                file,
-                threads,
-                ROAR_BACKEND_HEXAGON,
-                decoder_backend,
-                dsp_lib_dir,
-                ptr::null_mut(),
-                JNI_FALSE,
-            )
+            {
+                let mut slot = logger_slot().write().unwrap_or_else(|p| p.into_inner());
+                *slot = Some(Arc::new(cb));
+            }
+            roar_log_set(Some(jni_log_trampoline), ptr::null_mut());
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineLoad(
+    env: JNIEnv,
+    _thiz: jobject,
+    model_path: jstring,
+    route: jint,
+    threads: jint,
+    low_priority: jboolean,
+    npu_wait_ms: jint,
+    dsp_lib_dir: jstring,
+    pipeline_cache_dir: jstring,
+    strict: jint,
+    disable_vulkan: jboolean,
+    out_status: jintArray,
+    out_error: jobjectArray,
+) -> jlong {
+    unsafe {
+        jni_guard(env, 0, || {
+            clear_string_array_0(env, out_error);
+            let write_status = |st: i32| {
+                if !out_status.is_null() && (table(env).GetArrayLength)(env, out_status) >= 1 {
+                    let s: jint = st;
+                    (table(env).SetIntArrayRegion)(env, out_status, 0, 1, &s);
+                }
+            };
+            if model_path.is_null() {
+                write_status(ROAR_ERR_INVALID_USE);
+                set_string_array_0(env, out_error, "model path is null");
+                return 0;
+            }
+            let Some(path_guard) = UtfCharsGuard::get(env, model_path) else {
+                write_status(ROAR_ERR_INVALID_USE);
+                set_string_array_0(env, out_error, "failed to read model path");
+                return 0;
+            };
+            let dsp_guard = if !dsp_lib_dir.is_null() {
+                UtfCharsGuard::get(env, dsp_lib_dir)
+            } else {
+                None
+            };
+            let cache_guard = if !pipeline_cache_dir.is_null() {
+                UtfCharsGuard::get(env, pipeline_cache_dir)
+            } else {
+                None
+            };
+
+            let mut opts = RoarOptions::default();
+            roar_options_init(&mut opts, size_of::<RoarOptions>());
+            opts.model_path = path_guard.as_ptr();
+            opts.route = route;
+            opts.threads = threads;
+            opts.low_priority = i32::from(low_priority != JNI_FALSE);
+            opts.npu_wait_ms = npu_wait_ms;
+            opts.dsp_lib_dir = dsp_guard
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map_or(ptr::null(), UtfCharsGuard::as_ptr);
+            opts.pipeline_cache_dir = cache_guard
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map_or(ptr::null(), UtfCharsGuard::as_ptr);
+            opts.strict = strict;
+            opts.disable_vulkan = i32::from(disable_vulkan != JNI_FALSE);
+
+            let mut engine: *mut RoarEngine = ptr::null_mut();
+            let st = roar_load(&opts, &mut engine);
+            drop((cache_guard, dsp_guard, path_guard));
+
+            write_status(st);
+            if st != ROAR_OK || engine.is_null() {
+                let msg = last_error_str();
+                set_string_array_0(env, out_error, &msg);
+                return 0;
+            }
+            engine as usize as jlong
         })
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeOutOfMemory(
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineUnload(
     env: JNIEnv,
     _thiz: jobject,
+    handle: jlong,
+) {
+    unsafe {
+        jni_guard(env, (), || {
+            if handle == 0 {
+                return;
+            }
+            let engine = handle as usize as *mut RoarEngine;
+            roar_unload(engine);
+            // Event thread is already joined by roar_unload; drop GlobalRef safely now.
+            let old = hw_listeners()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&(handle as usize));
+            drop(old);
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineRoute(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
+) -> jint {
+    unsafe {
+        jni_guard(env, 0, || {
+            if handle == 0 {
+                return 0;
+            }
+            roar_engine_route(handle as usize as *const RoarEngine)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineIsHardwareYielded(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
 ) -> jboolean {
-    unsafe { jni_guard(env, JNI_FALSE, || out_of_memory(hexagon_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeFree(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
-) {
     unsafe {
-        jni_guard(env, (), || free_engine(handle));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeTranscribe(
-    env: JNIEnv,
-    _thiz: jobject,
-    handle: jlong,
-    pcm: jobject,
-    count: jint,
-    hints: jbyteArray,
-    language: jstring,
-    job: jlong,
-) -> jbyteArray {
-    unsafe {
-        jni_guard(env, ptr::null_mut(), || {
-            transcribe_common(
-                env,
-                hexagon_state(),
-                handle,
-                pcm,
-                count,
-                hints,
-                language,
-                job,
-            )
+        jni_guard(env, JNI_FALSE, || {
+            if handle == 0 {
+                return JNI_FALSE;
+            }
+            to_jbool(roar_is_hardware_yielded(handle as usize as *const RoarEngine) != 0)
         })
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastDetectedLanguage(
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineModelInfo(
     env: JNIEnv,
     _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_detected_language(env, hexagon_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastEncMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_enc_ms(hexagon_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastDecMs(
-    env: JNIEnv,
-    _thiz: jobject,
-) -> jdouble {
-    unsafe { jni_guard(env, 0.0, || last_dec_ms(hexagon_state())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_abort(
-    env: JNIEnv,
-    _thiz: jobject,
-    job: jlong,
-) {
+    handle: jlong,
+    out_strings: jobjectArray,
+    out_longs: jlongArray,
+    out_bools: jintArray,
+) -> jint {
     unsafe {
-        jni_guard(env, (), || abort_job(hexagon_state(), job));
+        jni_guard(env, ROAR_ERR_INTERNAL, || {
+            if handle == 0 {
+                return ROAR_ERR_INVALID_USE;
+            }
+            let t = table(env);
+            if out_strings.is_null()
+                || (t.GetArrayLength)(env, out_strings) < 7
+                || out_longs.is_null()
+                || (t.GetArrayLength)(env, out_longs) < 2
+                || out_bools.is_null()
+                || (t.GetArrayLength)(env, out_bools) < 4
+            {
+                return ROAR_ERR_INVALID_USE;
+            }
+            let eng = &*(handle as usize as *const RoarEngine);
+            let (id, name, family, license, mem_bytes, file_name, size, sha256, url, gpu, hints, strict, npu) =
+                eng.model_info_owned();
+            set_str_slot(env, out_strings, 0, id);
+            set_str_slot(env, out_strings, 1, name);
+            set_str_slot(env, out_strings, 2, family);
+            set_str_slot(env, out_strings, 3, license);
+            set_str_slot(env, out_strings, 4, file_name);
+            set_str_slot(env, out_strings, 5, sha256);
+            set_str_slot(env, out_strings, 6, url);
+            let longs: [jlong; 2] = [mem_bytes as jlong, size as jlong];
+            (t.SetLongArrayRegion)(env, out_longs, 0, 2, longs.as_ptr());
+            let bools: [jint; 4] = [
+                i32::from(gpu),
+                i32::from(hints),
+                i32::from(strict),
+                i32::from(npu),
+            ];
+            (t.SetIntArrayRegion)(env, out_bools, 0, 4, bools.as_ptr());
+            ROAR_OK
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
+    samples: jfloatArray,
+    job: jlong,
+    hints: jstring,
+    language: jstring,
+    strict: jint,
+    listener: jobject,
+    out_strings: jobjectArray,
+    out_longs: jlongArray,
+    out_doubles: jdoubleArray,
+    out_ints: jintArray,
+) -> jint {
+    unsafe {
+        jni_guard(env, ROAR_ERR_INTERNAL, || {
+            if handle == 0 {
+                set_str_slot(env, out_strings, 3, "engine handle is closed");
+                return ROAR_ERR_INVALID_USE;
+            }
+            let t = table(env);
+            if out_strings.is_null()
+                || (t.GetArrayLength)(env, out_strings) < 4
+                || out_longs.is_null()
+                || (t.GetArrayLength)(env, out_longs) < 2
+                || out_doubles.is_null()
+                || (t.GetArrayLength)(env, out_doubles) < 6
+                || out_ints.is_null()
+                || (t.GetArrayLength)(env, out_ints) < 4
+            {
+                return ROAR_ERR_INVALID_USE;
+            }
+            if samples.is_null() {
+                set_str_slot(env, out_strings, 3, "samples array is null");
+                return ROAR_ERR_INVALID_USE;
+            }
+            let len = (t.GetArrayLength)(env, samples);
+            let elem_guard = if len > 0 {
+                let raw = (t.GetFloatArrayElements)(env, samples, ptr::null_mut());
+                if raw.is_null() {
+                    return ROAR_ERR_INTERNAL;
+                }
+                Some(FloatArrayElementsGuard {
+                    env,
+                    arr: samples,
+                    raw,
+                })
+            } else {
+                None
+            };
+
+            let hints_guard = if !hints.is_null() {
+                UtfCharsGuard::get(env, hints)
+            } else {
+                None
+            };
+            let lang_guard = if !language.is_null() {
+                UtfCharsGuard::get(env, language)
+            } else {
+                None
+            };
+
+            let mut cb_ctx = if !listener.is_null() {
+                let cls = (t.GetObjectClass)(env, listener);
+                if cls.is_null() || exception_check(env) {
+                    exception_clear(env);
+                    None
+                } else {
+                    let mid = (t.GetMethodID)(
+                        env,
+                        cls,
+                        c"onText".as_ptr(),
+                        c"(Ljava/lang/String;Ljava/lang/String;)Z".as_ptr(),
+                    );
+                    (t.DeleteLocalRef)(env, cls);
+                    if mid.is_null() || exception_check(env) {
+                        exception_clear(env);
+                        None
+                    } else {
+                        Some(TranscribeCallbackCtx {
+                            env,
+                            obj: listener,
+                            method: mid,
+                            threw: false,
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut params = RoarTranscribeParams::default();
+            roar_transcribe_params_init(&mut params, size_of::<RoarTranscribeParams>());
+            params.samples = elem_guard
+                .as_ref()
+                .map_or(ptr::null(), |g| g.raw.cast_const());
+            params.sample_count = len.max(0) as usize;
+            params.job = job;
+            params.hints = hints_guard
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map_or(ptr::null(), UtfCharsGuard::as_ptr);
+            params.language = lang_guard
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map_or(ptr::null(), UtfCharsGuard::as_ptr);
+            params.strict = strict;
+            if let Some(ref mut ctx) = cb_ctx {
+                params.listener = Some(jni_transcribe_trampoline);
+                params.listener_user = ctx as *mut TranscribeCallbackCtx as *mut c_void;
+            }
+
+            let mut result = RoarResult::default();
+            roar_result_init(&mut result, size_of::<RoarResult>());
+            let st = roar_transcribe(handle as usize as *mut RoarEngine, &params, &mut result);
+            let res_guard = ResultGuard(result);
+
+            let listener_threw = cb_ctx.as_ref().is_some_and(|c| c.threw);
+            drop((lang_guard, hints_guard, elem_guard));
+
+            // If listener threw a Java exception, leave it pending and skip further JNI calls.
+            if listener_threw && exception_check(env) {
+                return ROAR_ERR_INTERNAL;
+            }
+
+            let r = &res_guard.0;
+            let err_detail = if st == ROAR_OK {
+                String::new()
+            } else {
+                last_error_str()
+            };
+            (t.SetObjectArrayElement)(env, out_strings, 0, ptr::null_mut());
+            (t.SetObjectArrayElement)(env, out_strings, 1, ptr::null_mut());
+            (t.SetObjectArrayElement)(env, out_strings, 2, ptr::null_mut());
+            (t.SetObjectArrayElement)(env, out_strings, 3, ptr::null_mut());
+            set_opt_string_slot(env, out_strings, 0, r.text);
+            set_opt_string_slot(env, out_strings, 1, r.language);
+            set_opt_string_slot(env, out_strings, 2, r.route_detail);
+            if !err_detail.is_empty() {
+                set_str_slot(env, out_strings, 3, &err_detail);
+            }
+
+            let longs: [jlong; 2] = [r.job, r.audio_ms];
+            (t.SetLongArrayRegion)(env, out_longs, 0, 2, longs.as_ptr());
+
+            let doubles: [jdouble; 6] = [
+                r.hardware_wait_ms,
+                r.first_output_ms,
+                r.total_ms,
+                r.mel_ms,
+                r.encode_ms,
+                r.decode_ms,
+            ];
+            (t.SetDoubleArrayRegion)(env, out_doubles, 0, 6, doubles.as_ptr());
+
+            let ints: [jint; 4] = [r.route, r.fell_back, r.fallback_reason, r.stopped];
+            (t.SetIntArrayRegion)(env, out_ints, 0, 4, ints.as_ptr());
+            st
+        })
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_dev_azaeldrm_roar_SpeechHexagon_lastStatus(
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineCancel(
     env: JNIEnv,
     _thiz: jobject,
-) -> jstring {
-    unsafe { jni_guard(env, ptr::null_mut(), || last_status(env, hexagon_state())) }
+    handle: jlong,
+    job: jlong,
+) {
+    unsafe {
+        jni_guard(env, (), || {
+            if handle != 0 {
+                roar_cancel(handle as usize as *mut RoarEngine, job);
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineYield(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
+    timeout_ms: jint,
+    out_error: jobjectArray,
+) -> jint {
+    unsafe {
+        jni_guard(env, ROAR_ERR_INTERNAL, || {
+            clear_string_array_0(env, out_error);
+            if handle == 0 {
+                set_string_array_0(env, out_error, "engine handle is closed");
+                return ROAR_ERR_INVALID_USE;
+            }
+            let st = roar_yield(handle as usize as *mut RoarEngine, timeout_ms);
+            if st != ROAR_OK {
+                let msg = last_error_str();
+                set_string_array_0(env, out_error, &msg);
+            }
+            st
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineResume(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
+    out_error: jobjectArray,
+) -> jint {
+    unsafe {
+        jni_guard(env, ROAR_ERR_INTERNAL, || {
+            clear_string_array_0(env, out_error);
+            if handle == 0 {
+                set_string_array_0(env, out_error, "engine handle is closed");
+                return ROAR_ERR_INVALID_USE;
+            }
+            let st = roar_resume(handle as usize as *mut RoarEngine);
+            if st != ROAR_OK {
+                let msg = last_error_str();
+                set_string_array_0(env, out_error, &msg);
+            }
+            st
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineSetHardwareListener(
+    env: JNIEnv,
+    _thiz: jobject,
+    handle: jlong,
+    listener: jobject,
+) {
+    unsafe {
+        jni_guard(env, (), || {
+            if handle == 0 {
+                return;
+            }
+            let engine = handle as usize as *mut RoarEngine;
+            if listener.is_null() {
+                // First unregister under dispatcher write lock so no callback is mid-flight,
+                // then drop the Arc<GlobalCallback>.
+                roar_hardware_listener_set(engine, None, ptr::null_mut());
+                let old = hw_listeners()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&(handle as usize));
+                drop(old);
+                return;
+            }
+            let Some(cb) = resolve_callback(env, listener, c"onEvent", c"(IIIJD)V") else {
+                return;
+            };
+            let arc = Arc::new(cb);
+            let raw = Arc::as_ptr(&arc) as *mut c_void;
+            roar_hardware_listener_set(engine, Some(jni_hardware_event_trampoline), raw);
+            let old = hw_listeners()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(handle as usize, arc);
+            drop(old);
+        });
+    }
 }

@@ -10,15 +10,13 @@ use std::time::Instant;
 
 use roar::audio::{roar_wav_read, roar_wav_samples};
 use roar::engine::{
-    roar_engine_backend, roar_engine_decoder_backend, roar_engine_free, roar_engine_load,
-    roar_engine_params_init_sized, roar_result_detail, roar_result_free, roar_result_language,
-    roar_result_text, roar_result_timings, roar_run_params_init, roar_transcribe,
-    roar_transcribe_long,
+    roar_engine_route, roar_load, roar_options_init, roar_result_free, roar_result_init,
+    roar_transcribe, roar_transcribe_params_init, roar_unload,
 };
 use roar::log::roar_log_set;
 use roar::{
-    roar_status_name, RoarEngineParams, RoarRunParams, ROAR_BACKEND_AUTO, ROAR_BACKEND_CPU,
-    ROAR_BACKEND_HEXAGON, ROAR_BACKEND_VULKAN, ROAR_OK, ROAR_SAMPLE_RATE,
+    roar_last_error, roar_status_name, RoarOptions, RoarResult, RoarTranscribeParams, ROAR_OK,
+    ROAR_ROUTE_AUTO, ROAR_ROUTE_CPU, ROAR_ROUTE_GPU, ROAR_ROUTE_NPU, ROAR_SAMPLE_RATE,
 };
 use roar_core::audio::read_wav_all;
 use roar_core::gguf::{GgmlType, GgufArray, GgufFile, GgufMeta, GgufValue};
@@ -54,12 +52,12 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn backend_from_str(s: &str) -> i32 {
+fn route_from_str(s: &str) -> i32 {
     match s {
-        "cpu" => ROAR_BACKEND_CPU,
-        "vulkan" => ROAR_BACKEND_VULKAN,
-        "hexagon" => ROAR_BACKEND_HEXAGON,
-        _ => ROAR_BACKEND_AUTO,
+        "cpu" => ROAR_ROUTE_CPU,
+        "gpu" | "vulkan" => ROAR_ROUTE_GPU,
+        "npu" | "hexagon" => ROAR_ROUTE_NPU,
+        _ => ROAR_ROUTE_AUTO,
     }
 }
 
@@ -324,11 +322,10 @@ fn cmd_transcribe(args: &[String]) -> ExitCode {
 
     unsafe {
         roar_log_set(Some(stderr_log_cb), ptr::null_mut());
-        let mut ep = RoarEngineParams::default();
-        roar_engine_params_init_sized(&mut ep, std::mem::size_of::<RoarEngineParams>());
+        let mut ep = RoarOptions::default();
+        roar_options_init(&mut ep, std::mem::size_of::<RoarOptions>());
         ep.model_path = model_c.as_ptr();
-        ep.backend = backend_from_str(&backend);
-        ep.decoder_backend = backend_from_str(&decoder);
+        ep.route = route_from_str(&backend);
         if let Some(ref d) = dsp_dir_c {
             ep.dsp_lib_dir = d.as_ptr();
         }
@@ -337,21 +334,24 @@ fn cmd_transcribe(args: &[String]) -> ExitCode {
         }
         ep.low_priority = low_priority;
         ep.threads = threads;
+        ep.strict = if long_mode { strict } else { -1 };
 
         let mut engine = ptr::null_mut();
-        let mut detail = ptr::null();
-        let st = roar_engine_load(&ep, &mut engine, &mut detail);
+        let st = roar_load(&ep, &mut engine);
         if st != ROAR_OK {
             eprintln!(
                 "load: {} {}",
                 cstr_to_string(roar_status_name(st)),
-                cstr_to_string(detail)
+                cstr_to_string(roar_last_error())
             );
             return ExitCode::from(4);
         }
 
-        let mut rp = RoarRunParams::default();
-        roar_run_params_init(&mut rp);
+        let mut rp = RoarTranscribeParams::default();
+        roar_transcribe_params_init(&mut rp, std::mem::size_of::<RoarTranscribeParams>());
+        rp.samples = pcm.as_ptr();
+        rp.sample_count = pcm.len();
+        rp.strict = strict;
         if let Some(ref h) = hints_c {
             rp.hints = h.as_ptr();
         }
@@ -359,53 +359,39 @@ fn cmd_transcribe(args: &[String]) -> ExitCode {
             rp.language = l.as_ptr();
         }
 
-        let mut res = ptr::null_mut();
+        let mut res = RoarResult::default();
+        roar_result_init(&mut res, std::mem::size_of::<RoarResult>());
         let t0 = Instant::now();
-        let run_st = if long_mode {
-            roar_transcribe_long(engine, pcm.as_ptr(), pcm.len(), strict, &rp, &mut res)
-        } else {
-            roar_transcribe(engine, pcm.as_ptr(), pcm.len(), &rp, &mut res)
-        };
+        let run_st = roar_transcribe(engine, &rp, &mut res);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let text = if !res.is_null() {
-            cstr_to_string(roar_result_text(res))
-        } else {
+        let text = cstr_to_string(res.text);
+        let out_lang = cstr_to_string(res.language);
+        let out_detail = cstr_to_string(res.route_detail);
+        let err_detail = if run_st == ROAR_OK {
             String::new()
-        };
-        let out_lang = if !res.is_null() {
-            cstr_to_string(roar_result_language(res))
         } else {
-            String::new()
-        };
-        let out_detail = if !res.is_null() {
-            cstr_to_string(roar_result_detail(res))
-        } else {
-            String::new()
-        };
-        let tm = if !res.is_null() {
-            roar_result_timings(res)
-        } else {
-            Default::default()
+            cstr_to_string(roar_last_error())
         };
 
         println!("{text}");
         println!(
-            "{{\"status\":\"{}\",\"detail\":\"{}\",\"lang\":\"{}\",\"backend\":{},\"decoder_backend\":{},\"audio_s\":{:.3},\"mel_ms\":{:.1},\"encode_ms\":{:.1},\"decode_ms\":{:.1},\"total_ms\":{:.1}}}",
+            "{{\"status\":\"{}\",\"detail\":\"{}\",\"route_detail\":\"{}\",\"lang\":\"{}\",\"route\":{},\"fell_back\":{},\"audio_s\":{:.3},\"mel_ms\":{:.1},\"encode_ms\":{:.1},\"decode_ms\":{:.1},\"total_ms\":{:.1}}}",
             cstr_to_string(roar_status_name(run_st)),
+            json_escape(&err_detail),
             json_escape(&out_detail),
             json_escape(&out_lang),
-            roar_engine_backend(engine),
-            roar_engine_decoder_backend(engine),
+            res.route,
+            res.fell_back,
             pcm.len() as f64 / ROAR_SAMPLE_RATE as f64,
-            tm.mel_ms,
-            tm.encode_ms,
-            tm.decode_ms,
+            res.mel_ms,
+            res.encode_ms,
+            res.decode_ms,
             wall_ms
         );
 
-        roar_result_free(res);
-        roar_engine_free(engine);
+        roar_result_free(&mut res);
+        roar_unload(engine);
         if run_st == ROAR_OK {
             ExitCode::SUCCESS
         } else {
@@ -503,11 +489,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
     unsafe {
         roar_log_set(Some(stderr_log_cb), ptr::null_mut());
-        let mut ep = RoarEngineParams::default();
-        roar_engine_params_init_sized(&mut ep, std::mem::size_of::<RoarEngineParams>());
+        let mut ep = RoarOptions::default();
+        roar_options_init(&mut ep, std::mem::size_of::<RoarOptions>());
         ep.model_path = model_c.as_ptr();
-        ep.backend = backend_from_str(&backend);
-        ep.decoder_backend = backend_from_str(&decoder);
+        ep.route = route_from_str(&backend);
         if let Some(ref d) = dsp_dir_c {
             ep.dsp_lib_dir = d.as_ptr();
         }
@@ -516,16 +501,16 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
         ep.low_priority = low_priority;
         ep.threads = threads;
+        ep.strict = if long_mode { strict } else { -1 };
 
         let mut engine = ptr::null_mut();
-        let mut detail = ptr::null();
         let t0 = Instant::now();
-        let st = roar_engine_load(&ep, &mut engine, &mut detail);
+        let st = roar_load(&ep, &mut engine);
         if st != ROAR_OK {
             eprintln!(
                 "load: {} {}",
                 cstr_to_string(roar_status_name(st)),
-                cstr_to_string(detail)
+                cstr_to_string(roar_last_error())
             );
             return ExitCode::from(4);
         }
@@ -536,10 +521,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             .unwrap_or(&model);
 
         println!(
-            "{{\"event\":\"load\",\"model\":\"{}\",\"backend\":{},\"decoder\":{},\"threads\":{},\"load_ms\":{:.1},\"rss_kb\":{},\"peak_kb\":{}}}",
+            "{{\"event\":\"load\",\"model\":\"{}\",\"route\":{},\"decoder\":{},\"threads\":{},\"load_ms\":{:.1},\"rss_kb\":{},\"peak_kb\":{}}}",
             json_escape(model_name),
-            roar_engine_backend(engine),
-            roar_engine_decoder_backend(engine),
+            roar_engine_route(engine),
+            json_escape(&decoder),
             threads,
             load_ms,
             proc_status_kb("VmRSS:"),
@@ -551,7 +536,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("{list}: {e}");
-                roar_engine_free(engine);
+                roar_unload(engine);
                 return ExitCode::from(1);
             }
         };
@@ -587,8 +572,11 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             };
 
             for k in -warmup..iters {
-                let mut rp = RoarRunParams::default();
-                roar_run_params_init(&mut rp);
+                let mut rp = RoarTranscribeParams::default();
+                roar_transcribe_params_init(&mut rp, std::mem::size_of::<RoarTranscribeParams>());
+                rp.samples = pcm.as_ptr();
+                rp.sample_count = pcm.len();
+                rp.strict = strict;
                 if let Some(ref h) = hint_c {
                     rp.hints = h.as_ptr();
                 }
@@ -596,43 +584,23 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     rp.language = l.as_ptr();
                 }
 
-                let mut res = ptr::null_mut();
+                let mut res = RoarResult::default();
+                roar_result_init(&mut res, std::mem::size_of::<RoarResult>());
                 let t = Instant::now();
-                let run_st = if long_mode {
-                    roar_transcribe_long(engine, pcm.as_ptr(), pcm.len(), strict, &rp, &mut res)
-                } else {
-                    roar_transcribe(engine, pcm.as_ptr(), pcm.len(), &rp, &mut res)
-                };
+                let run_st = roar_transcribe(engine, &rp, &mut res);
                 let wall_ms = t.elapsed().as_secs_f64() * 1000.0;
                 if run_st != ROAR_OK {
                     bad += 1;
                 }
 
-                let tm = if !res.is_null() {
-                    roar_result_timings(res)
+                let status_str = cstr_to_string(roar_status_name(run_st));
+                let det = if run_st == ROAR_OK {
+                    cstr_to_string(res.route_detail)
                 } else {
-                    Default::default()
+                    cstr_to_string(roar_last_error())
                 };
-                let status_str = if run_st == ROAR_OK {
-                    "ok".to_string()
-                } else {
-                    cstr_to_string(roar_status_name(run_st))
-                };
-                let det = if !res.is_null() {
-                    cstr_to_string(roar_result_detail(res))
-                } else {
-                    String::new()
-                };
-                let out_lang = if !res.is_null() {
-                    cstr_to_string(roar_result_language(res))
-                } else {
-                    String::new()
-                };
-                let text = if !res.is_null() {
-                    cstr_to_string(roar_result_text(res))
-                } else {
-                    String::new()
-                };
+                let out_lang = cstr_to_string(res.language);
+                let text = cstr_to_string(res.text);
 
                 println!(
                     "{{\"event\":\"run\",\"model\":\"{}\",\"id\":\"{}\",\"iter\":{},\"audio_s\":{:.3},\"wall_ms\":{:.1},\"mel_ms\":{:.1},\"encode_ms\":{:.1},\"decode_ms\":{:.1},\"status\":\"{}\",\"detail\":\"{}\",\"lang\":\"{}\",\"peak_kb\":{},\"text\":\"{}\"}}",
@@ -641,9 +609,9 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     k,
                     pcm.len() as f64 / ROAR_SAMPLE_RATE as f64,
                     wall_ms,
-                    tm.mel_ms,
-                    tm.encode_ms,
-                    tm.decode_ms,
+                    res.mel_ms,
+                    res.encode_ms,
+                    res.decode_ms,
                     json_escape(&status_str),
                     json_escape(&det),
                     json_escape(&out_lang),
@@ -651,11 +619,11 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     json_escape(&text)
                 );
                 let _ = io::stdout().flush();
-                roar_result_free(res);
+                roar_result_free(&mut res);
             }
         }
 
-        roar_engine_free(engine);
+        roar_unload(engine);
         if bad > 0 {
             ExitCode::from(1)
         } else {
@@ -774,6 +742,7 @@ fn cmd_dump_layers(args: &[String]) -> ExitCode {
         prompt: prompt_str.as_deref(),
         cancel: Default::default(),
         observer: Some(&mut observer),
+        ..RunOptions::default()
     };
 
     let output = match model.transcribe(&pcm, &mut opts) {

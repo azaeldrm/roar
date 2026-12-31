@@ -13,13 +13,13 @@ use crate::audio::{
 use crate::live::{
     roar_live_accept, roar_live_audio, roar_live_create, roar_live_fed_init, roar_live_feed,
     roar_live_feed_float, roar_live_finish, roar_live_free, roar_live_job_init, roar_live_next,
-    roar_live_params_init_sized, roar_live_text, roar_live_update_init, RoarLive,
+    roar_live_params_init, roar_live_text, roar_live_update_init, RoarLive,
 };
 use crate::roar_status_name;
 use crate::roar_string_free;
 use crate::types::{
     RoarBlock, RoarChunker, RoarChunkerParams, RoarFinish, RoarLiveFed, RoarLiveJob,
-    RoarLiveParams, RoarLiveUpdate, RoarPiece, RoarPieces, ROAR_ERR_INVALID_ARG, ROAR_ERR_OOM,
+    RoarLiveParams, RoarLiveUpdate, RoarPiece, RoarPieces, ROAR_ERR_INVALID_USE, ROAR_ERR_OUT_OF_MEMORY,
     ROAR_OK,
 };
 
@@ -118,11 +118,11 @@ unsafe fn write_live_fed(
     out: jintArray,
 ) -> jboolean {
     unsafe {
-        if st == ROAR_ERR_OOM {
+        if st == ROAR_ERR_OUT_OF_MEMORY {
             throw_oom_ptr(env, roar_status_name(st));
             return JNI_FALSE;
         }
-        if st == ROAR_ERR_INVALID_ARG {
+        if st == ROAR_ERR_INVALID_USE {
             return JNI_FALSE;
         }
         if st != ROAR_OK {
@@ -149,7 +149,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_chunkerCreate(
     unsafe {
         jni_guard(env, 0, || {
             let mut params = RoarChunkerParams::default();
-            roar_chunker_params_init(&mut params);
+            roar_chunker_params_init(&mut params, size_of::<RoarChunkerParams>());
             params.min_ms = min_ms;
             let c = roar_chunker_create(&params);
             if c.is_null() {
@@ -261,7 +261,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_chunkerCapture(
                 return 0;
             }
             let mut blk = RoarBlock::default();
-            roar_block_init(&mut blk);
+            roar_block_init(&mut blk, size_of::<RoarBlock>());
             let st = roar_chunker_capture((*h).chunker, ptr, offset, count, &mut blk);
             if st != ROAR_OK {
                 throw_iae_ptr(env, roar_status_name(st));
@@ -321,7 +321,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_chunkerFinish(
                 return 0;
             }
             let mut fin = RoarFinish::default();
-            roar_finish_init(&mut fin);
+            roar_finish_init(&mut fin, size_of::<RoarFinish>());
             let st = roar_chunker_finish((*h).chunker, ptr, i32::from(strict != 0), &mut fin);
             if st != ROAR_OK {
                 throw_iae_ptr(env, roar_status_name(st));
@@ -444,7 +444,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_split(
             }
             let mut pieces: *mut RoarPieces = ptr::null_mut();
             let st = roar_split(ptr, count as usize, i32::from(strict != 0), &mut pieces);
-            if st == ROAR_ERR_OOM {
+            if st == ROAR_ERR_OUT_OF_MEMORY {
                 throw_oom_ptr(env, roar_status_name(st));
                 return 0;
             }
@@ -839,7 +839,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveCreate(
     unsafe {
         jni_guard(env, 0, || {
             let mut params = RoarLiveParams::default();
-            roar_live_params_init_sized(&mut params, size_of::<RoarLiveParams>());
+            roar_live_params_init(&mut params, size_of::<RoarLiveParams>());
             params.strict = i32::from(strict != 0);
             let hints_c = if !hints.is_null() {
                 let mut hints_b = Vec::new();
@@ -935,7 +935,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveFeed(
                 .as_ref()
                 .map_or(&EMPTY_I16 as *const i16, |g| g.raw.add(offset as usize));
             let mut fed = RoarLiveFed::default();
-            roar_live_fed_init(&mut fed);
+            roar_live_fed_init(&mut fed, size_of::<RoarLiveFed>());
             let st = roar_live_feed(live, ptr, count as usize, &mut fed);
             drop(guard);
             write_live_fed(env, st, &fed, level, out)
@@ -991,7 +991,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveFeedFloat(
                 .as_ref()
                 .map_or(&EMPTY_F32 as *const f32, |g| g.raw.add(offset as usize));
             let mut fed = RoarLiveFed::default();
-            roar_live_fed_init(&mut fed);
+            roar_live_fed_init(&mut fed, size_of::<RoarLiveFed>());
             let st = roar_live_feed_float(live, ptr, count as usize, &mut fed);
             drop(guard);
             write_live_fed(env, st, &fed, level, out)
@@ -1033,7 +1033,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveFeedBuffer(
                 &EMPTY_I16
             };
             let mut fed = RoarLiveFed::default();
-            roar_live_fed_init(&mut fed);
+            roar_live_fed_init(&mut fed, size_of::<RoarLiveFed>());
             let st = roar_live_feed(live, slice_ptr, count as usize, &mut fed);
             write_live_fed(env, st, &fed, level, out)
         })
@@ -1070,13 +1070,13 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveFinish(
             };
             let hints_ptr = hints_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
             let mut fin = RoarFinish::default();
-            roar_finish_init(&mut fin);
+            roar_finish_init(&mut fin, size_of::<RoarFinish>());
             let st = roar_live_finish(live, hints_ptr, &mut fin);
-            if st == ROAR_ERR_OOM {
+            if st == ROAR_ERR_OUT_OF_MEMORY {
                 throw_oom_ptr(env, roar_status_name(st));
                 return -1;
             }
-            if st == ROAR_ERR_INVALID_ARG {
+            if st == ROAR_ERR_INVALID_USE {
                 return -1;
             }
             if st != ROAR_OK {
@@ -1114,7 +1114,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveNext(
                 return JNI_FALSE;
             }
             let mut job = RoarLiveJob::default();
-            roar_live_job_init(&mut job);
+            roar_live_job_init(&mut job, size_of::<RoarLiveJob>());
             if roar_live_next(live, &mut job) == 0 {
                 return JNI_FALSE;
             }
@@ -1185,7 +1185,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveAccept(
     text: jbyteArray,
     language: jbyteArray,
     ms: jdouble,
-    backend: jint,
+    route: jint,
 ) {
     unsafe {
         jni_guard(env, (), || {
@@ -1213,8 +1213,8 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveAccept(
             };
             let text_ptr = text_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
             let lang_ptr = lang_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-            let st = roar_live_accept(live, text_ptr, lang_ptr, ms, backend);
-            if st == ROAR_ERR_OOM {
+            let st = roar_live_accept(live, text_ptr, lang_ptr, ms, route);
+            if st == ROAR_ERR_OUT_OF_MEMORY {
                 throw_oom_ptr(env, roar_status_name(st));
             } else if st != ROAR_OK {
                 throw_iae_ptr(env, roar_status_name(st));
@@ -1247,7 +1247,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_liveText(
                 return;
             }
             let mut u = RoarLiveUpdate::default();
-            roar_live_update_init(&mut u);
+            roar_live_update_init(&mut u, size_of::<RoarLiveUpdate>());
             let st = roar_live_text(live, &mut u);
             if st != ROAR_OK {
                 throw_iae_ptr(env, roar_status_name(st));

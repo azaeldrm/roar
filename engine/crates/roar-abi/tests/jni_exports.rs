@@ -8,7 +8,10 @@ mod jni_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use roar::jni::sys::{JNINativeInterface, JNI_ABORT, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
+    use roar::jni::sys::{
+        JNIInvokeInterface, JNINativeInterface, JNI_ABORT, JNI_EDETACHED, JNI_FALSE, JNI_OK,
+        JNI_TRUE, JNI_VERSION_1_6,
+    };
 
     fn find_libroar_so() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
@@ -42,22 +45,29 @@ mod jni_tests {
             format!("roar_jni_layout_{label}")
         });
 
-        let typedef_line = if ndk_struct {
-            "typedef struct JNINativeInterface NativeIface;"
+        let (typedef_line, invoke_typedef) = if ndk_struct {
+            (
+                "typedef struct JNINativeInterface NativeIface;",
+                "typedef struct JNIInvokeInterface InvokeIface;",
+            )
         } else {
-            "typedef struct JNINativeInterface_ NativeIface;"
+            (
+                "typedef struct JNINativeInterface_ NativeIface;",
+                "typedef struct JNIInvokeInterface_ InvokeIface;",
+            )
         };
 
         let size_check = if ndk_struct {
             format!(
-                "_Static_assert(sizeof(NativeIface) == {sz}, \"sizeof(JNINativeInterface) mismatch\");",
-                sz = size_of::<JNINativeInterface>()
+                "_Static_assert(sizeof(NativeIface) == {sz}, \"sizeof(JNINativeInterface) mismatch\");\n_Static_assert(sizeof(InvokeIface) == {isz}, \"sizeof(JNIInvokeInterface) mismatch\");",
+                sz = size_of::<JNINativeInterface>(),
+                isz = size_of::<JNIInvokeInterface>()
             )
         } else {
-            // JDK 9+ appends GetModule after GetObjectRefType; verify prefix ends cleanly.
             format!(
-                "_Static_assert(sizeof(NativeIface) >= {sz}, \"sizeof(JNINativeInterface_) too small\");",
-                sz = size_of::<JNINativeInterface>()
+                "_Static_assert(sizeof(NativeIface) >= {sz}, \"sizeof(JNINativeInterface_) too small\");\n_Static_assert(sizeof(InvokeIface) == {isz}, \"sizeof(JNIInvokeInterface_) mismatch\");",
+                sz = size_of::<JNINativeInterface>(),
+                isz = size_of::<JNIInvokeInterface>()
             )
         };
 
@@ -67,21 +77,38 @@ mod jni_tests {
 #include <jni.h>
 
 {typedef_line}
+{invoke_typedef}
 
 #define CHECK_OFF(f, expected) _Static_assert(offsetof(NativeIface, f) == (expected), "offsetof(" #f ") mismatch")
+#define CHECK_IOFF(f, expected) _Static_assert(offsetof(InvokeIface, f) == (expected), "offsetof(Invoke." #f ") mismatch")
 #define CHECK_CONST(name, expected) _Static_assert((name) == (expected), #name " mismatch")
 
+CHECK_CONST(JNI_OK, {jni_ok});
+CHECK_CONST(JNI_EDETACHED, {jni_edetached});
 CHECK_CONST(JNI_VERSION_1_6, {jni_ver});
 CHECK_CONST(JNI_FALSE, {jni_false});
 CHECK_CONST(JNI_TRUE, {jni_true});
 CHECK_CONST(JNI_ABORT, {jni_abort});
 
+CHECK_IOFF(reserved0, {ioff_reserved0});
+CHECK_IOFF(DestroyJavaVM, {ioff_destroy});
+CHECK_IOFF(AttachCurrentThread, {ioff_attach});
+CHECK_IOFF(DetachCurrentThread, {ioff_detach});
+CHECK_IOFF(GetEnv, {ioff_get_env});
+CHECK_IOFF(AttachCurrentThreadAsDaemon, {ioff_attach_daemon});
+
 CHECK_OFF(reserved0, {off_reserved0});
 CHECK_OFF(GetVersion, {off_get_version});
 CHECK_OFF(FindClass, {off_find_class});
 CHECK_OFF(ThrowNew, {off_throw_new});
+CHECK_OFF(ExceptionClear, {off_exception_clear});
 CHECK_OFF(NewGlobalRef, {off_new_global_ref});
+CHECK_OFF(DeleteGlobalRef, {off_delete_global_ref});
 CHECK_OFF(DeleteLocalRef, {off_delete_local_ref});
+CHECK_OFF(GetObjectClass, {off_get_object_class});
+CHECK_OFF(GetMethodID, {off_get_method_id});
+CHECK_OFF(CallBooleanMethodA, {off_call_bool_a});
+CHECK_OFF(CallVoidMethodA, {off_call_void_a});
 CHECK_OFF(NewStringUTF, {off_new_string_utf});
 CHECK_OFF(GetStringUTFChars, {off_get_string_utf_chars});
 CHECK_OFF(ReleaseStringUTFChars, {off_release_string_utf_chars});
@@ -98,10 +125,12 @@ CHECK_OFF(ReleaseShortArrayElements, {off_release_short_array_elements});
 CHECK_OFF(ReleaseFloatArrayElements, {off_release_float_array_elements});
 CHECK_OFF(GetByteArrayRegion, {off_get_byte_array_region});
 CHECK_OFF(GetLongArrayRegion, {off_get_long_array_region});
+CHECK_OFF(GetFloatArrayRegion, {off_get_float_array_region});
 CHECK_OFF(SetByteArrayRegion, {off_set_byte_array_region});
 CHECK_OFF(SetIntArrayRegion, {off_set_int_array_region});
 CHECK_OFF(SetLongArrayRegion, {off_set_long_array_region});
 CHECK_OFF(SetFloatArrayRegion, {off_set_float_array_region});
+CHECK_OFF(SetDoubleArrayRegion, {off_set_double_array_region});
 CHECK_OFF(ExceptionCheck, {off_exception_check});
 CHECK_OFF(GetDirectBufferAddress, {off_get_direct_buffer_address});
 CHECK_OFF(GetDirectBufferCapacity, {off_get_direct_buffer_capacity});
@@ -111,16 +140,30 @@ CHECK_OFF(GetObjectRefType, {off_get_object_ref_type});
 
 int main(void) {{ return 0; }}
 "#,
+            jni_ok = JNI_OK,
+            jni_edetached = JNI_EDETACHED,
             jni_ver = JNI_VERSION_1_6,
             jni_false = JNI_FALSE,
             jni_true = JNI_TRUE,
             jni_abort = JNI_ABORT,
+            ioff_reserved0 = offset_of!(JNIInvokeInterface, reserved0),
+            ioff_destroy = offset_of!(JNIInvokeInterface, DestroyJavaVM),
+            ioff_attach = offset_of!(JNIInvokeInterface, AttachCurrentThread),
+            ioff_detach = offset_of!(JNIInvokeInterface, DetachCurrentThread),
+            ioff_get_env = offset_of!(JNIInvokeInterface, GetEnv),
+            ioff_attach_daemon = offset_of!(JNIInvokeInterface, AttachCurrentThreadAsDaemon),
             off_reserved0 = offset_of!(JNINativeInterface, reserved0),
             off_get_version = offset_of!(JNINativeInterface, GetVersion),
             off_find_class = offset_of!(JNINativeInterface, FindClass),
             off_throw_new = offset_of!(JNINativeInterface, ThrowNew),
+            off_exception_clear = offset_of!(JNINativeInterface, ExceptionClear),
             off_new_global_ref = offset_of!(JNINativeInterface, NewGlobalRef),
+            off_delete_global_ref = offset_of!(JNINativeInterface, DeleteGlobalRef),
             off_delete_local_ref = offset_of!(JNINativeInterface, DeleteLocalRef),
+            off_get_object_class = offset_of!(JNINativeInterface, GetObjectClass),
+            off_get_method_id = offset_of!(JNINativeInterface, GetMethodID),
+            off_call_bool_a = offset_of!(JNINativeInterface, CallBooleanMethodA),
+            off_call_void_a = offset_of!(JNINativeInterface, CallVoidMethodA),
             off_new_string_utf = offset_of!(JNINativeInterface, NewStringUTF),
             off_get_string_utf_chars = offset_of!(JNINativeInterface, GetStringUTFChars),
             off_release_string_utf_chars = offset_of!(JNINativeInterface, ReleaseStringUTFChars),
@@ -140,10 +183,12 @@ int main(void) {{ return 0; }}
                 offset_of!(JNINativeInterface, ReleaseFloatArrayElements),
             off_get_byte_array_region = offset_of!(JNINativeInterface, GetByteArrayRegion),
             off_get_long_array_region = offset_of!(JNINativeInterface, GetLongArrayRegion),
+            off_get_float_array_region = offset_of!(JNINativeInterface, GetFloatArrayRegion),
             off_set_byte_array_region = offset_of!(JNINativeInterface, SetByteArrayRegion),
             off_set_int_array_region = offset_of!(JNINativeInterface, SetIntArrayRegion),
             off_set_long_array_region = offset_of!(JNINativeInterface, SetLongArrayRegion),
             off_set_float_array_region = offset_of!(JNINativeInterface, SetFloatArrayRegion),
+            off_set_double_array_region = offset_of!(JNINativeInterface, SetDoubleArrayRegion),
             off_exception_check = offset_of!(JNINativeInterface, ExceptionCheck),
             off_get_direct_buffer_address = offset_of!(JNINativeInterface, GetDirectBufferAddress),
             off_get_direct_buffer_capacity = offset_of!(JNINativeInterface, GetDirectBufferCapacity),
@@ -192,7 +237,6 @@ int main(void) {{ return 0; }}
         };
         verify_against_header("cc", &jdk_dirs, "jdk", false, false);
 
-        // Also check against Android NDK jni.h via its own aarch64 clang when installed locally.
         if let Ok(home) = std::env::var("HOME") {
             let ndk_clang = PathBuf::from(home).join(
                 "Android/Sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang",
@@ -245,7 +289,7 @@ int main(void) {{ return 0; }}
 
         let expected_jni: BTreeSet<String> = [
             "JNI_OnLoad",
-            // Core (28)
+            // Core audio/live (28)
             "Java_dev_azaeldrm_roar_Core_chunkerCreate",
             "Java_dev_azaeldrm_roar_Core_chunkerFree",
             "Java_dev_azaeldrm_roar_Core_chunkerFeed",
@@ -274,37 +318,23 @@ int main(void) {{ return 0; }}
             "Java_dev_azaeldrm_roar_Core_liveAudio",
             "Java_dev_azaeldrm_roar_Core_liveAccept",
             "Java_dev_azaeldrm_roar_Core_liveText",
-            // SpeechCpu (9)
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeLoad",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeOutOfMemory",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeFree",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeTranscribe",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeLastDetectedLanguage",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeLastEncMs",
-            "Java_dev_azaeldrm_roar_SpeechCpu_nativeLastDecMs",
-            "Java_dev_azaeldrm_roar_SpeechCpu_abort",
-            "Java_dev_azaeldrm_roar_SpeechCpu_lastStatus",
-            // SpeechVulkan (10)
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeProbeGpu",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeLoad",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeOutOfMemory",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeFree",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeTranscribe",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastDetectedLanguage",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastEncMs",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_nativeLastDecMs",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_abort",
-            "Java_dev_azaeldrm_roar_SpeechVulkan_lastStatus",
-            // SpeechHexagon (9)
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeLoad",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeOutOfMemory",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeFree",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeTranscribe",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastDetectedLanguage",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastEncMs",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_nativeLastDecMs",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_abort",
-            "Java_dev_azaeldrm_roar_SpeechHexagon_lastStatus",
+            // Core Draft 6 engine methods (16)
+            "Java_dev_azaeldrm_roar_Core_nativeAbiVersion",
+            "Java_dev_azaeldrm_roar_Core_nativeNextJob",
+            "Java_dev_azaeldrm_roar_Core_nativeVerifyModel",
+            "Java_dev_azaeldrm_roar_Core_nativeIsSupported",
+            "Java_dev_azaeldrm_roar_Core_nativeProbeGpu",
+            "Java_dev_azaeldrm_roar_Core_nativeSetLogger",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineLoad",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineUnload",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineRoute",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineIsHardwareYielded",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineModelInfo",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineCancel",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineYield",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineResume",
+            "Java_dev_azaeldrm_roar_Core_nativeEngineSetHardwareListener",
         ]
         .into_iter()
         .map(String::from)
@@ -320,9 +350,10 @@ int main(void) {{ return 0; }}
     }
 
     #[test]
-    fn fake_env_round_trip_chunker_and_cpu_state() {
+    fn fake_env_round_trip_chunker_and_engine_basics() {
         use std::ffi::{c_char, CStr};
         use std::ptr;
+        use std::sync::{Mutex, OnceLock};
 
         use roar::jni::core::{
             Java_dev_azaeldrm_roar_Core_chunkerCreate,
@@ -330,12 +361,12 @@ int main(void) {{ return 0; }}
             Java_dev_azaeldrm_roar_Core_chunkerFree,
         };
         use roar::jni::engine::{
-            Java_dev_azaeldrm_roar_SpeechCpu_lastStatus,
-            Java_dev_azaeldrm_roar_SpeechCpu_nativeOutOfMemory,
+            Java_dev_azaeldrm_roar_Core_nativeAbiVersion,
+            Java_dev_azaeldrm_roar_Core_nativeEngineIsHardwareYielded,
+            Java_dev_azaeldrm_roar_Core_nativeIsSupported,
+            Java_dev_azaeldrm_roar_Core_nativeNextJob,
         };
         use roar::jni::sys::{jobject, jstring, JNIEnv};
-
-        use std::sync::{Mutex, OnceLock};
 
         fn last_str() -> &'static Mutex<String> {
             static LAST: OnceLock<Mutex<String>> = OnceLock::new();
@@ -352,6 +383,7 @@ int main(void) {{ return 0; }}
         unsafe extern "system" fn fake_exception_check(_env: JNIEnv) -> u8 {
             JNI_FALSE
         }
+        unsafe extern "system" fn fake_exception_clear(_env: JNIEnv) {}
         unsafe extern "system" fn fake_find_class(
             _env: JNIEnv,
             _name: *const c_char,
@@ -366,141 +398,9 @@ int main(void) {{ return 0; }}
             0
         }
         unsafe extern "system" fn fake_delete_local_ref(_env: JNIEnv, _obj: jobject) {}
+        unsafe extern "system" fn fake_delete_global_ref(_env: JNIEnv, _obj: jobject) {}
         unsafe extern "system" fn fake_new_global_ref(_env: JNIEnv, obj: jobject) -> jobject {
             obj
-        }
-        unsafe extern "system" fn fake_get_str_utf(
-            _env: JNIEnv,
-            _s: jstring,
-            _c: *mut u8,
-        ) -> *const c_char {
-            ptr::null()
-        }
-        unsafe extern "system" fn fake_rel_str_utf(
-            _env: JNIEnv,
-            _s: jstring,
-            _c: *const c_char,
-        ) {
-        }
-        unsafe extern "system" fn fake_get_arr_len(_env: JNIEnv, _a: jobject) -> i32 {
-            0
-        }
-        unsafe extern "system" fn fake_new_obj_arr(
-            _env: JNIEnv,
-            _l: i32,
-            _c: jobject,
-            _i: jobject,
-        ) -> jobject {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_set_obj_elem(
-            _env: JNIEnv,
-            _a: jobject,
-            _i: i32,
-            _v: jobject,
-        ) {
-        }
-        unsafe extern "system" fn fake_new_prim_arr(_env: JNIEnv, _l: i32) -> jobject {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_get_byte_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _c: *mut u8,
-        ) -> *mut i8 {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_get_short_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _c: *mut u8,
-        ) -> *mut i16 {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_get_float_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _c: *mut u8,
-        ) -> *mut f32 {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_rel_byte_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _e: *mut i8,
-            _m: i32,
-        ) {
-        }
-        unsafe extern "system" fn fake_rel_short_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _e: *mut i16,
-            _m: i32,
-        ) {
-        }
-        unsafe extern "system" fn fake_rel_float_elems(
-            _env: JNIEnv,
-            _a: jobject,
-            _e: *mut f32,
-            _m: i32,
-        ) {
-        }
-        unsafe extern "system" fn fake_get_byte_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *mut i8,
-        ) {
-        }
-        unsafe extern "system" fn fake_get_long_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *mut i64,
-        ) {
-        }
-        unsafe extern "system" fn fake_set_byte_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *const i8,
-        ) {
-        }
-        unsafe extern "system" fn fake_set_int_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *const i32,
-        ) {
-        }
-        unsafe extern "system" fn fake_set_long_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *const i64,
-        ) {
-        }
-        unsafe extern "system" fn fake_set_float_reg(
-            _env: JNIEnv,
-            _a: jobject,
-            _s: i32,
-            _l: i32,
-            _b: *const f32,
-        ) {
-        }
-        unsafe extern "system" fn fake_get_buf_addr(
-            _env: JNIEnv,
-            _b: jobject,
-        ) -> *mut std::ffi::c_void {
-            ptr::null_mut()
-        }
-        unsafe extern "system" fn fake_get_buf_cap(_env: JNIEnv, _b: jobject) -> i64 {
-            -1
         }
 
         let mut table_uninit = std::mem::MaybeUninit::<JNINativeInterface>::zeroed();
@@ -508,31 +408,12 @@ int main(void) {{ return 0; }}
             let p = table_uninit.as_mut_ptr();
             (*p).FindClass = fake_find_class;
             (*p).ThrowNew = fake_throw_new;
+            (*p).ExceptionClear = fake_exception_clear;
             (*p).NewGlobalRef = fake_new_global_ref;
+            (*p).DeleteGlobalRef = fake_delete_global_ref;
             (*p).DeleteLocalRef = fake_delete_local_ref;
             (*p).NewStringUTF = fake_new_string_utf;
-            (*p).GetStringUTFChars = fake_get_str_utf;
-            (*p).ReleaseStringUTFChars = fake_rel_str_utf;
-            (*p).GetArrayLength = fake_get_arr_len;
-            (*p).NewObjectArray = fake_new_obj_arr;
-            (*p).SetObjectArrayElement = fake_set_obj_elem;
-            (*p).NewByteArray = fake_new_prim_arr;
-            (*p).NewIntArray = fake_new_prim_arr;
-            (*p).GetByteArrayElements = fake_get_byte_elems;
-            (*p).GetShortArrayElements = fake_get_short_elems;
-            (*p).GetFloatArrayElements = fake_get_float_elems;
-            (*p).ReleaseByteArrayElements = fake_rel_byte_elems;
-            (*p).ReleaseShortArrayElements = fake_rel_short_elems;
-            (*p).ReleaseFloatArrayElements = fake_rel_float_elems;
-            (*p).GetByteArrayRegion = fake_get_byte_reg;
-            (*p).GetLongArrayRegion = fake_get_long_reg;
-            (*p).SetByteArrayRegion = fake_set_byte_reg;
-            (*p).SetIntArrayRegion = fake_set_int_reg;
-            (*p).SetLongArrayRegion = fake_set_long_reg;
-            (*p).SetFloatArrayRegion = fake_set_float_reg;
             (*p).ExceptionCheck = fake_exception_check;
-            (*p).GetDirectBufferAddress = fake_get_buf_addr;
-            (*p).GetDirectBufferCapacity = fake_get_buf_cap;
             table_uninit.assume_init()
         };
 
@@ -540,6 +421,19 @@ int main(void) {{ return 0; }}
         let env: JNIEnv = &mut fn_ptr;
 
         unsafe {
+            assert_eq!(Java_dev_azaeldrm_roar_Core_nativeAbiVersion(env, ptr::null_mut()), 1);
+            let j1 = Java_dev_azaeldrm_roar_Core_nativeNextJob(env, ptr::null_mut());
+            let j2 = Java_dev_azaeldrm_roar_Core_nativeNextJob(env, ptr::null_mut());
+            assert!(j1 >= 1 && j2 > j1);
+            assert_eq!(
+                Java_dev_azaeldrm_roar_Core_nativeIsSupported(env, ptr::null_mut(), 3, ptr::null_mut()),
+                JNI_TRUE
+            );
+            assert_eq!(
+                Java_dev_azaeldrm_roar_Core_nativeEngineIsHardwareYielded(env, ptr::null_mut(), 0),
+                JNI_FALSE
+            );
+
             let handle = Java_dev_azaeldrm_roar_Core_chunkerCreate(env, ptr::null_mut(), 2000);
             assert_ne!(handle, 0);
             let desc = Java_dev_azaeldrm_roar_Core_chunkerDescribe(env, ptr::null_mut(), handle);
@@ -549,12 +443,6 @@ int main(void) {{ return 0; }}
                 "expected non-empty chunker description"
             );
             Java_dev_azaeldrm_roar_Core_chunkerFree(env, ptr::null_mut(), handle);
-
-            let oom = Java_dev_azaeldrm_roar_SpeechCpu_nativeOutOfMemory(env, ptr::null_mut());
-            assert_eq!(oom, JNI_FALSE);
-            let st = Java_dev_azaeldrm_roar_SpeechCpu_lastStatus(env, ptr::null_mut());
-            assert!(!st.is_null());
-            assert_eq!(last_str().lock().unwrap().as_str(), "ok");
         }
     }
 }

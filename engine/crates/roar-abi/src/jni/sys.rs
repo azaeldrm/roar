@@ -6,6 +6,8 @@
 
 use std::ffi::{c_char, c_void};
 
+pub const JNI_OK: jint = 0;
+pub const JNI_EDETACHED: jint = -2;
 pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
 
 pub const JNI_FALSE: jboolean = 0;
@@ -32,7 +34,61 @@ pub type jshortArray = jobject;
 pub type jintArray = jobject;
 pub type jlongArray = jobject;
 pub type jfloatArray = jobject;
+pub type jdoubleArray = jobject;
 pub type jobjectArray = jobject;
+
+pub enum _jmethodID {}
+pub type jmethodID = *mut _jmethodID;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union jvalue {
+    pub z: jboolean,
+    pub b: jbyte,
+    pub c: u16,
+    pub s: jshort,
+    pub i: jint,
+    pub j: jlong,
+    pub f: jfloat,
+    pub d: jdouble,
+    pub l: jobject,
+}
+
+impl jvalue {
+    #[inline]
+    pub const fn int(v: jint) -> Self {
+        Self { i: v }
+    }
+    #[inline]
+    pub const fn long(v: jlong) -> Self {
+        Self { j: v }
+    }
+    #[inline]
+    pub const fn double(v: jdouble) -> Self {
+        Self { d: v }
+    }
+    #[inline]
+    pub const fn obj(v: jobject) -> Self {
+        Self { l: v }
+    }
+}
+
+pub type JavaVM = *mut *const JNIInvokeInterface;
+
+#[repr(C)]
+pub struct JNIInvokeInterface {
+    pub reserved0: *const c_void,
+    pub reserved1: *const c_void,
+    pub reserved2: *const c_void,
+    pub DestroyJavaVM: *const c_void,
+    pub AttachCurrentThread:
+        unsafe extern "system" fn(vm: JavaVM, penv: *mut *mut c_void, args: *mut c_void) -> jint,
+    pub DetachCurrentThread: unsafe extern "system" fn(vm: JavaVM) -> jint,
+    pub GetEnv:
+        unsafe extern "system" fn(vm: JavaVM, penv: *mut *mut c_void, version: jint) -> jint,
+    pub AttachCurrentThreadAsDaemon:
+        unsafe extern "system" fn(vm: JavaVM, penv: *mut *mut c_void, args: *mut c_void) -> jint,
+}
 
 pub type JNIEnv = *mut *const JNINativeInterface;
 
@@ -63,14 +119,14 @@ pub struct JNINativeInterface {
     // 15..=20
     pub ExceptionOccurred: *const c_void,
     pub ExceptionDescribe: *const c_void,
-    pub ExceptionClear: *const c_void,
+    pub ExceptionClear: unsafe extern "system" fn(env: JNIEnv),
     pub FatalError: *const c_void,
     pub PushLocalFrame: *const c_void,
     pub PopLocalFrame: *const c_void,
 
     // 21..=26
     pub NewGlobalRef: unsafe extern "system" fn(env: JNIEnv, lobj: jobject) -> jobject,
-    pub DeleteGlobalRef: *const c_void,
+    pub DeleteGlobalRef: unsafe extern "system" fn(env: JNIEnv, gref: jobject),
     pub DeleteLocalRef: unsafe extern "system" fn(env: JNIEnv, obj: jobject),
     pub IsSameObject: *const c_void,
     pub NewLocalRef: *const c_void,
@@ -81,9 +137,14 @@ pub struct JNINativeInterface {
     pub NewObject: *const c_void,
     pub NewObjectV: *const c_void,
     pub NewObjectA: *const c_void,
-    pub GetObjectClass: *const c_void,
+    pub GetObjectClass: unsafe extern "system" fn(env: JNIEnv, obj: jobject) -> jclass,
     pub IsInstanceOf: *const c_void,
-    pub GetMethodID: *const c_void,
+    pub GetMethodID: unsafe extern "system" fn(
+        env: JNIEnv,
+        clazz: jclass,
+        name: *const c_char,
+        sig: *const c_char,
+    ) -> jmethodID,
 
     // 34..=63: Call<Type>Method{,V,A} (10 types * 3)
     pub CallObjectMethod: *const c_void,
@@ -91,7 +152,12 @@ pub struct JNINativeInterface {
     pub CallObjectMethodA: *const c_void,
     pub CallBooleanMethod: *const c_void,
     pub CallBooleanMethodV: *const c_void,
-    pub CallBooleanMethodA: *const c_void,
+    pub CallBooleanMethodA: unsafe extern "system" fn(
+        env: JNIEnv,
+        obj: jobject,
+        methodID: jmethodID,
+        args: *const jvalue,
+    ) -> jboolean,
     pub CallByteMethod: *const c_void,
     pub CallByteMethodV: *const c_void,
     pub CallByteMethodA: *const c_void,
@@ -115,7 +181,12 @@ pub struct JNINativeInterface {
     pub CallDoubleMethodA: *const c_void,
     pub CallVoidMethod: *const c_void,
     pub CallVoidMethodV: *const c_void,
-    pub CallVoidMethodA: *const c_void,
+    pub CallVoidMethodA: unsafe extern "system" fn(
+        env: JNIEnv,
+        obj: jobject,
+        methodID: jmethodID,
+        args: *const jvalue,
+    ),
 
     // 64..=93: CallNonvirtual<Type>Method{,V,A} (10 types * 3)
     pub CallNonvirtualObjectMethod: *const c_void,
@@ -341,7 +412,13 @@ pub struct JNINativeInterface {
         len: jsize,
         buf: *mut jlong,
     ),
-    pub GetFloatArrayRegion: *const c_void,
+    pub GetFloatArrayRegion: unsafe extern "system" fn(
+        env: JNIEnv,
+        array: jfloatArray,
+        start: jsize,
+        len: jsize,
+        buf: *mut jfloat,
+    ),
     pub GetDoubleArrayRegion: *const c_void,
 
     // 207..=214: Set<Prim>ArrayRegion
@@ -376,7 +453,13 @@ pub struct JNINativeInterface {
         len: jsize,
         buf: *const jfloat,
     ),
-    pub SetDoubleArrayRegion: *const c_void,
+    pub SetDoubleArrayRegion: unsafe extern "system" fn(
+        env: JNIEnv,
+        array: jdoubleArray,
+        start: jsize,
+        len: jsize,
+        buf: *const jdouble,
+    ),
 
     // 215..=227
     pub RegisterNatives: *const c_void,
@@ -412,6 +495,15 @@ pub(crate) unsafe fn table(env: JNIEnv) -> &'static JNINativeInterface {
 #[inline]
 pub(crate) unsafe fn exception_check(env: JNIEnv) -> bool {
     unsafe { (table(env).ExceptionCheck)(env) != JNI_FALSE }
+}
+
+#[inline]
+pub(crate) unsafe fn exception_clear(env: JNIEnv) {
+    unsafe {
+        if exception_check(env) {
+            (table(env).ExceptionClear)(env);
+        }
+    }
 }
 
 #[inline]

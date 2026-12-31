@@ -7,22 +7,20 @@ use std::ptr;
 use std::slice;
 
 use roar_core::audio::{Live, LiveParams, LiveUpdate};
-use roar_core::BackendKind;
+use roar_core::{BackendKind, Route};
 
 use crate::engine::{
-    roar_engine_backend, roar_result_free, roar_result_language, roar_result_text,
-    roar_result_timings, roar_run_params_init, roar_transcribe,
+    roar_result_free, roar_result_init, roar_transcribe, roar_transcribe_params_init, RoarEngine,
 };
 use crate::types::{
-    copy_field_if_present, write_sized_struct, RoarCanceller, RoarEngine, RoarFinish, RoarLiveFed,
-    RoarLiveJob, RoarLiveParams, RoarLiveUpdate, RoarResultHandle, RoarRunParams,
-    ROAR_ERR_CANCELLED, ROAR_ERR_FAILED, ROAR_ERR_INVALID_ARG, ROAR_OK,
+    copy_field_if_present, init_sized_with_default, write_sized_struct, RoarFinish, RoarLiveFed,
+    RoarLiveJob, RoarLiveParams, RoarLiveUpdate, RoarResult, RoarTranscribeParams,
+    ROAR_ERR_CANCELLED, ROAR_ERR_INTERNAL, ROAR_ERR_INVALID_USE, ROAR_OK,
 };
+use crate::{clear_last_error, sanitize_cstring, set_last_error};
 
 pub struct RoarLive {
     inner: Live,
-    // Worker-thread-only buffers so returned `*const c_char` pointers live until the worker's
-    // next call on this `RoarLive`, and `feed`/`finish` never contend with them.
     step_audio: Vec<f32>,
     job_hints: Option<CString>,
     job_language: Option<CString>,
@@ -45,9 +43,9 @@ impl RoarLive {
     }
 
     fn store_update(&mut self, u: LiveUpdate, ran: bool) -> RoarLiveUpdate {
-        self.update_committed = to_cstring(&u.committed);
-        self.update_partial = to_cstring(&u.partial);
-        self.update_language = u.language.as_deref().map(to_cstring);
+        self.update_committed = sanitize_cstring(&u.committed);
+        self.update_partial = sanitize_cstring(&u.partial);
+        self.update_language = u.language.as_deref().map(sanitize_cstring);
         RoarLiveUpdate {
             struct_size: size_of::<RoarLiveUpdate>(),
             committed: self.update_committed.as_ptr(),
@@ -63,10 +61,6 @@ impl RoarLive {
     }
 }
 
-fn to_cstring(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', " ")).unwrap())
-}
-
 unsafe fn cstr_to_opt_string(p: *const c_char) -> Option<String> {
     if p.is_null() {
         None
@@ -75,15 +69,11 @@ unsafe fn cstr_to_opt_string(p: *const c_char) -> Option<String> {
     }
 }
 
-struct ResultGuard(*mut RoarResultHandle);
-
-impl Drop for ResultGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                roar_result_free(self.0);
-            }
-        }
+fn route_to_backend(route: i32) -> BackendKind {
+    match Route::from_i32(route).unwrap_or(Route::Cpu) {
+        Route::Npu => BackendKind::Hexagon,
+        Route::Gpu => BackendKind::Vulkan,
+        Route::Cpu | Route::Auto => BackendKind::Cpu,
     }
 }
 
@@ -151,39 +141,11 @@ fn unpack_live_params(src: *const RoarLiveParams) -> Option<RoarLiveParams> {
     Some(dst)
 }
 
-unsafe fn init_sized_zero<T>(p: *mut T) {
-    if p.is_null() {
-        return;
-    }
-    unsafe {
-        ptr::write_bytes(p as *mut u8, 0, size_of::<T>());
-        *(p as *mut usize) = size_of::<T>();
-    }
-}
-
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_live_params_init_sized(
-    params: *mut RoarLiveParams,
-    struct_size: usize,
-) {
+pub unsafe extern "C" fn roar_live_params_init(p: *mut RoarLiveParams, struct_size: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if params.is_null() || struct_size == 0 {
-            return;
-        }
-        unsafe {
-            ptr::write_bytes(params as *mut u8, 0, struct_size);
-            if struct_size < size_of::<usize>() {
-                return;
-            }
-            let defaults = RoarLiveParams::default();
-            let copy_n = struct_size.min(size_of::<RoarLiveParams>());
-            ptr::copy_nonoverlapping(
-                &defaults as *const RoarLiveParams as *const u8,
-                params as *mut u8,
-                copy_n,
-            );
-            (*params).struct_size = struct_size;
-        }
+        let defaults = RoarLiveParams::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
@@ -191,6 +153,7 @@ pub unsafe extern "C" fn roar_live_params_init_sized(
 pub unsafe extern "C" fn roar_live_create(params: *const RoarLiveParams) -> *mut RoarLive {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(full) = unpack_live_params(params) else {
+            set_last_error("invalid live_params struct_size");
             return ptr::null_mut();
         };
         let core_params = LiveParams {
@@ -204,8 +167,10 @@ pub unsafe extern "C" fn roar_live_create(params: *const RoarLiveParams) -> *mut
             language: unsafe { cstr_to_opt_string(full.language) }.unwrap_or_default(),
         };
         if !Live::valid_params(&core_params) {
+            set_last_error("invalid live parameters");
             return ptr::null_mut();
         }
+        clear_last_error();
         Box::into_raw(Box::new(RoarLive::new(core_params)))
     }))
     .unwrap_or(ptr::null_mut())
@@ -223,23 +188,26 @@ pub unsafe extern "C" fn roar_live_free(live: *mut RoarLive) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_live_fed_init(fed: *mut RoarLiveFed) {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        init_sized_zero(fed);
+pub unsafe extern "C" fn roar_live_fed_init(p: *mut RoarLiveFed, struct_size: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let defaults = RoarLiveFed::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_live_update_init(update: *mut RoarLiveUpdate) {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        init_sized_zero(update);
+pub unsafe extern "C" fn roar_live_update_init(p: *mut RoarLiveUpdate, struct_size: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let defaults = RoarLiveUpdate::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_live_job_init(job: *mut RoarLiveJob) {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        init_sized_zero(job);
+pub unsafe extern "C" fn roar_live_job_init(p: *mut RoarLiveJob, struct_size: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let defaults = RoarLiveJob::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
@@ -255,7 +223,8 @@ pub unsafe extern "C" fn roar_live_feed(
             || (count > 0 && pcm.is_null())
             || (!out.is_null() && unsafe { *(out as *const usize) } < size_of::<usize>())
         {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_feed arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let samples = if count == 0 {
             &[]
@@ -264,8 +233,12 @@ pub unsafe extern "C" fn roar_live_feed(
         };
         let fed = match unsafe { (*live).inner.feed(samples) } {
             Ok(f) => f,
-            Err(status) => return status as i32,
+            Err(status) => {
+                set_last_error("live session already finished");
+                return status as i32;
+            }
         };
+        clear_last_error();
         if out.is_null() {
             return ROAR_OK;
         }
@@ -277,7 +250,7 @@ pub unsafe extern "C" fn roar_live_feed(
         };
         unsafe { write_sized_struct(&c_fed, out) }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }
 
 #[unsafe(no_mangle)]
@@ -292,7 +265,8 @@ pub unsafe extern "C" fn roar_live_feed_float(
             || (count > 0 && samples.is_null())
             || (!out.is_null() && unsafe { *(out as *const usize) } < size_of::<usize>())
         {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_feed_float arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let slice = if count == 0 {
             &[]
@@ -301,8 +275,12 @@ pub unsafe extern "C" fn roar_live_feed_float(
         };
         let fed = match unsafe { (*live).inner.feed_float(slice) } {
             Ok(f) => f,
-            Err(status) => return status as i32,
+            Err(status) => {
+                set_last_error("live session already finished");
+                return status as i32;
+            }
         };
+        clear_last_error();
         if out.is_null() {
             return ROAR_OK;
         }
@@ -314,7 +292,7 @@ pub unsafe extern "C" fn roar_live_feed_float(
         };
         unsafe { write_sized_struct(&c_fed, out) }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }
 
 #[unsafe(no_mangle)]
@@ -327,20 +305,25 @@ pub unsafe extern "C" fn roar_live_finish(
         if live.is_null()
             || (!out.is_null() && unsafe { *(out as *const usize) } < size_of::<usize>())
         {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_finish arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let hints_opt = unsafe { cstr_to_opt_string(hints) };
         let finish = match unsafe { (*live).inner.finish(hints_opt.as_deref()) } {
             Ok(f) => f,
-            Err(status) => return status as i32,
+            Err(status) => {
+                set_last_error("live_finish failed");
+                return status as i32;
+            }
         };
+        clear_last_error();
         if out.is_null() {
             return ROAR_OK;
         }
         let c_finish = RoarFinish::from(finish);
         unsafe { write_sized_struct(&c_finish, out) }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }
 
 #[unsafe(no_mangle)]
@@ -354,8 +337,8 @@ pub unsafe extern "C" fn roar_live_next(live: *mut RoarLive, job: *mut RoarLiveJ
         let Some(due) = l.inner.next() else {
             return 0;
         };
-        l.job_hints = due.hints.as_deref().map(to_cstring);
-        l.job_language = due.language.as_deref().map(to_cstring);
+        l.job_hints = due.hints.as_deref().map(sanitize_cstring);
+        l.job_language = due.language.as_deref().map(sanitize_cstring);
         let c_job = RoarLiveJob {
             struct_size: size_of::<RoarLiveJob>(),
             final_phrase: i32::from(due.final_phrase),
@@ -385,7 +368,8 @@ pub unsafe extern "C" fn roar_live_audio(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if live.is_null() || out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_audio arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let buf = if capacity == 0 {
             &mut []
@@ -393,12 +377,14 @@ pub unsafe extern "C" fn roar_live_audio(
             unsafe { slice::from_raw_parts_mut(out, capacity) }
         };
         if unsafe { (*live).inner.audio(buf) } {
+            clear_last_error();
             ROAR_OK
         } else {
-            ROAR_ERR_INVALID_ARG
+            set_last_error("no pending live job or output buffer too small");
+            ROAR_ERR_INVALID_USE
         }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }
 
 #[unsafe(no_mangle)]
@@ -407,42 +393,59 @@ pub unsafe extern "C" fn roar_live_accept(
     text: *const c_char,
     language: *const c_char,
     ms: f64,
-    backend: i32,
+    route: i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if live.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("live handle is NULL");
+            return ROAR_ERR_INVALID_USE;
         }
         let text_opt = unsafe { cstr_to_opt_string(text) };
         let lang_opt = unsafe { cstr_to_opt_string(language) };
-        let kind = BackendKind::from_i32(backend).unwrap_or(BackendKind::Cpu);
-        unsafe { (*live).inner.accept(text_opt.as_deref(), lang_opt.as_deref(), ms, kind) as i32 }
+        let kind = route_to_backend(route);
+        let st =
+            unsafe { (*live).inner.accept(text_opt.as_deref(), lang_opt.as_deref(), ms, kind) }
+                as i32;
+        if st == ROAR_OK {
+            clear_last_error();
+        } else {
+            set_last_error("live_accept failed");
+        }
+        st
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_live_text(
-    live: *mut RoarLive,
-    out: *mut RoarLiveUpdate,
-) -> i32 {
+pub unsafe extern "C" fn roar_live_text(live: *mut RoarLive, out: *mut RoarLiveUpdate) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if live.is_null() || out.is_null() || unsafe { *(out as *const usize) } < size_of::<usize>()
         {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_text arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let l = unsafe { &mut *live };
         let update = l.inner.text();
         let c_update = l.store_update(update, false);
+        clear_last_error();
         unsafe { write_sized_struct(&c_update, out) }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
+}
+
+struct ResultGuard(RoarResult);
+
+impl Drop for ResultGuard {
+    fn drop(&mut self) {
+        unsafe {
+            roar_result_free(&mut self.0);
+        }
+    }
 }
 
 unsafe fn live_step_inner(
     l: &mut RoarLive,
     engine: *mut RoarEngine,
-    canceller: *mut RoarCanceller,
     job: i64,
     ran: &mut bool,
 ) -> i32 {
@@ -452,41 +455,42 @@ unsafe fn live_step_inner(
     *ran = true;
     l.step_audio.resize(due.samples, 0.0);
     if !l.inner.audio(&mut l.step_audio[..due.samples]) {
-        return ROAR_ERR_FAILED;
+        set_last_error("failed to copy live job audio");
+        return ROAR_ERR_INTERNAL;
     }
 
-    let hints_c = due.hints.as_deref().map(to_cstring);
-    let lang_c = due.language.as_deref().map(to_cstring);
-    let mut run = RoarRunParams::default();
+    let hints_c = due.hints.as_deref().map(sanitize_cstring);
+    let lang_c = due.language.as_deref().map(sanitize_cstring);
+    let mut params = RoarTranscribeParams::default();
     unsafe {
-        roar_run_params_init(&mut run);
+        roar_transcribe_params_init(&mut params, size_of::<RoarTranscribeParams>());
     }
-    run.hints = hints_c.as_deref().map_or(ptr::null(), CStr::as_ptr);
-    run.language = lang_c.as_deref().map_or(ptr::null(), CStr::as_ptr);
-    run.canceller = canceller;
-    run.job = job;
+    params.samples = l.step_audio.as_ptr();
+    params.sample_count = due.samples;
+    params.job = job;
+    params.hints = hints_c.as_deref().map_or(ptr::null(), CStr::as_ptr);
+    params.language = lang_c.as_deref().map_or(ptr::null(), CStr::as_ptr);
 
-    let mut raw: *mut RoarResultHandle = ptr::null_mut();
-    let status = unsafe {
-        roar_transcribe(engine, l.step_audio.as_ptr(), due.samples, &run, &mut raw)
-    };
-    let _guard = ResultGuard(raw);
+    let mut res = RoarResult::default();
+    unsafe {
+        roar_result_init(&mut res, size_of::<RoarResult>());
+    }
+    let status = unsafe { roar_transcribe(engine, &params, &mut res) };
+    let guard = ResultGuard(res);
     if status == ROAR_ERR_CANCELLED {
         return status;
     }
     let text_opt = if status == ROAR_OK {
-        unsafe { cstr_to_opt_string(roar_result_text(raw)) }
+        unsafe { cstr_to_opt_string(guard.0.text) }
     } else {
         None
     };
-    let lang_opt = unsafe { cstr_to_opt_string(roar_result_language(raw)) };
-    let total_ms = unsafe { roar_result_timings(raw).total_ms };
-    let backend =
-        BackendKind::from_i32(unsafe { roar_engine_backend(engine) }).unwrap_or(BackendKind::Cpu);
+    let lang_opt = unsafe { cstr_to_opt_string(guard.0.language) };
+    let total_ms = guard.0.total_ms;
+    let kind = route_to_backend(guard.0.route);
     let accepted = l
         .inner
-        .accept(text_opt.as_deref(), lang_opt.as_deref(), total_ms, backend)
-        as i32;
+        .accept(text_opt.as_deref(), lang_opt.as_deref(), total_ms, kind) as i32;
     if status != ROAR_OK && due.final_phrase {
         status
     } else {
@@ -498,7 +502,6 @@ unsafe fn live_step_inner(
 pub unsafe extern "C" fn roar_live_step(
     live: *mut RoarLive,
     engine: *mut RoarEngine,
-    canceller: *mut RoarCanceller,
     job: i64,
     out: *mut RoarLiveUpdate,
 ) -> i32 {
@@ -508,11 +511,12 @@ pub unsafe extern "C" fn roar_live_step(
             || out.is_null()
             || unsafe { *(out as *const usize) } < size_of::<usize>()
         {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid live_step arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let l = unsafe { &mut *live };
         let mut ran = false;
-        let status = unsafe { live_step_inner(l, engine, canceller, job, &mut ran) };
+        let status = unsafe { live_step_inner(l, engine, job, &mut ran) };
         let update = l.inner.text();
         let c_update = l.store_update(update, ran);
         let written = unsafe { write_sized_struct(&c_update, out) };
@@ -522,5 +526,5 @@ pub unsafe extern "C" fn roar_live_step(
             written
         }
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or(ROAR_ERR_INTERNAL)
 }

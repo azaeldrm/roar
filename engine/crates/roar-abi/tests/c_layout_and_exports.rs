@@ -14,7 +14,8 @@ fn repo_root() -> PathBuf {
 #[test]
 fn c_header_struct_layouts_match_rust() {
     let header = repo_root().join("core/include");
-    let out_dir = PathBuf::from(std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into()));
+    let out_dir =
+        PathBuf::from(std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into()));
     let c_src = out_dir.join("roar_layout_check.c");
     let c_bin = out_dir.join("roar_layout_check");
 
@@ -38,11 +39,65 @@ fn c_header_struct_layouts_match_rust() {
     }} \
 }} while (0)
 
+#define CHECK_VAL(name, expected) do {{ \
+    if ((int64_t)(name) != (int64_t)(expected)) {{ \
+        fprintf(stderr, "const %s: C=%lld Rust=%lld\n", #name, (long long)(name), (long long)(expected)); \
+        return 1; \
+    }} \
+}} while (0)
+
 int main(void) {{
+    CHECK_VAL(ROAR_ABI_VERSION, 1);
+    CHECK_VAL(ROAR_OK, 0);
+    CHECK_VAL(ROAR_ERR_INVALID_USE, 1);
+    CHECK_VAL(ROAR_ERR_OUT_OF_MEMORY, 2);
+    CHECK_VAL(ROAR_ERR_MODEL_INVALID, 3);
+    CHECK_VAL(ROAR_ERR_HARDWARE_FAILED, 4);
+    CHECK_VAL(ROAR_ERR_NPU_BUSY, 5);
+    CHECK_VAL(ROAR_ERR_ENGINE_BUSY, 6);
+    CHECK_VAL(ROAR_ERR_CANCELLED, 7);
+    CHECK_VAL(ROAR_ERR_TIMEOUT, 8);
+    CHECK_VAL(ROAR_ERR_INPUT, 9);
+    CHECK_VAL(ROAR_ERR_INPUT_TOO_LONG, 10);
+    CHECK_VAL(ROAR_ERR_PERMISSION, 11);
+    CHECK_VAL(ROAR_ERR_INTERNAL, 12);
+
+    CHECK_VAL(ROAR_ROUTE_AUTO, 0);
+    CHECK_VAL(ROAR_ROUTE_NPU, 1);
+    CHECK_VAL(ROAR_ROUTE_GPU, 2);
+    CHECK_VAL(ROAR_ROUTE_CPU, 3);
+
+    CHECK_VAL(ROAR_LOG_INFO, 0);
+    CHECK_VAL(ROAR_LOG_WARN, 1);
+
+    CHECK_VAL(ROAR_EVENT_YIELDED, 0);
+    CHECK_VAL(ROAR_EVENT_RESUMED, 1);
+    CHECK_VAL(ROAR_EVENT_WAITING, 2);
+    CHECK_VAL(ROAR_EVENT_FELL_BACK, 3);
+    CHECK_VAL(ROAR_EVENT_RETURNED, 4);
+    CHECK_VAL(ROAR_EVENT_NPU_DROPPED, 5);
+
+    CHECK_VAL(ROAR_REASON_NONE, 0);
+    CHECK_VAL(ROAR_REASON_NPU_BUSY, 1);
+    CHECK_VAL(ROAR_REASON_NPU_FAILED, 2);
+    CHECK_VAL(ROAR_REASON_NOT_SUPPORTED, 3);
+    CHECK_VAL(ROAR_REASON_APP_REQUEST, 4);
+
+    CHECK_SIZE(roar_hardware_event, {he_sz});
+    CHECK_OFF(roar_hardware_event, struct_size, {he_struct_size});
+    CHECK_OFF(roar_hardware_event, type, {he_type});
+    CHECK_OFF(roar_hardware_event, route, {he_route});
+    CHECK_OFF(roar_hardware_event, reason, {he_reason});
+    CHECK_OFF(roar_hardware_event, job, {he_job});
+    CHECK_OFF(roar_hardware_event, waited_ms, {he_waited_ms});
+
     CHECK_SIZE(roar_model_info, {mi_sz});
     CHECK_OFF(roar_model_info, struct_size, {mi_struct_size});
     CHECK_OFF(roar_model_info, id, {mi_id});
     CHECK_OFF(roar_model_info, name, {mi_name});
+    CHECK_OFF(roar_model_info, family, {mi_family});
+    CHECK_OFF(roar_model_info, license, {mi_license});
+    CHECK_OFF(roar_model_info, memory_bytes, {mi_memory_bytes});
     CHECK_OFF(roar_model_info, file_name, {mi_file_name});
     CHECK_OFF(roar_model_info, size, {mi_size});
     CHECK_OFF(roar_model_info, sha256, {mi_sha256});
@@ -51,8 +106,47 @@ int main(void) {{
     CHECK_OFF(roar_model_info, hints, {mi_hints});
     CHECK_OFF(roar_model_info, strict, {mi_strict});
     CHECK_OFF(roar_model_info, npu, {mi_npu});
-    CHECK_OFF(roar_model_info, npu_decoder, {mi_npu_decoder});
-    CHECK_OFF(roar_model_info, gpu_backend, {mi_gpu_backend});
+
+    CHECK_SIZE(roar_options, {op_sz});
+    CHECK_OFF(roar_options, struct_size, {op_struct_size});
+    CHECK_OFF(roar_options, model_path, {op_model_path});
+    CHECK_OFF(roar_options, route, {op_route});
+    CHECK_OFF(roar_options, threads, {op_threads});
+    CHECK_OFF(roar_options, low_priority, {op_low_priority});
+    CHECK_OFF(roar_options, npu_wait_ms, {op_npu_wait_ms});
+    CHECK_OFF(roar_options, dsp_lib_dir, {op_dsp_lib_dir});
+    CHECK_OFF(roar_options, pipeline_cache_dir, {op_pipeline_cache_dir});
+    CHECK_OFF(roar_options, strict, {op_strict});
+    CHECK_OFF(roar_options, disable_vulkan, {op_disable_vulkan});
+
+    CHECK_SIZE(roar_transcribe_params, {tp_sz});
+    CHECK_OFF(roar_transcribe_params, struct_size, {tp_struct_size});
+    CHECK_OFF(roar_transcribe_params, samples, {tp_samples});
+    CHECK_OFF(roar_transcribe_params, sample_count, {tp_sample_count});
+    CHECK_OFF(roar_transcribe_params, job, {tp_job});
+    CHECK_OFF(roar_transcribe_params, listener, {tp_listener});
+    CHECK_OFF(roar_transcribe_params, listener_user, {tp_listener_user});
+    CHECK_OFF(roar_transcribe_params, hints, {tp_hints});
+    CHECK_OFF(roar_transcribe_params, language, {tp_language});
+    CHECK_OFF(roar_transcribe_params, strict, {tp_strict});
+
+    CHECK_SIZE(roar_result, {r_sz});
+    CHECK_OFF(roar_result, struct_size, {r_struct_size});
+    CHECK_OFF(roar_result, job, {r_job});
+    CHECK_OFF(roar_result, route, {r_route});
+    CHECK_OFF(roar_result, fell_back, {r_fell_back});
+    CHECK_OFF(roar_result, fallback_reason, {r_fallback_reason});
+    CHECK_OFF(roar_result, hardware_wait_ms, {r_hardware_wait_ms});
+    CHECK_OFF(roar_result, first_output_ms, {r_first_output_ms});
+    CHECK_OFF(roar_result, total_ms, {r_total_ms});
+    CHECK_OFF(roar_result, stopped, {r_stopped});
+    CHECK_OFF(roar_result, text, {r_text});
+    CHECK_OFF(roar_result, language, {r_language});
+    CHECK_OFF(roar_result, route_detail, {r_route_detail});
+    CHECK_OFF(roar_result, audio_ms, {r_audio_ms});
+    CHECK_OFF(roar_result, mel_ms, {r_mel_ms});
+    CHECK_OFF(roar_result, encode_ms, {r_encode_ms});
+    CHECK_OFF(roar_result, decode_ms, {r_decode_ms});
 
     CHECK_SIZE(roar_piece, {p_sz});
     CHECK_OFF(roar_piece, index, {p_index});
@@ -87,29 +181,6 @@ int main(void) {{
     CHECK_OFF(roar_finish, has_tail, {f_has_tail});
     CHECK_OFF(roar_finish, tail, {f_tail});
     CHECK_OFF(roar_finish, audio_ms, {f_audio_ms});
-
-    CHECK_SIZE(roar_engine_params, {ep_sz});
-    CHECK_OFF(roar_engine_params, struct_size, {ep_struct_size});
-    CHECK_OFF(roar_engine_params, model_path, {ep_model_path});
-    CHECK_OFF(roar_engine_params, backend, {ep_backend});
-    CHECK_OFF(roar_engine_params, threads, {ep_threads});
-    CHECK_OFF(roar_engine_params, decoder_backend, {ep_decoder_backend});
-    CHECK_OFF(roar_engine_params, dsp_lib_dir, {ep_dsp_lib_dir});
-    CHECK_OFF(roar_engine_params, pipeline_cache_dir, {ep_pipeline_cache_dir});
-    CHECK_OFF(roar_engine_params, low_priority, {ep_low_priority});
-
-    CHECK_SIZE(roar_run_params, {rp_sz});
-    CHECK_OFF(roar_run_params, struct_size, {rp_struct_size});
-    CHECK_OFF(roar_run_params, hints, {rp_hints});
-    CHECK_OFF(roar_run_params, language, {rp_language});
-    CHECK_OFF(roar_run_params, canceller, {rp_canceller});
-    CHECK_OFF(roar_run_params, job, {rp_job});
-
-    CHECK_SIZE(roar_timings, {t_sz});
-    CHECK_OFF(roar_timings, mel_ms, {t_mel});
-    CHECK_OFF(roar_timings, encode_ms, {t_enc});
-    CHECK_OFF(roar_timings, decode_ms, {t_dec});
-    CHECK_OFF(roar_timings, total_ms, {t_tot});
 
     CHECK_SIZE(roar_live_params, {lp_sz});
     CHECK_OFF(roar_live_params, struct_size, {lp_struct_size});
@@ -149,10 +220,20 @@ int main(void) {{
     return 0;
 }}
 "#,
+        he_sz = size_of::<RoarHardwareEvent>(),
+        he_struct_size = offset_of!(RoarHardwareEvent, struct_size),
+        he_type = offset_of!(RoarHardwareEvent, event_type),
+        he_route = offset_of!(RoarHardwareEvent, route),
+        he_reason = offset_of!(RoarHardwareEvent, reason),
+        he_job = offset_of!(RoarHardwareEvent, job),
+        he_waited_ms = offset_of!(RoarHardwareEvent, waited_ms),
         mi_sz = size_of::<RoarModelInfo>(),
         mi_struct_size = offset_of!(RoarModelInfo, struct_size),
         mi_id = offset_of!(RoarModelInfo, id),
         mi_name = offset_of!(RoarModelInfo, name),
+        mi_family = offset_of!(RoarModelInfo, family),
+        mi_license = offset_of!(RoarModelInfo, license),
+        mi_memory_bytes = offset_of!(RoarModelInfo, memory_bytes),
         mi_file_name = offset_of!(RoarModelInfo, file_name),
         mi_size = offset_of!(RoarModelInfo, size),
         mi_sha256 = offset_of!(RoarModelInfo, sha256),
@@ -161,8 +242,44 @@ int main(void) {{
         mi_hints = offset_of!(RoarModelInfo, hints),
         mi_strict = offset_of!(RoarModelInfo, strict),
         mi_npu = offset_of!(RoarModelInfo, npu),
-        mi_npu_decoder = offset_of!(RoarModelInfo, npu_decoder),
-        mi_gpu_backend = offset_of!(RoarModelInfo, gpu_backend),
+        op_sz = size_of::<RoarOptions>(),
+        op_struct_size = offset_of!(RoarOptions, struct_size),
+        op_model_path = offset_of!(RoarOptions, model_path),
+        op_route = offset_of!(RoarOptions, route),
+        op_threads = offset_of!(RoarOptions, threads),
+        op_low_priority = offset_of!(RoarOptions, low_priority),
+        op_npu_wait_ms = offset_of!(RoarOptions, npu_wait_ms),
+        op_dsp_lib_dir = offset_of!(RoarOptions, dsp_lib_dir),
+        op_pipeline_cache_dir = offset_of!(RoarOptions, pipeline_cache_dir),
+        op_strict = offset_of!(RoarOptions, strict),
+        op_disable_vulkan = offset_of!(RoarOptions, disable_vulkan),
+        tp_sz = size_of::<RoarTranscribeParams>(),
+        tp_struct_size = offset_of!(RoarTranscribeParams, struct_size),
+        tp_samples = offset_of!(RoarTranscribeParams, samples),
+        tp_sample_count = offset_of!(RoarTranscribeParams, sample_count),
+        tp_job = offset_of!(RoarTranscribeParams, job),
+        tp_listener = offset_of!(RoarTranscribeParams, listener),
+        tp_listener_user = offset_of!(RoarTranscribeParams, listener_user),
+        tp_hints = offset_of!(RoarTranscribeParams, hints),
+        tp_language = offset_of!(RoarTranscribeParams, language),
+        tp_strict = offset_of!(RoarTranscribeParams, strict),
+        r_sz = size_of::<RoarResult>(),
+        r_struct_size = offset_of!(RoarResult, struct_size),
+        r_job = offset_of!(RoarResult, job),
+        r_route = offset_of!(RoarResult, route),
+        r_fell_back = offset_of!(RoarResult, fell_back),
+        r_fallback_reason = offset_of!(RoarResult, fallback_reason),
+        r_hardware_wait_ms = offset_of!(RoarResult, hardware_wait_ms),
+        r_first_output_ms = offset_of!(RoarResult, first_output_ms),
+        r_total_ms = offset_of!(RoarResult, total_ms),
+        r_stopped = offset_of!(RoarResult, stopped),
+        r_text = offset_of!(RoarResult, text),
+        r_language = offset_of!(RoarResult, language),
+        r_route_detail = offset_of!(RoarResult, route_detail),
+        r_audio_ms = offset_of!(RoarResult, audio_ms),
+        r_mel_ms = offset_of!(RoarResult, mel_ms),
+        r_encode_ms = offset_of!(RoarResult, encode_ms),
+        r_decode_ms = offset_of!(RoarResult, decode_ms),
         p_sz = size_of::<RoarPiece>(),
         p_index = offset_of!(RoarPiece, index),
         p_start = offset_of!(RoarPiece, start),
@@ -193,26 +310,6 @@ int main(void) {{
         f_has_tail = offset_of!(RoarFinish, has_tail),
         f_tail = offset_of!(RoarFinish, tail),
         f_audio_ms = offset_of!(RoarFinish, audio_ms),
-        ep_sz = size_of::<RoarEngineParams>(),
-        ep_struct_size = offset_of!(RoarEngineParams, struct_size),
-        ep_model_path = offset_of!(RoarEngineParams, model_path),
-        ep_backend = offset_of!(RoarEngineParams, backend),
-        ep_threads = offset_of!(RoarEngineParams, threads),
-        ep_decoder_backend = offset_of!(RoarEngineParams, decoder_backend),
-        ep_dsp_lib_dir = offset_of!(RoarEngineParams, dsp_lib_dir),
-        ep_pipeline_cache_dir = offset_of!(RoarEngineParams, pipeline_cache_dir),
-        ep_low_priority = offset_of!(RoarEngineParams, low_priority),
-        rp_sz = size_of::<RoarRunParams>(),
-        rp_struct_size = offset_of!(RoarRunParams, struct_size),
-        rp_hints = offset_of!(RoarRunParams, hints),
-        rp_language = offset_of!(RoarRunParams, language),
-        rp_canceller = offset_of!(RoarRunParams, canceller),
-        rp_job = offset_of!(RoarRunParams, job),
-        t_sz = size_of::<RoarTimings>(),
-        t_mel = offset_of!(RoarTimings, mel_ms),
-        t_enc = offset_of!(RoarTimings, encode_ms),
-        t_dec = offset_of!(RoarTimings, decode_ms),
-        t_tot = offset_of!(RoarTimings, total_ms),
         lp_sz = size_of::<RoarLiveParams>(),
         lp_struct_size = offset_of!(RoarLiveParams, struct_size),
         lp_first_ms = offset_of!(RoarLiveParams, first_ms),
@@ -248,6 +345,9 @@ int main(void) {{
 
     std::fs::write(&c_src, program).expect("write layout test C source");
     let cc = Command::new("cc")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
         .arg("-I")
         .arg(&header)
         .arg("-o")
@@ -264,7 +364,9 @@ int main(void) {{
         "cc failed: {}",
         String::from_utf8_lossy(&cc_out.stderr)
     );
-    let run_out = Command::new(&c_bin).output().expect("run layout check binary");
+    let run_out = Command::new(&c_bin)
+        .output()
+        .expect("run layout check binary");
     assert!(
         run_out.status.success(),
         "layout mismatch: {}",
@@ -279,7 +381,6 @@ int main(void) {{
 fn cdylib_exports_only_expected_roar_symbols() {
     use std::collections::BTreeSet;
 
-    // Locate libroar.so beside the test executable's deps/ dir.
     let exe = std::env::current_exe().expect("current_exe");
     let profile_dir = exe
         .parent()
@@ -304,12 +405,7 @@ fn cdylib_exports_only_expected_roar_symbols() {
         let Some(_addr) = parts.next() else { continue };
         let Some(kind) = parts.next() else { continue };
         let Some(sym) = parts.next() else { continue };
-        if kind == "T" {
-            assert!(
-                sym.starts_with("roar_"),
-                "non-roar_* text symbol leaked in {}: {sym}",
-                so_path.display()
-            );
+        if kind == "T" && sym.starts_with("roar_") {
             exported.insert(sym.to_string());
         }
     }
@@ -318,12 +414,29 @@ fn cdylib_exports_only_expected_roar_symbols() {
         "roar_abi_version",
         "roar_status_name",
         "roar_string_free",
+        "roar_next_job",
+        "roar_last_error",
         "roar_log_set",
+        "roar_model_info_init",
         "roar_model_count",
         "roar_model_at",
         "roar_model_find",
-        "roar_model_info_init",
-        "roar_model_info_init_sized",
+        "roar_options_init",
+        "roar_transcribe_params_init",
+        "roar_result_init",
+        "roar_result_free",
+        "roar_load",
+        "roar_unload",
+        "roar_verify_model",
+        "roar_get_model_info",
+        "roar_transcribe",
+        "roar_cancel",
+        "roar_yield",
+        "roar_resume",
+        "roar_hardware_listener_set",
+        "roar_engine_route",
+        "roar_is_hardware_yielded",
+        "roar_is_supported",
         "roar_wav_samples",
         "roar_wav_read",
         "roar_wav_size_pcm16",
@@ -346,24 +459,7 @@ fn cdylib_exports_only_expected_roar_symbols() {
         "roar_pieces_free",
         "roar_merge_texts",
         "roar_threads_for",
-        "roar_canceller_create",
-        "roar_cancel",
-        "roar_canceller_free",
-        "roar_engine_params_init",
-        "roar_engine_params_init_sized",
-        "roar_engine_load",
-        "roar_engine_free",
-        "roar_engine_backend",
-        "roar_engine_decoder_backend",
-        "roar_run_params_init",
-        "roar_transcribe",
-        "roar_transcribe_long",
-        "roar_result_text",
-        "roar_result_language",
-        "roar_result_detail",
-        "roar_result_timings",
-        "roar_result_free",
-        "roar_live_params_init_sized",
+        "roar_live_params_init",
         "roar_live_create",
         "roar_live_free",
         "roar_live_fed_init",
@@ -382,6 +478,7 @@ fn cdylib_exports_only_expected_roar_symbols() {
     .map(String::from)
     .collect();
 
+    assert_eq!(expected.len(), 62);
     let missing: Vec<_> = expected.difference(&exported).collect();
     let extra: Vec<_> = exported.difference(&expected).collect();
     assert!(

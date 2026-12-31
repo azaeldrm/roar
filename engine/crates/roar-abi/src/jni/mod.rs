@@ -7,14 +7,93 @@ pub mod sys;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::align_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::sync::OnceLock;
 
 use crate::log::roar_log_set;
 #[cfg(not(target_os = "android"))]
 use crate::types::ROAR_LOG_WARN;
 use sys::{
     jboolean, jbyte, jbyteArray, jint, jlong, jobject, jsize, jstring, table, throw_iae, throw_oom,
-    throw_runtime, JNIEnv, JNI_VERSION_1_6,
+    throw_runtime, JNIEnv, JavaVM, JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6,
 };
+
+static JAVA_VM: OnceLock<usize> = OnceLock::new();
+
+pub(crate) fn java_vm() -> Option<JavaVM> {
+    let raw = *JAVA_VM.get()?;
+    if raw == 0 {
+        None
+    } else {
+        Some(raw as JavaVM)
+    }
+}
+
+/// Obtains a `JNIEnv` for the current thread, attaching native threads as daemon threads
+/// so they never block JVM shutdown or leak attachments.
+pub(crate) unsafe fn get_env_for_thread() -> Option<JNIEnv> {
+    let vm = java_vm()?;
+    unsafe {
+        let vt = &**vm;
+        let mut penv: *mut c_void = ptr::null_mut();
+        let rc = (vt.GetEnv)(vm, &mut penv, JNI_VERSION_1_6);
+        if rc == JNI_OK && !penv.is_null() {
+            return Some(penv as JNIEnv);
+        }
+        if rc == JNI_EDETACHED {
+            let arc = (vt.AttachCurrentThreadAsDaemon)(vm, &mut penv, ptr::null_mut());
+            if arc == JNI_OK && !penv.is_null() {
+                return Some(penv as JNIEnv);
+            }
+        }
+        None
+    }
+}
+
+/// Stores a `jstring` into `out[0]` if `out` is non-null and has length >= 1.
+pub(crate) unsafe fn set_string_array_0(env: JNIEnv, out: sys::jobjectArray, s: &str) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        let t = table(env);
+        if (t.GetArrayLength)(env, out) < 1 {
+            return;
+        }
+        let c = cstring_from_bytes(s.as_bytes());
+        let js = (t.NewStringUTF)(env, c.as_ptr());
+        if !js.is_null() {
+            (t.SetObjectArrayElement)(env, out, 0, js);
+            (t.DeleteLocalRef)(env, js);
+        }
+    }
+}
+
+/// Clears `out[0]` to `null` if `out` is non-null and has length >= 1.
+pub(crate) unsafe fn clear_string_array_0(env: JNIEnv, out: sys::jobjectArray) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        let t = table(env);
+        if (t.GetArrayLength)(env, out) < 1 {
+            return;
+        }
+        (t.SetObjectArrayElement)(env, out, 0, ptr::null_mut());
+    }
+}
+
+/// Restores the default platform logger (logcat `"Roar"` on Android, stderr on host).
+pub(crate) unsafe fn install_default_logger() {
+    #[cfg(target_os = "android")]
+    unsafe {
+        roar_log_set(Some(android_log::callback), ptr::null_mut());
+    }
+    #[cfg(not(target_os = "android"))]
+    unsafe {
+        roar_log_set(Some(host_log_callback), ptr::null_mut());
+    }
+}
 
 /// Runs a JNI entry point inside `catch_unwind`, converting panics into `RuntimeException`
 /// so unwinding never crosses an `extern "system"` boundary.
@@ -118,10 +197,6 @@ impl UtfCharsGuard {
 
     pub(crate) fn is_empty(&self) -> bool {
         unsafe { *self.chars == 0 }
-    }
-
-    pub(crate) fn to_bytes(&self) -> &[u8] {
-        unsafe { CStr::from_ptr(self.chars).to_bytes() }
     }
 }
 
@@ -255,7 +330,7 @@ mod android_log {
         };
         let text = if line.is_null() { c"".as_ptr() } else { line };
         unsafe {
-            __android_log_write(prio, c"roar".as_ptr(), text);
+            __android_log_write(prio, c"Roar".as_ptr(), text);
         }
     }
 }
@@ -278,15 +353,13 @@ unsafe extern "C" fn host_log_callback(level: i32, line: *const c_char, _user: *
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> jint {
+pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> jint {
     catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(target_os = "android")]
-        unsafe {
-            roar_log_set(Some(android_log::callback), std::ptr::null_mut());
+        if !vm.is_null() {
+            let _ = JAVA_VM.set(vm as usize);
         }
-        #[cfg(not(target_os = "android"))]
         unsafe {
-            roar_log_set(Some(host_log_callback), std::ptr::null_mut());
+            install_default_logger();
         }
         JNI_VERSION_1_6
     }))

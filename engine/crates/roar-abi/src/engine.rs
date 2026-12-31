@@ -1,145 +1,430 @@
-use std::ffi::{c_char, CStr, CString};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::{offset_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use roar_core::audio::{merge_chunk_texts, split_offline};
 use roar_core::cancel::CancelCheck;
-use roar_core::gguf::GgufFile;
+use roar_core::catalog::{model_find_by_file_name, model_find_by_size};
+use roar_core::gguf::{verify_gguf, GgufFile, GgufSummary};
 use roar_core::{
-    BackendKind, Canceller, DetailCode, RunOptions, SpeechBackend, SpeechModel,
+    Canceller, DetailCode, LeaseStats, RoarError, RoarResult, Route, RunOptions, SpeechBackend,
+    SpeechModel,
 };
+#[cfg(feature = "vulkan")]
+use roar_core::BackendKind;
 use roar_cpu::CpuBackend;
 
 use crate::log::{log_info, log_warn};
 use crate::types::{
-    copy_field_if_present, RoarCanceller, RoarEngine, RoarEngineParams, RoarResultHandle,
-    RoarRunParams, RoarTimings, ENGINE_PARAMS_V010_SIZE, ROAR_BACKEND_AUTO, ROAR_BACKEND_CPU,
-    ROAR_BACKEND_GPU, ROAR_BACKEND_HEXAGON, ROAR_BACKEND_OPENCL, ROAR_BACKEND_VULKAN,
-    ROAR_ERR_BACKEND, ROAR_ERR_CANCELLED, ROAR_ERR_FAILED, ROAR_ERR_INVALID_ARG, ROAR_OK,
+    copy_field_if_present, init_sized_with_default, write_sized_struct, RoarHardwareEvent,
+    RoarHardwareFn, RoarModelInfo, RoarOptions, RoarResult as CRoarResult, RoarTranscribeParams,
+    ROAR_ERR_CANCELLED, ROAR_ERR_ENGINE_BUSY, ROAR_ERR_HARDWARE_FAILED, ROAR_ERR_INPUT,
+    ROAR_ERR_INTERNAL, ROAR_ERR_INVALID_USE, ROAR_ERR_MODEL_INVALID, ROAR_ERR_NPU_BUSY,
+    ROAR_ERR_TIMEOUT, ROAR_EVENT_FELL_BACK, ROAR_EVENT_NPU_DROPPED, ROAR_EVENT_RESUMED,
+    ROAR_EVENT_RETURNED, ROAR_EVENT_WAITING, ROAR_EVENT_YIELDED, ROAR_MAX_PIECE_SAMPLES, ROAR_OK,
+    ROAR_REASON_APP_REQUEST, ROAR_REASON_NONE, ROAR_REASON_NOT_SUPPORTED, ROAR_REASON_NPU_BUSY,
+    ROAR_REASON_NPU_FAILED, ROAR_ROUTE_AUTO, ROAR_ROUTE_CPU, ROAR_ROUTE_GPU, ROAR_ROUTE_NPU,
     ROAR_SAMPLE_RATE,
 };
+use crate::{clear_last_error, roar_next_job, sanitize_cstring, set_last_error};
 
-fn detail_cptr(code: DetailCode) -> *const c_char {
-    code.as_cstr_bytes().as_ptr() as *const c_char
+/* ---- Model Factory Abstraction (production + simulated-NPU tests) ---- */
+
+/// Default cooldown before a long multi-piece job that fell back from a busy NPU
+/// retries returning to the NPU (Draft 7 Section 6 Rule 7).
+pub const DEFAULT_NPU_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+pub trait ModelFactory: Send + Sync {
+    /// Loads a model for the concrete route (`Npu`, `Gpu`, or `Cpu`). Never called with `Auto`.
+    fn load(&self, route: Route, threads: usize) -> RoarResult<Box<dyn SpeechModel>>;
+
+    /// Optional non-destructive probe before swapping back to NPU mid-job.
+    /// Returns `true` if NPU appears free to try (default: always try).
+    fn is_npu_free(&self) -> bool {
+        true
+    }
 }
 
-unsafe fn set_detail(detail: *mut *const c_char, code: DetailCode) {
-    if !detail.is_null() {
-        unsafe {
-            *detail = detail_cptr(code);
+struct ProductionModelFactory {
+    model_path: PathBuf,
+    dsp_lib_dir: Option<PathBuf>,
+    #[cfg(feature = "vulkan")]
+    pipeline_cache_dir: Option<PathBuf>,
+    #[cfg(feature = "vulkan")]
+    low_priority: bool,
+    disable_vulkan: bool,
+}
+
+impl ModelFactory for ProductionModelFactory {
+    fn load(&self, route: Route, threads: usize) -> RoarResult<Box<dyn SpeechModel>> {
+        match route {
+            Route::Cpu => {
+                let gguf = GgufFile::open(&self.model_path)?;
+                CpuBackend.load_gguf(gguf, threads)
+            }
+            Route::Gpu => {
+                if self.disable_vulkan {
+                    return Err(RoarError::not_supported("vulkan disabled by crash guard"));
+                }
+                #[cfg(feature = "vulkan")]
+                {
+                    if !roar_vulkan::VulkanBackend::is_available() {
+                        return Err(RoarError::not_supported("vulkan unavailable"));
+                    }
+                    let gguf = GgufFile::open(&self.model_path)?;
+                    let vk_cfg = roar_vulkan::VulkanConfig {
+                        pipeline_cache_dir: self.pipeline_cache_dir.clone(),
+                        low_priority: self.low_priority,
+                        decoder_backend: BackendKind::Auto,
+                    };
+                    roar_vulkan::VulkanBackend::new(vk_cfg).load_gguf(gguf, threads)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    Err(RoarError::not_supported("vulkan backend not compiled in"))
+                }
+            }
+            Route::Npu => {
+                #[cfg(feature = "hexagon")]
+                {
+                    let transport = roar_hexagon::FastRpcTransport::open(
+                        self.dsp_lib_dir.as_deref(),
+                    )?;
+                    let gguf = GgufFile::open(&self.model_path)?;
+                    roar_hexagon::HexagonBackend::new(self.dsp_lib_dir.clone())
+                        .load_with_transport(gguf, Arc::new(transport), threads)
+                }
+                #[cfg(not(feature = "hexagon"))]
+                {
+                    let _ = &self.dsp_lib_dir;
+                    Err(RoarError::not_supported("hexagon backend not compiled in"))
+                }
+            }
+            Route::Auto => Err(RoarError::invalid_use("ModelFactory::load called with Auto")),
         }
     }
 }
 
-fn unpack_engine_params(src: *const RoarEngineParams) -> Option<RoarEngineParams> {
-    if src.is_null() {
-        return None;
-    }
-    let caller_size = unsafe { *(src as *const usize) };
-    if caller_size < size_of::<usize>() {
-        return None;
-    }
-    let mut dst = RoarEngineParams::default();
-    let base = src as *const u8;
-    unsafe {
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, model_path),
-            &mut dst.model_path,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, backend),
-            &mut dst.backend,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, threads),
-            &mut dst.threads,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, decoder_backend),
-            &mut dst.decoder_backend,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, dsp_lib_dir),
-            &mut dst.dsp_lib_dir,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, pipeline_cache_dir),
-            &mut dst.pipeline_cache_dir,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarEngineParams, low_priority),
-            &mut dst.low_priority,
-        );
-    }
-    dst.struct_size = size_of::<RoarEngineParams>();
-    Some(dst)
+/* ---- Dedicated Hardware Event Dispatcher Thread (Section 4) ---- */
+
+#[derive(Default)]
+struct ListenerSlot {
+    func: Option<RoarHardwareFn>,
+    user: usize,
 }
 
-fn unpack_run_params(src: *const RoarRunParams) -> Option<RoarRunParams> {
-    let mut dst = RoarRunParams::default();
-    if src.is_null() {
-        return Some(dst);
+struct EventQueue {
+    items: VecDeque<RoarHardwareEvent>,
+    closed: bool,
+}
+
+struct EventDispatcher {
+    queue: Arc<(Mutex<EventQueue>, Condvar)>,
+    listener: Arc<RwLock<ListenerSlot>>,
+    thread_id: Arc<OnceLock<ThreadId>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl EventDispatcher {
+    fn new() -> Self {
+        let queue = Arc::new((
+            Mutex::new(EventQueue {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let listener = Arc::new(RwLock::new(ListenerSlot::default()));
+        let thread_id = Arc::new(OnceLock::new());
+
+        let q = Arc::clone(&queue);
+        let l = Arc::clone(&listener);
+        let tid_slot = Arc::clone(&thread_id);
+        let handle = thread::Builder::new()
+            .name("roar-hw-events".to_string())
+            .spawn(move || {
+                let _ = tid_slot.set(thread::current().id());
+                let (lock, cv) = &*q;
+                loop {
+                    let event = {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while guard.items.is_empty() && !guard.closed {
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                        if guard.closed {
+                            break;
+                        }
+                        guard.items.pop_front()
+                    };
+                    let Some(ev) = event else {
+                        continue;
+                    };
+                    let lg = l.read().unwrap_or_else(|p| p.into_inner());
+                    let Some(func) = lg.func else {
+                        continue;
+                    };
+                    let user = lg.user;
+                    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                        func(&ev, user as *mut c_void);
+                    }));
+                }
+            })
+            .ok();
+
+        Self {
+            queue,
+            listener,
+            thread_id,
+            handle: Mutex::new(handle),
+        }
     }
-    let caller_size = unsafe { *(src as *const usize) };
-    if caller_size < size_of::<usize>() {
-        return None;
+
+    fn set_listener(&self, func: Option<RoarHardwareFn>, user: *mut c_void) {
+        if self.thread_id.get() == Some(&thread::current().id()) {
+            // Avoid self-deadlock if listener updates itself from the event thread.
+            if let Ok(mut lg) = self.listener.try_write() {
+                lg.func = func;
+                lg.user = user as usize;
+            }
+            return;
+        }
+        let mut lg = self.listener.write().unwrap_or_else(|p| p.into_inner());
+        lg.func = func;
+        lg.user = user as usize;
     }
-    let base = src as *const u8;
-    unsafe {
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarRunParams, hints),
-            &mut dst.hints,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarRunParams, language),
-            &mut dst.language,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarRunParams, canceller),
-            &mut dst.canceller,
-        );
-        copy_field_if_present(
-            base,
-            caller_size,
-            offset_of!(RoarRunParams, job),
-            &mut dst.job,
-        );
+
+    fn emit(&self, event_type: i32, route: Route, reason: i32, job: i64, waited_ms: f64) {
+        let ev = RoarHardwareEvent {
+            struct_size: size_of::<RoarHardwareEvent>(),
+            event_type,
+            route: route as i32,
+            reason,
+            job,
+            waited_ms,
+        };
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed {
+            guard.items.push_back(ev);
+            cv.notify_one();
+        }
     }
-    dst.struct_size = size_of::<RoarRunParams>();
-    Some(dst)
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.queue;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            guard.closed = true;
+            guard.items.clear();
+            cv.notify_all();
+        }
+        if self.thread_id.get() == Some(&thread::current().id()) {
+            return;
+        }
+        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+/* ---- Owned ModelInfo storage ---- */
+
+struct OwnedModelInfo {
+    id: CString,
+    name: CString,
+    family: CString,
+    license: CString,
+    file_name: CString,
+    sha256: CString,
+    url: CString,
+    memory_bytes: u64,
+    size: u64,
+    gpu: i32,
+    hints: i32,
+    strict: i32,
+    npu: i32,
+}
+
+impl OwnedModelInfo {
+    fn from_path_and_summary(
+        model_path: &Path,
+        summary: Option<&GgufSummary>,
+        model_mem: u64,
+        arch_name: &str,
+        supports_vocab: bool,
+        is_whisper: bool,
+    ) -> Self {
+        let file_name_str = model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let stem = model_path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model");
+
+        let catalog_entry = model_find_by_file_name(file_name_str).or_else(|| {
+            summary.and_then(|s| model_find_by_size(s.file_size))
+        });
+
+        let memory_bytes = if model_mem > 0 {
+            model_mem
+        } else {
+            summary.map_or(0, |s| s.estimated_memory_bytes)
+        };
+
+        if let Some(entry) = catalog_entry {
+            Self {
+                id: sanitize_cstring(entry.id),
+                name: sanitize_cstring(entry.name),
+                family: sanitize_cstring(entry.family),
+                license: sanitize_cstring(entry.license),
+                file_name: sanitize_cstring(entry.file_name),
+                sha256: sanitize_cstring(entry.sha256),
+                url: sanitize_cstring(entry.url),
+                memory_bytes,
+                size: entry.size,
+                gpu: entry.gpu,
+                hints: entry.hints,
+                strict: entry.strict,
+                npu: entry.npu,
+            }
+        } else {
+            let family_str = summary.map_or_else(
+                || match arch_name {
+                    "whisper" => "whisper",
+                    "cohere_v2" => "cohere",
+                    "parakeet" => "parakeet",
+                    other => other,
+                },
+                |s| s.family,
+            );
+            let file_size = summary
+                .map(|s| s.file_size)
+                .or_else(|| std::fs::metadata(model_path).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            Self {
+                id: sanitize_cstring(stem),
+                name: sanitize_cstring(stem),
+                family: sanitize_cstring(family_str),
+                license: sanitize_cstring(""),
+                file_name: sanitize_cstring(file_name_str),
+                sha256: sanitize_cstring(""),
+                url: sanitize_cstring(""),
+                memory_bytes,
+                size: file_size,
+                gpu: 1,
+                hints: i32::from(supports_vocab || is_whisper),
+                strict: 0,
+                npu: 0,
+            }
+        }
+    }
+
+    fn as_c(&self) -> RoarModelInfo {
+        RoarModelInfo {
+            struct_size: size_of::<RoarModelInfo>(),
+            id: self.id.as_ptr(),
+            name: self.name.as_ptr(),
+            family: self.family.as_ptr(),
+            license: self.license.as_ptr(),
+            memory_bytes: self.memory_bytes,
+            file_name: self.file_name.as_ptr(),
+            size: self.size,
+            sha256: self.sha256.as_ptr(),
+            url: self.url.as_ptr(),
+            gpu: self.gpu,
+            hints: self.hints,
+            strict: self.strict,
+            npu: self.npu,
+        }
+    }
+}
+
+/* ---- RoarEngine State Machine ---- */
+
+struct EngineState {
+    closing: bool,
+    active_job: i64,
+    active_holds_hw: bool,
+    active_route: Route,
+    yield_requested: bool,
+    hardware_yielded: bool,
+    current_route: Route,
+    was_fell_back: bool,
+    npu_dropped: bool,
+    listener_thread: Option<ThreadId>,
+}
+
+struct LoadedModel {
+    route: Route,
+    model: Box<dyn SpeechModel>,
+}
+
+/// Opaque loaded engine handle implementing the Draft 6 state machine.
+pub struct RoarEngine {
+    factory: Arc<dyn ModelFactory>,
+    requested_route: Route,
+    threads: usize,
+    npu_wait_ms: u32,
+    npu_retry_cooldown: Duration,
+    default_strict: bool,
+    use_vocab: bool,
+    model_info: OwnedModelInfo,
+    model: Mutex<Option<LoadedModel>>,
+    state: Mutex<EngineState>,
+    cv: Condvar,
+    canceller: Canceller,
+    yield_flag: Arc<AtomicBool>,
+    events: EventDispatcher,
+}
+
+unsafe impl Send for RoarEngine {}
+unsafe impl Sync for RoarEngine {}
+
+struct ActiveJobGuard<'a> {
+    engine: &'a RoarEngine,
+}
+
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.engine.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active_job = 0;
+        st.active_holds_hw = false;
+        st.listener_thread = None;
+        self.engine.cv.notify_all();
+    }
+}
+
+struct ListenerThreadGuard<'a> {
+    engine: &'a RoarEngine,
+}
+
+impl Drop for ListenerThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.engine.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.listener_thread = None;
+    }
+}
+
+fn elapsed_ms(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1000.0
 }
 
 fn split_hints(hints: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut at = 0usize;
     while at < hints.len() {
-        let end = hints[at..]
-            .find(", ")
-            .map_or(hints.len(), |rel| at + rel);
+        let end = hints[at..].find(", ").map_or(hints.len(), |rel| at + rel);
         if end > at {
             terms.push(hints[at..end].to_string());
         }
@@ -151,8 +436,6 @@ fn split_hints(hints: &str) -> Vec<String> {
     terms
 }
 
-// Terminates a Whisper prompt with sentence-ending punctuation so Whisper does not treat a bare
-// comma-separated identifier list as an unfinished list.
 fn format_whisper_prompt(hints: &str) -> Option<String> {
     let trimmed = hints.trim_end();
     if trimmed.is_empty() {
@@ -169,907 +452,1725 @@ fn format_whisper_prompt(hints: &str) -> Option<String> {
     }
 }
 
-fn empty_cstring() -> CString {
-    CString::new("").unwrap()
+fn default_threads() -> usize {
+    thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 6))
 }
 
-fn make_cstring(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', " ")).unwrap())
+fn load_fallback_chain(
+    factory: &dyn ModelFactory,
+    from: Route,
+    threads: usize,
+) -> RoarResult<(Route, Box<dyn SpeechModel>)> {
+    let candidates: &[Route] = match from {
+        Route::Npu => &[Route::Gpu, Route::Cpu],
+        Route::Gpu => &[Route::Cpu],
+        Route::Cpu | Route::Auto => &[],
+    };
+    let mut last_err = RoarError::hardware_failed("no usable fallback route available");
+    for &r in candidates {
+        match factory.load(r, threads) {
+            Ok(m) => return Ok((r, m)),
+            Err(e) => {
+                log_info(&format!("fallback route {:?} unavailable: {}", r, e.message));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
-fn elapsed_ms(t0: Instant) -> f64 {
-    t0.elapsed().as_secs_f64() * 1000.0
+/// Internal constructor used by tests to wrap a custom `ModelFactory` (e.g. simulated NPU)
+/// as a `RoarEngine`. Hidden from `libroar.so` exports by `roar.map`.
+pub fn engine_load_with_factory(
+    factory: Arc<dyn ModelFactory>,
+    model_path: &Path,
+    requested_route: Route,
+    threads: usize,
+    npu_wait_ms: u32,
+    strict_opt: i32,
+    summary: Option<GgufSummary>,
+) -> RoarResult<Box<RoarEngine>> {
+    engine_load_with_factory_and_cooldown(
+        factory,
+        model_path,
+        requested_route,
+        threads,
+        npu_wait_ms,
+        DEFAULT_NPU_RETRY_COOLDOWN,
+        strict_opt,
+        summary,
+    )
 }
 
-/// Internal constructor used by tests to wrap any `SpeechModel` as a `RoarEngine`.
-/// Not exported from the shared library (`core/cmake/roar.map` hides non-`roar_*` symbols).
-pub fn engine_from_model(model: Box<dyn SpeechModel>) -> *mut RoarEngine {
-    let caps = model.capabilities();
+#[allow(clippy::too_many_arguments)]
+pub fn engine_load_with_factory_and_cooldown(
+    factory: Arc<dyn ModelFactory>,
+    model_path: &Path,
+    requested_route: Route,
+    threads: usize,
+    npu_wait_ms: u32,
+    npu_retry_cooldown: Duration,
+    strict_opt: i32,
+    summary: Option<GgufSummary>,
+) -> RoarResult<Box<RoarEngine>> {
+    let t0 = Instant::now();
+    let threads = if threads == 0 {
+        default_threads()
+    } else {
+        threads.clamp(1, 8)
+    };
+
+    let (current_route, loaded_model, npu_dropped) = match requested_route {
+        Route::Auto => {
+            match factory.load(Route::Npu, threads) {
+                Ok(m) => (Route::Npu, m, false),
+                Err(err) => {
+                    let npu_dropped = err.detail != DetailCode::NpuBusy;
+                    log_info(&format!(
+                        "AUTO load: NPU unavailable ({:?}: {}); trying GPU/CPU",
+                        err.detail, err.message
+                    ));
+                    match factory.load(Route::Gpu, threads) {
+                        Ok(m) => (Route::Gpu, m, npu_dropped),
+                        Err(gpu_err) => {
+                            log_info(&format!(
+                                "AUTO load: GPU unavailable ({}); trying CPU",
+                                gpu_err.message
+                            ));
+                            let m = factory.load(Route::Cpu, threads)?;
+                            (Route::Cpu, m, npu_dropped)
+                        }
+                    }
+                }
+            }
+        }
+        Route::Npu => match factory.load(Route::Npu, threads) {
+            Ok(m) => (Route::Npu, m, false),
+            Err(err) => {
+                // On pinned NPU, NotSupported maps to HARDWARE_FAILED; Timeout stays TIMEOUT.
+                return Err(err);
+            }
+        },
+        Route::Gpu => {
+            let m = factory.load(Route::Gpu, threads)?;
+            (Route::Gpu, m, false)
+        }
+        Route::Cpu => {
+            let m = factory.load(Route::Cpu, threads)?;
+            (Route::Cpu, m, false)
+        }
+    };
+
+    let caps = loaded_model.capabilities();
     let use_vocab = !caps.is_whisper && caps.supports_vocabulary;
-    let backend = model.backend() as i32;
-    let decoder_backend = model.decoder_backend() as i32;
-    Box::into_raw(Box::new(RoarEngine {
-        model,
+    let model_info = OwnedModelInfo::from_path_and_summary(
+        model_path,
+        summary.as_ref(),
+        loaded_model.memory_bytes(),
+        loaded_model.arch_name(),
+        caps.supports_vocabulary,
+        caps.is_whisper,
+    );
+    let default_strict = match strict_opt {
+        0 => false,
+        1 => true,
+        _ => model_info.strict != 0,
+    };
+
+    log_info(&format!(
+        "engine load: load_ms={:.1} requested={:?} route={:?} detail={} npu_dropped={} vocab={}",
+        elapsed_ms(t0),
+        requested_route,
+        current_route,
+        loaded_model.route_detail(),
+        npu_dropped,
+        i32::from(use_vocab)
+    ));
+
+    Ok(Box::new(RoarEngine {
+        factory,
+        requested_route,
+        threads,
+        npu_wait_ms,
+        npu_retry_cooldown,
+        default_strict,
         use_vocab,
-        backend,
-        decoder_backend,
+        model_info,
+        model: Mutex::new(Some(LoadedModel {
+            route: current_route,
+            model: loaded_model,
+        })),
+        state: Mutex::new(EngineState {
+            closing: false,
+            active_job: 0,
+            active_holds_hw: false,
+            active_route: current_route,
+            yield_requested: false,
+            hardware_yielded: false,
+            current_route,
+            was_fell_back: false,
+            npu_dropped,
+            listener_thread: None,
+        }),
+        cv: Condvar::new(),
+        canceller: Canceller::new(),
+        yield_flag: Arc::new(AtomicBool::new(false)),
+        events: EventDispatcher::new(),
     }))
 }
 
-fn run_once(
-    eng: &mut RoarEngine,
-    samples: &[f32],
-    hints: &str,
-    language: &str,
-    cancel: CancelCheck<'_>,
-) -> (Result<roar_core::TranscribeOutput, roar_core::RoarError>, usize) {
-    let lang_opt = if language.is_empty() {
-        None
-    } else {
-        Some(language)
-    };
-    let terms;
-    let prompt_storage;
-    let (vocab_slice, prompt_opt, hint_count): (&[String], Option<&str>, usize) = if eng.use_vocab {
-        terms = split_hints(hints);
-        let n = terms.len();
-        (terms.as_slice(), None, n)
-    } else {
-        prompt_storage = format_whisper_prompt(hints);
-        let n = prompt_storage.as_ref().map_or(0, String::len);
-        (&[], prompt_storage.as_deref(), n)
-    };
-    let mut opts = RunOptions {
-        language: lang_opt,
-        vocabulary: vocab_slice,
-        prompt: prompt_opt,
-        cancel,
-        observer: None,
-    };
-    let res = eng.model.transcribe(samples, &mut opts);
-    (res, hint_count)
+impl RoarEngine {
+    /// Pauses cleanly at a safe point if `yield_requested` is true, emitting `YIELDED` once
+    /// and waking any caller waiting inside `roar_yield`. Returns `Err(Cancelled)` if cancelled
+    /// or closing while paused (leaving `yield_requested` and `hardware_yielded` intact).
+    fn pause_if_yielded(&self, job: i64, release_route: Route) -> Result<(), i32> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.yield_requested {
+            if !st.hardware_yielded {
+                st.hardware_yielded = true;
+                st.active_holds_hw = false;
+                let ev_route = release_route;
+                self.events
+                    .emit(ROAR_EVENT_YIELDED, ev_route, ROAR_REASON_APP_REQUEST, job, 0.0);
+                self.cv.notify_all();
+            }
+            while st.yield_requested && !st.closing && !self.canceller.is_cancelled(job) {
+                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            if st.closing || self.canceller.is_cancelled(job) {
+                return Err(ROAR_ERR_CANCELLED);
+            }
+            return Ok(());
+        }
+        if st.closing || self.canceller.is_cancelled(job) {
+            return Err(ROAR_ERR_CANCELLED);
+        }
+        Ok(())
+    }
+
+    /// Marks hardware yielded right after a job's final piece/listener completes if a yield
+    /// request arrived mid-piece or via `yield(0)` inside the listener.
+    fn finalize_yield_if_requested(&self, job: i64, release_route: Route) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.yield_requested && !st.hardware_yielded {
+            st.hardware_yielded = true;
+            st.active_holds_hw = false;
+            self.events.emit(
+                ROAR_EVENT_YIELDED,
+                release_route,
+                ROAR_REASON_APP_REQUEST,
+                job,
+                0.0,
+            );
+            self.cv.notify_all();
+        }
+    }
+
+    fn run_piece_with_retries(
+        &self,
+        model: &mut dyn SpeechModel,
+        samples: &[f32],
+        hints_in: &str,
+        lang_in: &str,
+        job: i64,
+    ) -> (
+        std::result::Result<roar_core::TranscribeOutput, RoarError>,
+        LeaseStats,
+        usize,
+    ) {
+        let mut hint_str = hints_in.to_string();
+        let mut lang_str = lang_in.to_string();
+        let mut total_stats = LeaseStats::default();
+        let cancel = CancelCheck::new(Some(&self.canceller), job);
+
+        loop {
+            let lang_opt = if lang_str.is_empty() {
+                None
+            } else {
+                Some(lang_str.as_str())
+            };
+            let terms;
+            let prompt_storage;
+            let (vocab_slice, prompt_opt, hint_count): (&[String], Option<&str>, usize) =
+                if self.use_vocab {
+                    terms = split_hints(&hint_str);
+                    let n = terms.len();
+                    (terms.as_slice(), None, n)
+                } else {
+                    prompt_storage = format_whisper_prompt(&hint_str);
+                    let n = prompt_storage.as_ref().map_or(0, String::len);
+                    (&[], prompt_storage.as_deref(), n)
+                };
+
+            let mut piece_stats = LeaseStats::default();
+            let mut on_waiting = || {
+                self.events.emit(
+                    ROAR_EVENT_WAITING,
+                    Route::Npu,
+                    ROAR_REASON_NPU_BUSY,
+                    job,
+                    0.0,
+                );
+            };
+            let mut opts = RunOptions {
+                language: lang_opt,
+                vocabulary: vocab_slice,
+                prompt: prompt_opt,
+                cancel,
+                observer: None,
+                npu_wait_ms: self.npu_wait_ms,
+                yield_requested: Some(&self.yield_flag),
+                on_npu_waiting: Some(&mut on_waiting),
+                lease_stats: Some(&mut piece_stats),
+            };
+            let res = model.transcribe(samples, &mut opts);
+
+            total_stats.hardware_wait_ms += piece_stats.hardware_wait_ms;
+            total_stats.npu_dropped |= piece_stats.npu_dropped;
+
+            if self.canceller.is_cancelled(job) {
+                return (res, total_stats, hint_count);
+            }
+            let retry_code = match &res {
+                Ok(out) => out.detail,
+                Err(err) => err.detail,
+            };
+            if retry_code == DetailCode::InvalidUse && !hint_str.is_empty() {
+                hint_str.clear();
+                continue;
+            }
+            if retry_code == DetailCode::UnsupportedLanguage && !lang_str.is_empty() {
+                lang_str.clear();
+                continue;
+            }
+            return (res, total_stats, hint_count);
+        }
+    }
+
+    fn execute_transcribe(
+        &self,
+        samples: &[f32],
+        job: i64,
+        hints: &str,
+        initial_lang: &str,
+        strict_opt: i32,
+        listener: Option<crate::types::RoarTranscribeFn>,
+        listener_user: *mut c_void,
+    ) -> (i32, CRoarResult) {
+        let t0 = Instant::now();
+        let audio_ms = (samples.len() as f64 * 1000.0 / f64::from(ROAR_SAMPLE_RATE)).round() as i64;
+        let mut out = CRoarResult {
+            job,
+            audio_ms,
+            ..CRoarResult::default()
+        };
+
+        // Acquire single-job slot (no hidden queue).
+        let (initial_route, pinned_dropped) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closing {
+                set_last_error("engine is closing");
+                return (ROAR_ERR_INVALID_USE, out);
+            }
+            if st.active_job != 0 {
+                set_last_error("engine is already running a job");
+                return (ROAR_ERR_ENGINE_BUSY, out);
+            }
+            st.active_job = job;
+            let dropped = st.npu_dropped && self.requested_route == Route::Npu;
+            (st.current_route, dropped)
+        };
+        let _job_guard = ActiveJobGuard { engine: self };
+
+        if pinned_dropped {
+            set_last_error("NPU was dropped after a fatal error; reload the engine");
+            return (ROAR_ERR_HARDWARE_FAILED, out);
+        }
+
+        // Wait if engine was yielded before this job started.
+        if let Err(st_code) = self.pause_if_yielded(job, initial_route) {
+            set_last_error("job cancelled");
+            out.total_ms = elapsed_ms(t0);
+            return (st_code, out);
+        }
+
+        let effective_strict = match strict_opt {
+            0 => false,
+            1 => true,
+            _ => self.default_strict,
+        };
+
+        // Split recordings longer than 30 s; keep <= 30 s as a single piece so
+        // listener fires once with first_output_ms == total_ms.
+        let is_single = samples.len() <= ROAR_MAX_PIECE_SAMPLES as usize;
+        if is_single {
+            let single = [(false, std::borrow::Cow::Borrowed(samples))];
+            self.run_pieces_loop(
+                t0,
+                audio_ms,
+                job,
+                hints,
+                initial_lang,
+                listener,
+                listener_user,
+                single.into_iter(),
+                true,
+            )
+        } else {
+            let split = split_offline(samples, effective_strict);
+            self.run_pieces_loop(
+                t0,
+                audio_ms,
+                job,
+                hints,
+                initial_lang,
+                listener,
+                listener_user,
+                split.into_iter().map(|sp| (sp.piece.has_overlap, sp.pcm)),
+                false,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pieces_loop<'a>(
+        &self,
+        t0: Instant,
+        audio_ms: i64,
+        job: i64,
+        hints: &str,
+        initial_lang: &str,
+        listener: Option<crate::types::RoarTranscribeFn>,
+        listener_user: *mut c_void,
+        pieces: impl Iterator<Item = (bool, std::borrow::Cow<'a, [f32]>)>,
+        is_single: bool,
+    ) -> (i32, CRoarResult) {
+        let mut out = CRoarResult {
+            job,
+            audio_ms,
+            ..CRoarResult::default()
+        };
+
+        let mut merged = String::new();
+        let mut first_lang = String::new();
+        let mut carried_lang = initial_lang.to_string();
+        let mut total_wait_ms = 0.0f64;
+        let mut mel_ms = 0.0f64;
+        let mut enc_ms = 0.0f64;
+        let mut dec_ms = 0.0f64;
+        let mut first_output_ms = -1.0f64;
+        let mut last_route = Route::Cpu;
+        let mut last_route_detail = "CPU".to_string();
+        let mut fell_back = false;
+        let mut job_use_loaded_fallback = false;
+        let mut fell_back_due_to_busy = false;
+        let mut last_npu_retry_at: Option<Instant> = None;
+        let mut fallback_reason = ROAR_REASON_NONE;
+        let mut stopped = false;
+
+        let mut model_guard = self.model.lock().unwrap_or_else(|p| p.into_inner());
+
+        for (piece_idx, (has_overlap, pcm)) in pieces.enumerate() {
+            // Safe point between pieces (piece 0 already passed pause_if_yielded).
+            let release_r = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.active_route
+            };
+            if piece_idx > 0
+                && let Err(st_code) = self.pause_if_yielded(job, release_r)
+            {
+                set_last_error("job cancelled");
+                out.total_ms = elapsed_ms(t0);
+                out.hardware_wait_ms = total_wait_ms;
+                return (st_code, out);
+            }
+
+            // Draft 7 Section 6 Rule 7: after cooldown on a multi-piece job that fell back
+            // due to BUSY, try returning to NPU before the next piece without thrashing.
+            if piece_idx > 0
+                && self.requested_route == Route::Auto
+                && job_use_loaded_fallback
+                && fell_back_due_to_busy
+                && let Some(last_try) = last_npu_retry_at
+                && last_try.elapsed() >= self.npu_retry_cooldown
+            {
+                let npu_dropped_now = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .npu_dropped;
+                if !npu_dropped_now {
+                    last_npu_retry_at = Some(Instant::now());
+                    if self.factory.is_npu_free() {
+                        job_use_loaded_fallback = false;
+                    }
+                }
+            }
+
+            // Inner loop allows retrying the exact same piece after yield/resume or fallback swap.
+            loop {
+                // Ensure the model loaded in memory matches `current_route` (Rule 7 swap-back).
+                let (want_route, npu_dropped) = {
+                    let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    (st.current_route, st.npu_dropped)
+                };
+                let need_swap = if job_use_loaded_fallback {
+                    model_guard.is_none()
+                } else {
+                    match model_guard.as_ref() {
+                        Some(lm) => lm.route != want_route,
+                        None => true,
+                    }
+                };
+                if need_swap {
+                    // Drop the old copy FIRST so two copies never coexist in RAM.
+                    *model_guard = None;
+                    if want_route == Route::Npu && npu_dropped && self.requested_route == Route::Npu
+                    {
+                        set_last_error("NPU was dropped after a fatal error; reload the engine");
+                        out.total_ms = elapsed_ms(t0);
+                        return (ROAR_ERR_HARDWARE_FAILED, out);
+                    }
+                    match self.factory.load(want_route, self.threads) {
+                        Ok(m) => {
+                            *model_guard = Some(LoadedModel {
+                                route: want_route,
+                                model: m,
+                            });
+                        }
+                        Err(load_err) => {
+                            if want_route == Route::Npu
+                                && self.requested_route == Route::Auto
+                            {
+                                let is_busy = load_err.detail == DetailCode::NpuBusy;
+                                let is_not_sup = load_err.detail == DetailCode::NotSupported;
+                                let (fb_route, fb_model) = match load_fallback_chain(
+                                    &*self.factory,
+                                    Route::Npu,
+                                    self.threads,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(fb_err) => {
+                                        set_last_error(&fb_err.message);
+                                        out.total_ms = elapsed_ms(t0);
+                                        return (ROAR_ERR_HARDWARE_FAILED, out);
+                                    }
+                                };
+                                {
+                                    let mut st =
+                                        self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    if is_busy {
+                                        let was_already = st.was_fell_back;
+                                        st.was_fell_back = true;
+                                        fell_back = true;
+                                        fell_back_due_to_busy = true;
+                                        last_npu_retry_at = Some(Instant::now());
+                                        fallback_reason = ROAR_REASON_NPU_BUSY;
+                                        if !was_already {
+                                            self.events.emit(
+                                                ROAR_EVENT_FELL_BACK,
+                                                fb_route,
+                                                ROAR_REASON_NPU_BUSY,
+                                                job,
+                                                0.0,
+                                            );
+                                        }
+                                    } else {
+                                        st.npu_dropped = true;
+                                        st.current_route = fb_route;
+                                        st.was_fell_back = false;
+                                        fell_back = true;
+                                        fell_back_due_to_busy = false;
+                                        last_npu_retry_at = None;
+                                        fallback_reason = if is_not_sup {
+                                            ROAR_REASON_NOT_SUPPORTED
+                                        } else {
+                                            ROAR_REASON_NPU_FAILED
+                                        };
+                                        self.events.emit(
+                                            ROAR_EVENT_NPU_DROPPED,
+                                            fb_route,
+                                            fallback_reason,
+                                            job,
+                                            0.0,
+                                        );
+                                    }
+                                }
+                                *model_guard = Some(LoadedModel {
+                                    route: fb_route,
+                                    model: fb_model,
+                                });
+                                job_use_loaded_fallback = true;
+                            } else {
+                                if want_route == Route::Npu && load_err.detail != DetailCode::NpuBusy
+                                {
+                                    let mut st =
+                                        self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.npu_dropped = true;
+                                    self.events.emit(
+                                        ROAR_EVENT_NPU_DROPPED,
+                                        Route::Npu,
+                                        ROAR_REASON_NPU_FAILED,
+                                        job,
+                                        0.0,
+                                    );
+                                }
+                                set_last_error(&load_err.message);
+                                out.total_ms = elapsed_ms(t0);
+                                let status = match load_err.detail {
+                                    DetailCode::NpuBusy => ROAR_ERR_NPU_BUSY,
+                                    DetailCode::Timeout => ROAR_ERR_TIMEOUT,
+                                    _ => ROAR_ERR_HARDWARE_FAILED,
+                                };
+                                return (status, out);
+                            }
+                        }
+                    }
+                }
+
+                let lm = model_guard.as_mut().expect("model loaded");
+                let run_route = lm.route;
+                let run_route_detail = lm.model.route_detail().to_string();
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.active_route = run_route;
+                    st.active_holds_hw = run_route != Route::Cpu;
+                }
+
+                let (res, stats, hint_count) = self.run_piece_with_retries(
+                    lm.model.as_mut(),
+                    pcm.as_ref(),
+                    hints,
+                    &carried_lang,
+                    job,
+                );
+                total_wait_ms += stats.hardware_wait_ms;
+
+                match res {
+                    Ok(piece_out) => {
+                        if run_route == Route::Npu {
+                            let emit_returned = {
+                                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                if st.was_fell_back {
+                                    st.was_fell_back = false;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if emit_returned {
+                                fell_back_due_to_busy = false;
+                                last_npu_retry_at = None;
+                                self.events.emit(
+                                    ROAR_EVENT_RETURNED,
+                                    Route::Npu,
+                                    ROAR_REASON_NONE,
+                                    job,
+                                    stats.hardware_wait_ms,
+                                );
+                            }
+                        }
+
+                        last_route = run_route;
+                        last_route_detail = run_route_detail;
+                        mel_ms += piece_out.timings.mel_ms;
+                        enc_ms += piece_out.timings.encode_ms;
+                        dec_ms += piece_out.timings.decode_ms;
+
+                        if let Some(ref l) = piece_out.language
+                            && !l.is_empty()
+                            && first_lang.is_empty()
+                        {
+                            first_lang = l.clone();
+                            carried_lang = l.clone();
+                        }
+
+                        if piece_idx == 0 {
+                            merged = piece_out.text;
+                        } else {
+                            merged = merge_chunk_texts(&merged, &piece_out.text, has_overlap, hints);
+                        }
+
+                        if piece_out.detail != DetailCode::Ok {
+                            log_warn(&format!(
+                                "transcribe_run: {}, {} samples, hints {}",
+                                piece_out.detail.as_str(),
+                                pcm.len(),
+                                hint_count
+                            ));
+                        }
+
+                        let now_ms = elapsed_ms(t0);
+                        if first_output_ms < 0.0 {
+                            first_output_ms = now_ms;
+                        }
+
+                        if let Some(cb) = listener {
+                            {
+                                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.listener_thread = Some(thread::current().id());
+                            }
+                            let _lguard = ListenerThreadGuard { engine: self };
+                            let committed_c = sanitize_cstring(&merged);
+                            let empty_c = CString::new("").unwrap();
+                            let cont = catch_unwind(AssertUnwindSafe(|| unsafe {
+                                cb(committed_c.as_ptr(), empty_c.as_ptr(), listener_user)
+                            }))
+                            .unwrap_or(0);
+                            if cont == 0 {
+                                stopped = true;
+                            }
+                        }
+
+                        if is_single || stopped {
+                            self.finalize_yield_if_requested(job, run_route);
+                        }
+                        break; // piece succeeded
+                    }
+                    Err(err) => {
+                        // Cancel/closing always wins over fallback.
+                        let is_closing = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .closing;
+                        if is_closing
+                            || err.detail == DetailCode::Cancelled
+                            || self.canceller.is_cancelled(job)
+                        {
+                            set_last_error("job cancelled");
+                            out.total_ms = elapsed_ms(t0);
+                            out.hardware_wait_ms = total_wait_ms;
+                            return (ROAR_ERR_CANCELLED, out);
+                        }
+
+                        // Yield interrupted an NPU busy-wait: pause cleanly and retry this same piece.
+                        if err.detail == DetailCode::NpuBusy
+                            && self.yield_flag.load(Ordering::Acquire)
+                        {
+                            if let Err(st_code) = self.pause_if_yielded(job, run_route) {
+                                set_last_error("job cancelled");
+                                out.total_ms = elapsed_ms(t0);
+                                out.hardware_wait_ms = total_wait_ms;
+                                return (st_code, out);
+                            }
+                            continue;
+                        }
+
+                        // NPU BROKEN / Timeout / NotSupported.
+                        if run_route == Route::Npu
+                            && (stats.npu_dropped
+                                || matches!(
+                                    err.detail,
+                                    DetailCode::HardwareFailed
+                                        | DetailCode::Timeout
+                                        | DetailCode::NotSupported
+                                ))
+                        {
+                            let reason = if err.detail == DetailCode::NotSupported {
+                                ROAR_REASON_NOT_SUPPORTED
+                            } else {
+                                ROAR_REASON_NPU_FAILED
+                            };
+                            if self.requested_route == Route::Auto {
+                                *model_guard = None; // drop NPU copy first
+                                let (fb_route, fb_model) = match load_fallback_chain(
+                                    &*self.factory,
+                                    Route::Npu,
+                                    self.threads,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(fb_err) => {
+                                        {
+                                            let mut st = self
+                                                .state
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            st.npu_dropped = true;
+                                        }
+                                        self.events.emit(
+                                            ROAR_EVENT_NPU_DROPPED,
+                                            Route::Npu,
+                                            reason,
+                                            job,
+                                            stats.hardware_wait_ms,
+                                        );
+                                        set_last_error(&fb_err.message);
+                                        out.total_ms = elapsed_ms(t0);
+                                        out.hardware_wait_ms = total_wait_ms;
+                                        return (ROAR_ERR_HARDWARE_FAILED, out);
+                                    }
+                                };
+                                {
+                                    let mut st =
+                                        self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.npu_dropped = true;
+                                    st.current_route = fb_route;
+                                    st.was_fell_back = false;
+                                }
+                                fell_back = true;
+                                fell_back_due_to_busy = false;
+                                last_npu_retry_at = None;
+                                fallback_reason = reason;
+                                self.events.emit(
+                                    ROAR_EVENT_NPU_DROPPED,
+                                    fb_route,
+                                    reason,
+                                    job,
+                                    stats.hardware_wait_ms,
+                                );
+                                *model_guard = Some(LoadedModel {
+                                    route: fb_route,
+                                    model: fb_model,
+                                });
+                                job_use_loaded_fallback = true;
+                                continue; // retry this same piece on fallback
+                            } else {
+                                {
+                                    let mut st =
+                                        self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.npu_dropped = true;
+                                }
+                                self.events.emit(
+                                    ROAR_EVENT_NPU_DROPPED,
+                                    Route::Npu,
+                                    reason,
+                                    job,
+                                    stats.hardware_wait_ms,
+                                );
+                                set_last_error(&err.message);
+                                out.total_ms = elapsed_ms(t0);
+                                out.hardware_wait_ms = total_wait_ms;
+                                let status = if err.detail == DetailCode::Timeout {
+                                    ROAR_ERR_TIMEOUT
+                                } else {
+                                    ROAR_ERR_HARDWARE_FAILED
+                                };
+                                return (status, out);
+                            }
+                        }
+
+                        // NPU BUSY (wait limit exhausted).
+                        if run_route == Route::Npu && err.detail == DetailCode::NpuBusy {
+                            if self.requested_route == Route::Auto {
+                                *model_guard = None; // drop NPU copy first
+                                let (fb_route, fb_model) = match load_fallback_chain(
+                                    &*self.factory,
+                                    Route::Npu,
+                                    self.threads,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(fb_err) => {
+                                        set_last_error(&fb_err.message);
+                                        out.total_ms = elapsed_ms(t0);
+                                        out.hardware_wait_ms = total_wait_ms;
+                                        return (ROAR_ERR_HARDWARE_FAILED, out);
+                                    }
+                                };
+                                let emit_fb = {
+                                    let mut st =
+                                        self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    // Rule 7: current_route STAYS Route::Npu!
+                                    let was_already = st.was_fell_back;
+                                    st.was_fell_back = true;
+                                    !was_already
+                                };
+                                fell_back = true;
+                                fell_back_due_to_busy = true;
+                                last_npu_retry_at = Some(Instant::now());
+                                fallback_reason = ROAR_REASON_NPU_BUSY;
+                                if emit_fb {
+                                    self.events.emit(
+                                        ROAR_EVENT_FELL_BACK,
+                                        fb_route,
+                                        ROAR_REASON_NPU_BUSY,
+                                        job,
+                                        stats.hardware_wait_ms,
+                                    );
+                                }
+                                *model_guard = Some(LoadedModel {
+                                    route: fb_route,
+                                    model: fb_model,
+                                });
+                                job_use_loaded_fallback = true;
+                                continue; // retry this same piece on fallback
+                            } else {
+                                set_last_error(&err.message);
+                                out.total_ms = elapsed_ms(t0);
+                                out.hardware_wait_ms = total_wait_ms;
+                                return (ROAR_ERR_NPU_BUSY, out);
+                            }
+                        }
+
+                        // Any other error.
+                        set_last_error(&err.message);
+                        out.total_ms = elapsed_ms(t0);
+                        out.hardware_wait_ms = total_wait_ms;
+                        return (err.status() as i32, out);
+                    }
+                }
+            }
+
+            if stopped {
+                break;
+            }
+        }
+
+        // If multi-piece finished with a pending yield request, release & emit YIELDED now.
+        if !is_single && !stopped {
+            self.finalize_yield_if_requested(job, last_route);
+        }
+
+        let total_ms = elapsed_ms(t0);
+        if is_single || first_output_ms < 0.0 {
+            first_output_ms = total_ms;
+        }
+
+        let out_lang = if !first_lang.is_empty() {
+            Some(first_lang)
+        } else if !carried_lang.is_empty() {
+            Some(carried_lang)
+        } else {
+            None
+        };
+
+        log_info(&format!(
+            "transcribe: audio={:.2}s route={:?} detail={} fell_back={} wait_ms={:.1} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} stopped={}",
+            audio_ms as f64 / 1000.0,
+            last_route,
+            last_route_detail,
+            i32::from(fell_back),
+            total_wait_ms,
+            mel_ms,
+            enc_ms,
+            dec_ms,
+            total_ms,
+            i32::from(stopped)
+        ));
+
+        clear_last_error();
+        out.route = last_route as i32;
+        out.fell_back = i32::from(fell_back);
+        out.fallback_reason = fallback_reason;
+        out.hardware_wait_ms = total_wait_ms;
+        out.first_output_ms = first_output_ms;
+        out.total_ms = total_ms;
+        out.stopped = i32::from(stopped);
+        out.text = sanitize_cstring(&merged).into_raw();
+        out.language = out_lang
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or(ptr::null_mut(), |s| sanitize_cstring(s).into_raw());
+        out.route_detail = sanitize_cstring(&last_route_detail).into_raw();
+        out.mel_ms = mel_ms;
+        out.encode_ms = enc_ms;
+        out.decode_ms = dec_ms;
+        (ROAR_OK, out)
+    }
+
+    pub fn yield_hardware(&self, timeout_ms: i32) -> i32 {
+        if timeout_ms < 0 {
+            set_last_error("timeout_ms must be >= 0");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closing {
+            set_last_error("engine is closed");
+            return ROAR_ERR_INVALID_USE;
+        }
+
+        // Re-entrant call from inside the engine's own job listener (Section 2).
+        if st.listener_thread == Some(thread::current().id()) {
+            if timeout_ms != 0 {
+                set_last_error("yieldHardware with non-zero timeout is invalid inside job listener");
+                return ROAR_ERR_INVALID_USE;
+            }
+            if st.hardware_yielded {
+                clear_last_error();
+                return ROAR_OK;
+            }
+            st.yield_requested = true;
+            self.yield_flag.store(true, Ordering::Release);
+            set_last_error("yield requested; hardware will be released at next safe point");
+            return ROAR_ERR_TIMEOUT;
+        }
+
+        // Idempotent when already yielded (no duplicate YIELDED event).
+        if st.hardware_yielded {
+            clear_last_error();
+            return ROAR_OK;
+        }
+
+        st.yield_requested = true;
+        self.yield_flag.store(true, Ordering::Release);
+
+        // Idle: free immediately.
+        if st.active_job == 0 {
+            st.hardware_yielded = true;
+            let ev_route = st.current_route;
+            drop(st);
+            self.events
+                .emit(ROAR_EVENT_YIELDED, ev_route, ROAR_REASON_APP_REQUEST, 0, 0.0);
+            clear_last_error();
+            return ROAR_OK;
+        }
+
+        // Running on CPU or already paused at a safe point (holds neither NPU nor GPU).
+        if !st.active_holds_hw {
+            st.hardware_yielded = true;
+            let ev_route = st.active_route;
+            let ev_job = st.active_job;
+            drop(st);
+            self.events.emit(
+                ROAR_EVENT_YIELDED,
+                ev_route,
+                ROAR_REASON_APP_REQUEST,
+                ev_job,
+                0.0,
+            );
+            clear_last_error();
+            return ROAR_OK;
+        }
+
+        if timeout_ms == 0 {
+            set_last_error("yield requested; hardware still busy");
+            return ROAR_ERR_TIMEOUT;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        while !st.hardware_yielded && !st.closing {
+            let now = Instant::now();
+            if now >= deadline {
+                set_last_error("timed out waiting for hardware to yield");
+                return ROAR_ERR_TIMEOUT;
+            }
+            let (next_st, _) = self
+                .cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            st = next_st;
+        }
+        if st.closing {
+            set_last_error("engine closed while waiting to yield");
+            return ROAR_ERR_INVALID_USE;
+        }
+        clear_last_error();
+        ROAR_OK
+    }
+
+    pub fn resume_hardware(&self) -> i32 {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closing {
+            set_last_error("engine is closed");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let was_yielded = st.hardware_yielded;
+        let was_requested = st.yield_requested;
+        let ev_route = st.current_route;
+        let ev_job = st.active_job;
+        st.yield_requested = false;
+        st.hardware_yielded = false;
+        self.yield_flag.store(false, Ordering::Release);
+        if was_requested || was_yielded {
+            self.cv.notify_all();
+        }
+        drop(st);
+        if was_yielded {
+            self.events.emit(
+                ROAR_EVENT_RESUMED,
+                ev_route,
+                ROAR_REASON_APP_REQUEST,
+                ev_job,
+                0.0,
+            );
+        }
+        clear_last_error();
+        ROAR_OK
+    }
+
+    pub fn cancel(&self, job: i64) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.active_job != 0 && (job == 0 || job == st.active_job) {
+            self.canceller.cancel(st.active_job);
+            self.cv.notify_all();
+        } else if job != 0 {
+            self.canceller.cancel(job);
+        }
+        let _ = &mut *st;
+    }
+
+    pub fn route(&self) -> Route {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_route
+    }
+
+    pub fn is_hardware_yielded(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hardware_yielded
+    }
+
+    pub fn model_info_c(&self) -> RoarModelInfo {
+        self.model_info.as_c()
+    }
+
+    pub fn model_info_owned(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        &str,
+        &str,
+        u64,
+        &str,
+        u64,
+        &str,
+        &str,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) {
+        let m = &self.model_info;
+        (
+            m.id.to_str().unwrap_or(""),
+            m.name.to_str().unwrap_or(""),
+            m.family.to_str().unwrap_or(""),
+            m.license.to_str().unwrap_or(""),
+            m.memory_bytes,
+            m.file_name.to_str().unwrap_or(""),
+            m.size,
+            m.sha256.to_str().unwrap_or(""),
+            m.url.to_str().unwrap_or(""),
+            m.gpu != 0,
+            m.hints != 0,
+            m.strict != 0,
+            m.npu != 0,
+        )
+    }
+
+    pub fn set_hardware_listener(&self, func: Option<RoarHardwareFn>, user: *mut c_void) {
+        self.events.set_listener(func, user);
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.closing = true;
+            if st.active_job != 0 {
+                self.canceller.cancel(st.active_job);
+            }
+            self.cv.notify_all();
+            while st.active_job != 0 {
+                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        self.events.shutdown();
+    }
 }
 
-fn transcribe_inner(
-    eng: &mut RoarEngine,
-    samples: &[f32],
-    hints_in: &str,
-    lang_in: &str,
-    canceller: Option<&Canceller>,
-    job: i64,
-) -> (i32, Box<RoarResultHandle>) {
-    let t0 = Instant::now();
-    let cancel = if job != 0 {
-        CancelCheck::new(canceller, job)
-    } else {
-        CancelCheck::none()
-    };
+/* ---- Struct unpacking helpers ---- */
 
-    if canceller.is_some_and(|c| c.is_cancelled(job)) {
-        let hint_count = if eng.use_vocab {
-            split_hints(hints_in).len()
-        } else {
-            hints_in.len()
-        };
-        log_warn(&format!(
-            "transcribe_run: {} (cancelled), {} samples, hints {}",
-            DetailCode::Cancelled.as_str(),
-            samples.len(),
-            hint_count
-        ));
-        return (
-            ROAR_ERR_CANCELLED,
-            Box::new(RoarResultHandle {
-                has_text: false,
-                text: empty_cstring(),
-                language: empty_cstring(),
-                detail: detail_cptr(DetailCode::Cancelled),
-                timings: RoarTimings {
-                    total_ms: elapsed_ms(t0),
-                    ..RoarTimings::default()
-                },
-            }),
+fn unpack_options(src: *const RoarOptions) -> Option<RoarOptions> {
+    if src.is_null() {
+        return None;
+    }
+    let caller_size = unsafe { *(src as *const usize) };
+    if caller_size < size_of::<usize>() {
+        return None;
+    }
+    let mut dst = RoarOptions::default();
+    let base = src as *const u8;
+    unsafe {
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, model_path),
+            &mut dst.model_path,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, route),
+            &mut dst.route,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, threads),
+            &mut dst.threads,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, low_priority),
+            &mut dst.low_priority,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, npu_wait_ms),
+            &mut dst.npu_wait_ms,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, dsp_lib_dir),
+            &mut dst.dsp_lib_dir,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, pipeline_cache_dir),
+            &mut dst.pipeline_cache_dir,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, strict),
+            &mut dst.strict,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, disable_vulkan),
+            &mut dst.disable_vulkan,
         );
     }
-
-    let mut hint_str = hints_in.to_string();
-    let mut lang_str = lang_in.to_string();
-
-    let (mut result, mut hint_count) = run_once(eng, samples, &hint_str, &lang_str, cancel);
-
-    // Hints the model refuses, or a carried language it doesn't have, shouldn't cost the words:
-    // run again without them. Each is dropped at most once, in whichever order they come.
-    while !canceller.is_some_and(|c| c.is_cancelled(job)) {
-        let retry_code = match &result {
-            Ok(out) => out.detail,
-            Err(err) => err.detail,
-        };
-        if retry_code == DetailCode::InvalidArg && !hint_str.is_empty() {
-            hint_str.clear();
-        } else if retry_code == DetailCode::UnsupportedLanguage && !lang_str.is_empty() {
-            lang_str.clear();
-        } else {
-            break;
-        }
-        let next = run_once(eng, samples, &hint_str, &lang_str, cancel);
-        result = next.0;
-        hint_count = next.1;
-    }
-
-    let total_ms = elapsed_ms(t0);
-    let (status_code, has_text, text, out_lang, tm) = match result {
-        Ok(out) => {
-            let mut tm = RoarTimings::from(out.timings);
-            tm.total_ms = total_ms;
-            let lang = match out.language {
-                Some(ref l) if !l.is_empty() => l.clone(),
-                _ => lang_str.clone(),
-            };
-            let ok = matches!(
-                out.detail,
-                DetailCode::Ok | DetailCode::OutputTruncated | DetailCode::OutputRepetition
-            );
-            (out.detail, ok, out.text, lang, tm)
-        }
-        Err(err) => {
-            let tm = RoarTimings {
-                total_ms,
-                ..RoarTimings::default()
-            };
-            (err.detail, false, String::new(), lang_str.clone(), tm)
-        }
-    };
-
-    if status_code != DetailCode::Ok {
-        log_warn(&format!(
-            "transcribe_run: {}, {} samples, hints {}",
-            status_code.as_str(),
-            samples.len(),
-            hint_count
-        ));
-    } else {
-        log_info(&format!(
-            "transcribe: audio={:.2}s mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} {}={}",
-            (samples.len() as f64) / (ROAR_SAMPLE_RATE as f64),
-            tm.mel_ms,
-            tm.encode_ms,
-            tm.decode_ms,
-            tm.total_ms,
-            if eng.use_vocab {
-                "vocab_terms"
-            } else {
-                "prompt_bytes"
-            },
-            hint_count
-        ));
-    }
-
-    let roar_status = status_code.to_run_status() as i32;
-    let handle = Box::new(RoarResultHandle {
-        has_text,
-        text: if has_text {
-            make_cstring(&text)
-        } else {
-            empty_cstring()
-        },
-        language: make_cstring(&out_lang),
-        detail: detail_cptr(status_code),
-        timings: tm,
-    });
-    (roar_status, handle)
+    dst.struct_size = size_of::<RoarOptions>();
+    Some(dst)
 }
 
-/* ---- Canceller ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_canceller_create() -> *mut RoarCanceller {
-    catch_unwind(AssertUnwindSafe(|| {
-        Box::into_raw(Box::new(RoarCanceller {
-            inner: Canceller::new(),
-        }))
-    }))
-    .unwrap_or(ptr::null_mut())
+fn unpack_transcribe_params(src: *const RoarTranscribeParams) -> Option<RoarTranscribeParams> {
+    if src.is_null() {
+        return None;
+    }
+    let caller_size = unsafe { *(src as *const usize) };
+    if caller_size < size_of::<usize>() {
+        return None;
+    }
+    let mut dst = RoarTranscribeParams::default();
+    let base = src as *const u8;
+    unsafe {
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, samples),
+            &mut dst.samples,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, sample_count),
+            &mut dst.sample_count,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, job),
+            &mut dst.job,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, listener),
+            &mut dst.listener,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, listener_user),
+            &mut dst.listener_user,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, hints),
+            &mut dst.hints,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, language),
+            &mut dst.language,
+        );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarTranscribeParams, strict),
+            &mut dst.strict,
+        );
+    }
+    dst.struct_size = size_of::<RoarTranscribeParams>();
+    Some(dst)
 }
 
+unsafe fn opt_cstr_to_pathbuf(p: *const c_char) -> Option<PathBuf> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/* ---- C ABI Functions ---- */
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_cancel(canceller: *mut RoarCanceller, job: i64) {
+pub unsafe extern "C" fn roar_options_init(p: *mut RoarOptions, struct_size: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !canceller.is_null() {
-            unsafe {
-                (*canceller).inner.cancel(job);
-            }
-        }
+        let defaults = RoarOptions::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_canceller_free(canceller: *mut RoarCanceller) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !canceller.is_null() {
-            unsafe {
-                drop(Box::from_raw(canceller));
-            }
-        }
-    }));
-}
-
-/* ---- Engine ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_params_init_sized(
-    params: *mut RoarEngineParams,
+pub unsafe extern "C" fn roar_transcribe_params_init(
+    p: *mut RoarTranscribeParams,
     struct_size: usize,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if params.is_null() || struct_size == 0 {
+        let defaults = RoarTranscribeParams::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_result_init(p: *mut CRoarResult, struct_size: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let defaults = CRoarResult::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_result_free(p: *mut CRoarResult) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() {
             return;
         }
+        let sz = unsafe { (*p).struct_size };
         unsafe {
-            ptr::write_bytes(params as *mut u8, 0, struct_size);
-            if struct_size < size_of::<usize>() {
-                return;
+            if sz >= offset_of!(CRoarResult, text) + size_of::<*mut c_char>() && !(*p).text.is_null()
+            {
+                drop(CString::from_raw((*p).text));
+                (*p).text = ptr::null_mut();
             }
-            let defaults = RoarEngineParams {
-                struct_size,
-                ..RoarEngineParams::default()
-            };
-            let dst = params as *mut u8;
-            let src = &defaults as *const RoarEngineParams as *const u8;
-            let fields = [
-                (offset_of!(RoarEngineParams, struct_size), size_of::<usize>()),
-                (offset_of!(RoarEngineParams, backend), size_of::<i32>()),
-                (offset_of!(RoarEngineParams, threads), size_of::<i32>()),
-                (
-                    offset_of!(RoarEngineParams, decoder_backend),
-                    size_of::<i32>(),
-                ),
-            ];
-            for (off, sz) in fields {
-                if struct_size >= off + sz {
-                    ptr::copy_nonoverlapping(src.add(off), dst.add(off), sz);
-                }
+            if sz >= offset_of!(CRoarResult, language) + size_of::<*mut c_char>()
+                && !(*p).language.is_null()
+            {
+                drop(CString::from_raw((*p).language));
+                (*p).language = ptr::null_mut();
+            }
+            if sz >= offset_of!(CRoarResult, route_detail) + size_of::<*mut c_char>()
+                && !(*p).route_detail.is_null()
+            {
+                drop(CString::from_raw((*p).route_detail));
+                (*p).route_detail = ptr::null_mut();
             }
         }
     }));
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_params_init(params: *mut RoarEngineParams) {
-    unsafe {
-        roar_engine_params_init_sized(params, ENGINE_PARAMS_V010_SIZE);
-    }
+pub unsafe extern "C" fn roar_verify_model(model: *const c_char) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null() {
+            set_last_error("model path is NULL");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let c = unsafe { CStr::from_ptr(model) };
+        let Ok(path_str) = c.to_str() else {
+            set_last_error("model path is not valid UTF-8");
+            return ROAR_ERR_INVALID_USE;
+        };
+        if path_str.is_empty() {
+            set_last_error("model path is empty");
+            return ROAR_ERR_INVALID_USE;
+        }
+        match verify_gguf(Path::new(path_str)) {
+            Ok(_) => {
+                clear_last_error();
+                ROAR_OK
+            }
+            Err(err) => {
+                set_last_error(&err.message);
+                ROAR_ERR_MODEL_INVALID
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_verify_model");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_load(
-    params: *const RoarEngineParams,
+pub unsafe extern "C" fn roar_load(
+    p: *const RoarOptions,
     out: *mut *mut RoarEngine,
-    detail: *mut *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        unsafe {
-            if !out.is_null() {
+        if !out.is_null() {
+            unsafe {
                 *out = ptr::null_mut();
-            }
-            if !detail.is_null() {
-                *detail = ptr::null();
             }
         }
         if out.is_null() {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("out pointer is NULL");
+            return ROAR_ERR_INVALID_USE;
         }
-        let Some(full) = unpack_engine_params(params) else {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
+        let Some(opts) = unpack_options(p) else {
+            set_last_error("invalid options pointer or struct_size");
+            return ROAR_ERR_INVALID_USE;
         };
-        if full.model_path.is_null() {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
+        let Some(route) = Route::from_i32(opts.route) else {
+            set_last_error("invalid route value");
+            return ROAR_ERR_INVALID_USE;
+        };
+        if opts.npu_wait_ms < 0 {
+            set_last_error("npu_wait_ms must be >= 0");
+            return ROAR_ERR_INVALID_USE;
         }
-        let model_path_c = unsafe { CStr::from_ptr(full.model_path) };
-        if model_path_c.to_bytes().is_empty() {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
+        if !matches!(opts.strict, -1..=1) {
+            set_last_error("strict must be -1, 0, or 1");
+            return ROAR_ERR_INVALID_USE;
         }
-        let Ok(model_path) = model_path_c.to_str() else {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
-        };
-        if BackendKind::from_i32(full.backend).is_none()
-            || !BackendKind::is_valid_decoder(full.decoder_backend)
-        {
-            unsafe {
-                set_detail(detail, DetailCode::InvalidArg);
-            }
-            return ROAR_ERR_INVALID_ARG;
+        if opts.model_path.is_null() {
+            set_last_error("model_path is NULL");
+            return ROAR_ERR_INVALID_USE;
         }
-
-        let t0 = Instant::now();
-        let threads = full.threads.clamp(1, 8) as usize;
-        let dsp_lib_dir = if full.dsp_lib_dir.is_null() {
-            None
-        } else {
-            unsafe { CStr::from_ptr(full.dsp_lib_dir) }
-                .to_str()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
+        let model_path_c = unsafe { CStr::from_ptr(opts.model_path) };
+        let Ok(model_path_str) = model_path_c.to_str() else {
+            set_last_error("model_path is not valid UTF-8");
+            return ROAR_ERR_INVALID_USE;
         };
-        let pipeline_cache_dir = if full.pipeline_cache_dir.is_null() {
-            None
-        } else {
-            unsafe { CStr::from_ptr(full.pipeline_cache_dir) }
-                .to_str()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-        };
-        #[cfg(feature = "vulkan")]
-        let vk_config = roar_vulkan::VulkanConfig {
-            pipeline_cache_dir: pipeline_cache_dir.clone(),
-            low_priority: full.low_priority != 0,
-            decoder_backend: BackendKind::from_i32(full.decoder_backend)
-                .unwrap_or(BackendKind::Auto),
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let _ = &pipeline_cache_dir;
-
-        let model = match full.backend {
-            ROAR_BACKEND_CPU => {
-                let _ = &dsp_lib_dir;
-                let gguf = match GgufFile::open(Path::new(model_path)) {
-                    Ok(g) => g,
-                    Err(err) => {
-                        unsafe {
-                            set_detail(detail, err.detail);
-                        }
-                        log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                        return err.detail.to_load_status() as i32;
-                    }
-                };
-                CpuBackend.load_gguf(gguf, threads)
-            }
-            #[cfg(feature = "hexagon")]
-            ROAR_BACKEND_HEXAGON => {
-                match roar_hexagon::FastRpcTransport::open(dsp_lib_dir.as_deref()) {
-                    Ok(transport) => match GgufFile::open(Path::new(model_path)) {
-                        Ok(gguf) => roar_hexagon::HexagonBackend::new(dsp_lib_dir)
-                            .load_with_transport(gguf, Box::new(transport), threads),
-                        Err(err) => {
-                            unsafe {
-                                set_detail(detail, err.detail);
-                            }
-                            log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                            return err.detail.to_load_status() as i32;
-                        }
-                    },
-                    Err(err) => Err(err),
-                }
-            }
-            #[cfg(not(feature = "hexagon"))]
-            ROAR_BACKEND_HEXAGON => {
-                let _ = dsp_lib_dir;
-                unsafe {
-                    set_detail(detail, DetailCode::Backend);
-                }
-                return ROAR_ERR_BACKEND;
-            }
-            #[cfg(feature = "vulkan")]
-            ROAR_BACKEND_GPU | ROAR_BACKEND_VULKAN => {
-                let _ = &dsp_lib_dir;
-                if !roar_vulkan::VulkanBackend::is_available() {
-                    unsafe {
-                        set_detail(detail, DetailCode::Backend);
-                    }
-                    return ROAR_ERR_BACKEND;
-                }
-                let gguf = match GgufFile::open(Path::new(model_path)) {
-                    Ok(g) => g,
-                    Err(err) => {
-                        unsafe {
-                            set_detail(detail, err.detail);
-                        }
-                        log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                        return err.detail.to_load_status() as i32;
-                    }
-                };
-                roar_vulkan::VulkanBackend::new(vk_config).load_gguf(gguf, threads)
-            }
-            #[cfg(not(feature = "vulkan"))]
-            ROAR_BACKEND_GPU | ROAR_BACKEND_VULKAN => {
-                let _ = dsp_lib_dir;
-                unsafe {
-                    set_detail(detail, DetailCode::Backend);
-                }
-                return ROAR_ERR_BACKEND;
-            }
-            ROAR_BACKEND_OPENCL => {
-                let _ = dsp_lib_dir;
-                unsafe {
-                    set_detail(detail, DetailCode::Backend);
-                }
-                return ROAR_ERR_BACKEND;
-            }
-            ROAR_BACKEND_AUTO => {
-                // Resolution order: Hexagon (enc+dec) -> Vulkan -> CPU.
-                #[allow(unused_mut)]
-                let mut resolved: Option<roar_core::RoarResult<Box<dyn SpeechModel>>> = None;
-
-                #[cfg(feature = "hexagon")]
-                {
-                    match roar_hexagon::FastRpcTransport::open(dsp_lib_dir.as_deref()) {
-                        Ok(transport) => match GgufFile::open(Path::new(model_path)) {
-                            Ok(gguf) => {
-                                let hex = roar_hexagon::HexagonBackend::new(dsp_lib_dir.clone());
-                                match hex.load_with_transport(gguf, Box::new(transport), threads) {
-                                    Ok(m) => resolved = Some(Ok(m)),
-                                    Err(err)
-                                        if err.detail == DetailCode::Backend
-                                            || err.detail == DetailCode::BackendBusy
-                                            || err.detail == DetailCode::UnsupportedModel =>
-                                    {
-                                        log_info(&format!(
-                                            "hexagon load failed ({}); trying next backend",
-                                            err.message
-                                        ));
-                                    }
-                                    Err(err) => resolved = Some(Err(err)),
-                                }
-                            }
-                            Err(err) => {
-                                unsafe {
-                                    set_detail(detail, err.detail);
-                                }
-                                log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                                return err.detail.to_load_status() as i32;
-                            }
-                        },
-                        Err(err) => {
-                            log_info(&format!(
-                                "hexagon unavailable ({}); trying next backend",
-                                err.message
-                            ));
-                        }
-                    }
-                }
-                #[cfg(not(feature = "hexagon"))]
-                let _ = &dsp_lib_dir;
-
-                #[cfg(feature = "vulkan")]
-                if resolved.is_none() {
-                    if roar_vulkan::VulkanBackend::is_available() {
-                        match GgufFile::open(Path::new(model_path)) {
-                            Ok(gguf) => {
-                                match roar_vulkan::VulkanBackend::new(vk_config)
-                                    .load_gguf(gguf, threads)
-                                {
-                                    Ok(m) => resolved = Some(Ok(m)),
-                                    Err(err)
-                                        if err.detail == DetailCode::Backend
-                                            || err.detail == DetailCode::BackendBusy
-                                            || err.detail == DetailCode::UnsupportedModel =>
-                                    {
-                                        log_info(&format!(
-                                            "vulkan load failed ({}); falling back to CPU backend",
-                                            err.message
-                                        ));
-                                    }
-                                    Err(err) => resolved = Some(Err(err)),
-                                }
-                            }
-                            Err(err) => {
-                                unsafe {
-                                    set_detail(detail, err.detail);
-                                }
-                                log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                                return err.detail.to_load_status() as i32;
-                            }
-                        }
-                    } else {
-                        log_info("vulkan unavailable; falling back to CPU backend");
-                    }
-                }
-
-                match resolved {
-                    Some(res) => res,
-                    None => match GgufFile::open(Path::new(model_path)) {
-                        Ok(gguf) => CpuBackend.load_gguf(gguf, threads),
-                        Err(err) => {
-                            unsafe {
-                                set_detail(detail, err.detail);
-                            }
-                            log_warn(&format!("transcribe_open: {}", err.detail.as_str()));
-                            return err.detail.to_load_status() as i32;
-                        }
-                    },
-                }
-            }
-            _ => {
-                unsafe {
-                    set_detail(detail, DetailCode::InvalidArg);
-                }
-                return ROAR_ERR_INVALID_ARG;
-            }
-        };
-
-        let model = match model {
-            Ok(m) => m,
+        if model_path_str.is_empty() {
+            set_last_error("model_path is empty");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let model_path = PathBuf::from(model_path_str);
+        let summary = match verify_gguf(&model_path) {
+            Ok(s) => s,
             Err(err) => {
-                unsafe {
-                    set_detail(detail, err.detail);
-                }
-                log_warn(&format!(
-                    "transcribe_open: {} ({})",
-                    err.detail.as_str(),
-                    err.message
-                ));
-                return err.detail.to_load_status() as i32;
+                set_last_error(&err.message);
+                return ROAR_ERR_MODEL_INVALID;
             }
         };
 
-        let eng_ptr = engine_from_model(model);
-        let eng = unsafe { &*eng_ptr };
-        unsafe {
-            set_detail(detail, DetailCode::Ok);
-            *out = eng_ptr;
-        }
-        log_info(&format!(
-            "engine load: load_ms={:.1} backend={} decoder={} vocab={}",
-            elapsed_ms(t0),
-            eng.backend,
-            eng.decoder_backend,
-            i32::from(eng.use_vocab)
-        ));
-        ROAR_OK
-    }))
-    .unwrap_or(ROAR_ERR_FAILED)
-}
+        let dsp_lib_dir = unsafe { opt_cstr_to_pathbuf(opts.dsp_lib_dir) };
+        #[cfg(feature = "vulkan")]
+        let pipeline_cache_dir = unsafe { opt_cstr_to_pathbuf(opts.pipeline_cache_dir) };
+        #[cfg(not(feature = "vulkan"))]
+        let _ = unsafe { opt_cstr_to_pathbuf(opts.pipeline_cache_dir) };
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_free(engine: *mut RoarEngine) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !engine.is_null() {
-            unsafe {
-                drop(Box::from_raw(engine));
+        let factory = Arc::new(ProductionModelFactory {
+            model_path: model_path.clone(),
+            dsp_lib_dir,
+            #[cfg(feature = "vulkan")]
+            pipeline_cache_dir,
+            #[cfg(feature = "vulkan")]
+            low_priority: opts.low_priority != 0,
+            disable_vulkan: opts.disable_vulkan != 0,
+        });
+
+        let wait_ms = opts.npu_wait_ms as u32;
+
+        match engine_load_with_factory(
+            factory,
+            &model_path,
+            route,
+            opts.threads.max(0) as usize,
+            wait_ms,
+            opts.strict,
+            Some(summary),
+        ) {
+            Ok(eng) => {
+                clear_last_error();
+                unsafe {
+                    *out = Box::into_raw(eng);
+                }
+                ROAR_OK
+            }
+            Err(err) => {
+                set_last_error(&err.message);
+                err.status() as i32
             }
         }
-    }));
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_backend(engine: *const RoarEngine) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if engine.is_null() {
-            ROAR_BACKEND_CPU
-        } else {
-            unsafe { (*engine).backend }
-        }
     }))
-    .unwrap_or(ROAR_BACKEND_CPU)
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_load");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_decoder_backend(engine: *const RoarEngine) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if engine.is_null() {
-            ROAR_BACKEND_CPU
-        } else {
-            unsafe { (*engine).decoder_backend }
-        }
-    }))
-    .unwrap_or(ROAR_BACKEND_CPU)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_run_params_init(params: *mut RoarRunParams) {
+pub unsafe extern "C" fn roar_unload(engine: *mut RoarEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if params.is_null() {
+        if engine.is_null() {
             return;
         }
-        unsafe {
-            ptr::write_bytes(params as *mut u8, 0, size_of::<RoarRunParams>());
-            (*params).struct_size = size_of::<RoarRunParams>();
-        }
+        let eng = unsafe { Box::from_raw(engine) };
+        eng.shutdown();
+        drop(eng);
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_get_model_info(
+    engine: *const RoarEngine,
+    out: *mut RoarModelInfo,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() || out.is_null() {
+            set_last_error("null engine or model_info output buffer");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let info = unsafe { (*engine).model_info_c() };
+        let st = unsafe { write_sized_struct(&info, out) };
+        if st == ROAR_OK {
+            clear_last_error();
+        } else {
+            set_last_error("invalid model_info struct_size");
+        }
+        st
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_get_model_info");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_transcribe(
     engine: *mut RoarEngine,
-    samples: *const f32,
-    count: usize,
-    params: *const RoarRunParams,
-    out: *mut *mut RoarResultHandle,
+    p: *const RoarTranscribeParams,
+    out: *mut CRoarResult,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if !out.is_null() {
-            unsafe {
-                *out = ptr::null_mut();
-            }
+        if engine.is_null() || out.is_null() {
+            set_last_error("null engine or result output pointer");
+            return ROAR_ERR_INVALID_USE;
         }
-        if engine.is_null()
-            || samples.is_null()
-            || count == 0
-            || count > i32::MAX as usize
-            || out.is_null()
-        {
-            return ROAR_ERR_INVALID_ARG;
+        let caller_out_size = unsafe { *(out as *const usize) };
+        if caller_out_size < size_of::<usize>() {
+            set_last_error("invalid result struct_size");
+            return ROAR_ERR_INVALID_USE;
         }
-        let Some(rp) = unpack_run_params(params) else {
-            return ROAR_ERR_INVALID_ARG;
+        let Some(params) = unpack_transcribe_params(p) else {
+            set_last_error("invalid transcribe params pointer or struct_size");
+            return ROAR_ERR_INVALID_USE;
         };
-        let hints = if rp.hints.is_null() {
+        if params.sample_count > 0 && params.samples.is_null() {
+            set_last_error("samples pointer is NULL with non-zero sample_count");
+            return ROAR_ERR_INVALID_USE;
+        }
+        if params.sample_count == 0 {
+            set_last_error("audio has 0 samples");
+            return ROAR_ERR_INPUT;
+        }
+        if params.sample_count > i32::MAX as usize {
+            set_last_error("sample_count exceeds maximum supported length");
+            return ROAR_ERR_INPUT;
+        }
+        if !matches!(params.strict, -1..=1) {
+            set_last_error("strict must be -1, 0, or 1");
+            return ROAR_ERR_INVALID_USE;
+        }
+        let hints = if params.hints.is_null() {
             ""
         } else {
-            match unsafe { CStr::from_ptr(rp.hints).to_str() } {
+            match unsafe { CStr::from_ptr(params.hints).to_str() } {
                 Ok(s) => s,
-                Err(_) => return ROAR_ERR_INVALID_ARG,
-            }
-        };
-        let lang = if rp.language.is_null() {
-            ""
-        } else {
-            match unsafe { CStr::from_ptr(rp.language).to_str() } {
-                Ok(s) => s,
-                Err(_) => return ROAR_ERR_INVALID_ARG,
-            }
-        };
-        let canceller = if rp.canceller.is_null() {
-            None
-        } else {
-            Some(unsafe { &(*rp.canceller).inner })
-        };
-        let eng = unsafe { &mut *engine };
-        let pcm = unsafe { slice::from_raw_parts(samples, count) };
-        let (st, res) = transcribe_inner(eng, pcm, hints, lang, canceller, rp.job);
-        unsafe {
-            *out = Box::into_raw(res);
-        }
-        st
-    }))
-    .unwrap_or(ROAR_ERR_FAILED)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_transcribe_long(
-    engine: *mut RoarEngine,
-    samples: *const f32,
-    count: usize,
-    strict: i32,
-    params: *const RoarRunParams,
-    out: *mut *mut RoarResultHandle,
-) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if !out.is_null() {
-            unsafe {
-                *out = ptr::null_mut();
-            }
-        }
-        if engine.is_null() || samples.is_null() || count == 0 || out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
-        }
-        if count > i32::MAX as usize {
-            return ROAR_ERR_INVALID_ARG;
-        }
-        let Some(rp) = unpack_run_params(params) else {
-            return ROAR_ERR_INVALID_ARG;
-        };
-        let hints = if rp.hints.is_null() {
-            ""
-        } else {
-            match unsafe { CStr::from_ptr(rp.hints).to_str() } {
-                Ok(s) => s,
-                Err(_) => return ROAR_ERR_INVALID_ARG,
-            }
-        };
-        let mut carried_lang = if rp.language.is_null() {
-            String::new()
-        } else {
-            match unsafe { CStr::from_ptr(rp.language).to_str() } {
-                Ok(s) => s.to_string(),
-                Err(_) => return ROAR_ERR_INVALID_ARG,
-            }
-        };
-        let canceller = if rp.canceller.is_null() {
-            None
-        } else {
-            Some(unsafe { &(*rp.canceller).inner })
-        };
-        let job = rp.job;
-        let t0 = Instant::now();
-
-        if canceller.is_some_and(|c| c.is_cancelled(job)) {
-            let res = Box::new(RoarResultHandle {
-                has_text: false,
-                text: empty_cstring(),
-                language: empty_cstring(),
-                detail: detail_cptr(DetailCode::Cancelled),
-                timings: RoarTimings {
-                    total_ms: elapsed_ms(t0),
-                    ..RoarTimings::default()
-                },
-            });
-            unsafe {
-                *out = Box::into_raw(res);
-            }
-            return ROAR_ERR_CANCELLED;
-        }
-
-        let eng = unsafe { &mut *engine };
-        let pcm = unsafe { slice::from_raw_parts(samples, count) };
-        let pieces = split_offline(pcm, strict != 0);
-
-        let mut sum_tm = RoarTimings::default();
-        let mut merged = String::new();
-        let mut first_lang = String::new();
-        let mut last_detail = detail_cptr(DetailCode::Ok);
-
-        for (i, sp) in pieces.iter().enumerate() {
-            if canceller.is_some_and(|c| c.is_cancelled(job)) {
-                let res = Box::new(RoarResultHandle {
-                    has_text: false,
-                    text: empty_cstring(),
-                    language: make_cstring(&first_lang),
-                    detail: detail_cptr(DetailCode::Cancelled),
-                    timings: RoarTimings {
-                        mel_ms: sum_tm.mel_ms,
-                        encode_ms: sum_tm.encode_ms,
-                        decode_ms: sum_tm.decode_ms,
-                        total_ms: elapsed_ms(t0),
-                    },
-                });
-                unsafe {
-                    *out = Box::into_raw(res);
+                Err(_) => {
+                    set_last_error("hints is not valid UTF-8");
+                    return ROAR_ERR_INVALID_USE;
                 }
-                return ROAR_ERR_CANCELLED;
             }
-
-            let (pst, piece_res) = transcribe_inner(
-                eng,
-                sp.pcm.as_ref(),
-                hints,
-                &carried_lang,
-                canceller,
-                job,
-            );
-            sum_tm.mel_ms += piece_res.timings.mel_ms;
-            sum_tm.encode_ms += piece_res.timings.encode_ms;
-            sum_tm.decode_ms += piece_res.timings.decode_ms;
-            if !piece_res.detail.is_null() {
-                last_detail = piece_res.detail;
-            }
-            let piece_lang = piece_res.language.to_str().unwrap_or("");
-            if !piece_lang.is_empty() && first_lang.is_empty() {
-                first_lang = piece_lang.to_string();
-                carried_lang = piece_lang.to_string();
-            }
-
-            if pst != ROAR_OK {
-                let res = Box::new(RoarResultHandle {
-                    has_text: false,
-                    text: empty_cstring(),
-                    language: make_cstring(&first_lang),
-                    detail: last_detail,
-                    timings: RoarTimings {
-                        mel_ms: sum_tm.mel_ms,
-                        encode_ms: sum_tm.encode_ms,
-                        decode_ms: sum_tm.decode_ms,
-                        total_ms: elapsed_ms(t0),
-                    },
-                });
-                unsafe {
-                    *out = Box::into_raw(res);
+        };
+        let lang = if params.language.is_null() {
+            ""
+        } else {
+            match unsafe { CStr::from_ptr(params.language).to_str() } {
+                Ok(s) => s,
+                Err(_) => {
+                    set_last_error("language is not valid UTF-8");
+                    return ROAR_ERR_INVALID_USE;
                 }
-                return pst;
             }
+        };
 
-            let pt = if piece_res.has_text {
-                piece_res.text.to_str().unwrap_or("")
-            } else {
-                ""
-            };
-            if i == 0 {
-                merged = pt.to_string();
-            } else {
-                merged = merge_chunk_texts(&merged, pt, sp.piece.has_overlap, hints);
-            }
+        let samples = unsafe { slice::from_raw_parts(params.samples, params.sample_count) };
+        if samples.iter().any(|x| x.is_nan()) {
+            set_last_error("audio contains NaN samples");
+            return ROAR_ERR_INPUT;
         }
 
-        let res = Box::new(RoarResultHandle {
-            has_text: true,
-            text: make_cstring(&merged),
-            language: make_cstring(&first_lang),
-            detail: last_detail,
-            timings: RoarTimings {
-                mel_ms: sum_tm.mel_ms,
-                encode_ms: sum_tm.encode_ms,
-                decode_ms: sum_tm.decode_ms,
-                total_ms: elapsed_ms(t0),
-            },
-        });
+        let job = if params.job == 0 {
+            unsafe { roar_next_job() }
+        } else {
+            params.job
+        };
+
+        let eng = unsafe { &*engine };
+        let (status, mut result) = eng.execute_transcribe(
+            samples,
+            job,
+            hints,
+            lang,
+            params.strict,
+            params.listener,
+            params.listener_user,
+        );
+
+        let write_st = unsafe { write_sized_struct(&result, out) };
+        if write_st != ROAR_OK {
+            unsafe {
+                roar_result_free(&mut result);
+            }
+            set_last_error("invalid result struct_size");
+            return write_st;
+        }
+        // If caller passed a truncated struct that doesn't hold the owned string pointers,
+        // free them so we never leak.
         unsafe {
-            *out = Box::into_raw(res);
+            if caller_out_size < offset_of!(CRoarResult, text) + size_of::<*mut c_char>()
+                && !result.text.is_null()
+            {
+                drop(CString::from_raw(result.text));
+            }
+            if caller_out_size < offset_of!(CRoarResult, language) + size_of::<*mut c_char>()
+                && !result.language.is_null()
+            {
+                drop(CString::from_raw(result.language));
+            }
+            if caller_out_size < offset_of!(CRoarResult, route_detail) + size_of::<*mut c_char>()
+                && !result.route_detail.is_null()
+            {
+                drop(CString::from_raw(result.route_detail));
+            }
         }
-        ROAR_OK
+        status
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
-}
-
-/* ---- Result accessors ---- */
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_result_text(result: *const RoarResultHandle) -> *const c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        if result.is_null() {
-            return ptr::null();
-        }
-        let r = unsafe { &*result };
-        if r.has_text {
-            r.text.as_ptr()
-        } else {
-            ptr::null()
-        }
-    }))
-    .unwrap_or(ptr::null())
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_result_language(result: *const RoarResultHandle) -> *const c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        if result.is_null() {
-            return ptr::null();
-        }
-        let r = unsafe { &*result };
-        if r.language.as_bytes().is_empty() {
-            ptr::null()
-        } else {
-            r.language.as_ptr()
-        }
-    }))
-    .unwrap_or(ptr::null())
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_transcribe");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_result_detail(result: *const RoarResultHandle) -> *const c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        if result.is_null() {
-            return ptr::null();
-        }
-        unsafe { (*result).detail }
-    }))
-    .unwrap_or(ptr::null())
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_result_timings(result: *const RoarResultHandle) -> RoarTimings {
-    catch_unwind(AssertUnwindSafe(|| {
-        if result.is_null() {
-            RoarTimings::default()
-        } else {
-            unsafe { (*result).timings }
-        }
-    }))
-    .unwrap_or_default()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_result_free(result: *mut RoarResultHandle) {
+pub unsafe extern "C" fn roar_cancel(engine: *mut RoarEngine, job: i64) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !result.is_null() {
+        if !engine.is_null() {
             unsafe {
-                drop(Box::from_raw(result));
+                (*engine).cancel(job);
             }
         }
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_yield(engine: *mut RoarEngine, timeout_ms: i32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            set_last_error("engine is NULL");
+            return ROAR_ERR_INVALID_USE;
+        }
+        unsafe { (*engine).yield_hardware(timeout_ms) }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_yield");
+        ROAR_ERR_INTERNAL
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_resume(engine: *mut RoarEngine) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            set_last_error("engine is NULL");
+            return ROAR_ERR_INVALID_USE;
+        }
+        unsafe { (*engine).resume_hardware() }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_resume");
+        ROAR_ERR_INTERNAL
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_hardware_listener_set(
+    engine: *mut RoarEngine,
+    func: Option<RoarHardwareFn>,
+    user: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !engine.is_null() {
+            unsafe {
+                (*engine).set_hardware_listener(func, user);
+            }
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_engine_route(engine: *const RoarEngine) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            ROAR_ROUTE_CPU
+        } else {
+            unsafe { (*engine).route() as i32 }
+        }
+    }))
+    .unwrap_or(ROAR_ROUTE_CPU)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_is_hardware_yielded(engine: *const RoarEngine) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            0
+        } else {
+            i32::from(unsafe { (*engine).is_hardware_yielded() })
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roar_is_supported(route: i32, dsp_lib_dir: *const c_char) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| match route {
+        ROAR_ROUTE_AUTO | ROAR_ROUTE_CPU => 1,
+        ROAR_ROUTE_GPU => {
+            #[cfg(feature = "vulkan")]
+            {
+                i32::from(roar_vulkan::VulkanBackend::is_available())
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                0
+            }
+        }
+        ROAR_ROUTE_NPU => {
+            #[cfg(feature = "hexagon")]
+            {
+                let dir = unsafe { opt_cstr_to_pathbuf(dsp_lib_dir) };
+                i32::from(roar_hexagon::FastRpcTransport::open(dir.as_deref()).is_ok())
+            }
+            #[cfg(not(feature = "hexagon"))]
+            {
+                let _ = dsp_lib_dir;
+                0
+            }
+        }
+        _ => 0,
+    }))
+    .unwrap_or(0)
 }

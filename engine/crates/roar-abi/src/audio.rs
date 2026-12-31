@@ -12,10 +12,11 @@ use roar_core::audio::{
 };
 
 use crate::types::{
-    copy_field_if_present, write_sized_struct, PieceAudio, RoarBlock, RoarChunker,
-    RoarChunkerParams, RoarFinish, RoarPiece, RoarPieces, ROAR_ERR_FAILED, ROAR_ERR_FORMAT,
-    ROAR_ERR_INVALID_ARG, ROAR_OK,
+    copy_field_if_present, init_sized_with_default, write_sized_struct, PieceAudio, RoarBlock,
+    RoarChunker, RoarChunkerParams, RoarFinish, RoarPiece, RoarPieces, ROAR_ERR_INPUT,
+    ROAR_ERR_INTERNAL, ROAR_ERR_INVALID_USE, ROAR_OK,
 };
+use crate::{clear_last_error, set_last_error};
 
 unsafe fn copy_error(msg: &str, error: *mut c_char, error_size: usize) {
     if error.is_null() || error_size == 0 {
@@ -58,8 +59,12 @@ pub unsafe extern "C" fn roar_wav_samples(
             unsafe { slice::from_raw_parts(bytes, size) }
         };
         match parse_wav(slice) {
-            Ok(info) => info.sample_count as i64,
+            Ok(info) => {
+                clear_last_error();
+                info.sample_count as i64
+            }
             Err(err) => {
+                set_last_error(&err);
                 unsafe {
                     copy_error(&err, error, error_size);
                 }
@@ -67,7 +72,10 @@ pub unsafe extern "C" fn roar_wav_samples(
             }
         }
     }))
-    .unwrap_or(-1)
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_wav_samples");
+        -1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -84,28 +92,36 @@ pub unsafe extern "C" fn roar_wav_read(
             clear_error(error, error_size);
         }
         if bytes.is_null() || out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null bytes or output buffer");
+            return ROAR_ERR_INVALID_USE;
         }
         let slice = unsafe { slice::from_raw_parts(bytes, size) };
         let info = match parse_wav(slice) {
             Ok(i) => i,
             Err(err) => {
+                set_last_error(&err);
                 unsafe {
                     copy_error(&err, error, error_size);
                 }
-                return ROAR_ERR_FORMAT;
+                return ROAR_ERR_INPUT;
             }
         };
         if capacity < info.sample_count {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("output buffer smaller than WAV sample count");
+            return ROAR_ERR_INVALID_USE;
         }
         let out_slice = unsafe { slice::from_raw_parts_mut(out, capacity) };
         if !read_wav_samples(slice, &info, out_slice) {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("failed to decode WAV samples");
+            return ROAR_ERR_INPUT;
         }
+        clear_last_error();
         ROAR_OK
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_wav_read");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -122,7 +138,8 @@ pub unsafe extern "C" fn roar_wav_write_pcm16(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if out.is_null() || (count > 0 && samples.is_null()) {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null samples or output buffer");
+            return ROAR_ERR_INVALID_USE;
         }
         let src = if count == 0 {
             &[]
@@ -131,25 +148,29 @@ pub unsafe extern "C" fn roar_wav_write_pcm16(
         };
         let dst = unsafe { slice::from_raw_parts_mut(out, capacity) };
         if write_wav_pcm16(src, dst) {
+            clear_last_error();
             ROAR_OK
         } else {
-            ROAR_ERR_INVALID_ARG
+            set_last_error("output buffer too small for WAV");
+            ROAR_ERR_INVALID_USE
         }
     }))
-    .unwrap_or(ROAR_ERR_INVALID_ARG)
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_wav_write_pcm16");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 /* ---- Live chunking ---- */
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_chunker_params_init(params: *mut RoarChunkerParams) {
+pub unsafe extern "C" fn roar_chunker_params_init(
+    p: *mut RoarChunkerParams,
+    struct_size: usize,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if params.is_null() {
-            return;
-        }
-        unsafe {
-            *params = RoarChunkerParams::defaults();
-        }
+        let defaults = RoarChunkerParams::defaults();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
@@ -160,6 +181,7 @@ pub unsafe extern "C" fn roar_chunker_create(params: *const RoarChunkerParams) -
         if !params.is_null() {
             let caller_size = unsafe { *(params as *const usize) };
             if caller_size < size_of::<usize>() {
+                set_last_error("invalid chunker_params struct_size");
                 return ptr::null_mut();
             }
             let src = params as *const u8;
@@ -211,8 +233,10 @@ pub unsafe extern "C" fn roar_chunker_create(params: *const RoarChunkerParams) -
         }
         let core_p = full.to_core();
         if !Chunker::valid_params(&core_p) {
+            set_last_error("invalid chunker parameters");
             return ptr::null_mut();
         }
+        clear_last_error();
         Box::into_raw(Box::new(RoarChunker {
             inner: Chunker::new(core_p),
         }))
@@ -264,15 +288,10 @@ pub unsafe extern "C" fn roar_chunker_feed(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_block_init(block: *mut RoarBlock) {
+pub unsafe extern "C" fn roar_block_init(p: *mut RoarBlock, struct_size: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if block.is_null() {
-            return;
-        }
-        unsafe {
-            ptr::write_bytes(block as *mut u8, 0, size_of::<RoarBlock>());
-            (*block).struct_size = size_of::<RoarBlock>();
-        }
+        let defaults = RoarBlock::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
@@ -286,17 +305,21 @@ pub unsafe extern "C" fn roar_chunker_capture(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if chunker.is_null() || out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null chunker or output block");
+            return ROAR_ERR_INVALID_USE;
         }
         let caller_size = unsafe { *(out as *const usize) };
         if caller_size < size_of::<usize>() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid block struct_size");
+            return ROAR_ERR_INVALID_USE;
         }
         if offset < 0 || count < 0 || offset > i32::MAX - count {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("pcm range out of bounds");
+            return ROAR_ERR_INVALID_USE;
         }
         if count > 0 && pcm.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null pcm buffer");
+            return ROAR_ERR_INVALID_USE;
         }
         let ch = unsafe { &mut *chunker };
         let res = if count == 0 {
@@ -307,21 +330,20 @@ pub unsafe extern "C" fn roar_chunker_capture(
             ch.inner.capture(buf, offset, count)
         };
         let blk = RoarBlock::from(res);
-        unsafe { write_sized_struct(&blk, out) }
+        let st = unsafe { write_sized_struct(&blk, out) };
+        if st == ROAR_OK {
+            clear_last_error();
+        }
+        st
     }))
-    .unwrap_or(ROAR_ERR_INVALID_ARG)
+    .unwrap_or(ROAR_ERR_INVALID_USE)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_finish_init(finish: *mut RoarFinish) {
+pub unsafe extern "C" fn roar_finish_init(p: *mut RoarFinish, struct_size: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if finish.is_null() {
-            return;
-        }
-        unsafe {
-            ptr::write_bytes(finish as *mut u8, 0, size_of::<RoarFinish>());
-            (*finish).struct_size = size_of::<RoarFinish>();
-        }
+        let defaults = RoarFinish::default();
+        unsafe { init_sized_with_default(p, struct_size, &defaults) };
     }));
 }
 
@@ -334,20 +356,27 @@ pub unsafe extern "C" fn roar_chunker_finish(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if chunker.is_null() || out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null chunker or output finish");
+            return ROAR_ERR_INVALID_USE;
         }
         let caller_size = unsafe { *(out as *const usize) };
         if caller_size < size_of::<usize>() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid finish struct_size");
+            return ROAR_ERR_INVALID_USE;
         }
         let ch = unsafe { &mut *chunker };
         if pcm.is_null() && ch.inner.total_samples() > 0 {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null pcm buffer with recorded samples");
+            return ROAR_ERR_INVALID_USE;
         }
         let fin = RoarFinish::from(ch.inner.finish(strict != 0));
-        unsafe { write_sized_struct(&fin, out) }
+        let st = unsafe { write_sized_struct(&fin, out) };
+        if st == ROAR_OK {
+            clear_last_error();
+        }
+        st
     }))
-    .unwrap_or(ROAR_ERR_INVALID_ARG)
+    .unwrap_or(ROAR_ERR_INVALID_USE)
 }
 
 #[unsafe(no_mangle)]
@@ -404,18 +433,21 @@ pub unsafe extern "C" fn roar_pcm16_to_float(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if pcm.is_null() || out.is_null() || start < 0 || end < start {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("invalid pcm16_to_float arguments");
+            return ROAR_ERR_INVALID_USE;
         }
         let src_len = end as usize;
         let src = unsafe { slice::from_raw_parts(pcm, src_len) };
         let dst = unsafe { slice::from_raw_parts_mut(out, capacity) };
         if pcm16_to_float(src, start, end, dst) {
+            clear_last_error();
             ROAR_OK
         } else {
-            ROAR_ERR_INVALID_ARG
+            set_last_error("output buffer too small for piece");
+            ROAR_ERR_INVALID_USE
         }
     }))
-    .unwrap_or(ROAR_ERR_INVALID_ARG)
+    .unwrap_or(ROAR_ERR_INVALID_USE)
 }
 
 /* ---- Splitting a finished recording ---- */
@@ -429,16 +461,19 @@ pub unsafe extern "C" fn roar_split(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if out.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null output pointer");
+            return ROAR_ERR_INVALID_USE;
         }
         unsafe {
             *out = ptr::null_mut();
         }
         if count > 0 && samples.is_null() {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null samples with non-zero count");
+            return ROAR_ERR_INVALID_USE;
         }
         if count > i32::MAX as usize {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("sample count exceeds i32::MAX");
+            return ROAR_ERR_INVALID_USE;
         }
         let src = if count == 0 {
             &[]
@@ -461,9 +496,13 @@ pub unsafe extern "C" fn roar_split(
         unsafe {
             *out = Box::into_raw(Box::new(RoarPieces { items }));
         }
+        clear_last_error();
         ROAR_OK
     }))
-    .unwrap_or(ROAR_ERR_FAILED)
+    .unwrap_or_else(|_| {
+        set_last_error("unexpected internal error in roar_split");
+        ROAR_ERR_INTERNAL
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -487,11 +526,13 @@ pub unsafe extern "C" fn roar_pieces_get(
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if pieces.is_null() || index < 0 {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("null pieces or negative index");
+            return ROAR_ERR_INVALID_USE;
         }
         let ps = unsafe { &*pieces };
         let Some((rp, audio)) = ps.items.get(index as usize) else {
-            return ROAR_ERR_INVALID_ARG;
+            set_last_error("piece index out of range");
+            return ROAR_ERR_INVALID_USE;
         };
         let (ptr, len) = match audio {
             PieceAudio::Borrowed { ptr, len } => (*ptr, *len),
@@ -508,9 +549,10 @@ pub unsafe extern "C" fn roar_pieces_get(
                 *count = len;
             }
         }
+        clear_last_error();
         ROAR_OK
     }))
-    .unwrap_or(ROAR_ERR_INVALID_ARG)
+    .unwrap_or(ROAR_ERR_INVALID_USE)
 }
 
 #[unsafe(no_mangle)]
