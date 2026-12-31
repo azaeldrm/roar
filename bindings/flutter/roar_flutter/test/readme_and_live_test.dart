@@ -129,8 +129,8 @@ Future<void> manageAndroidModels() async {
 
 Future<String> transcribeClip(String modelPath, Float32List samples) async {
   final engine = await RoarFlutter.loadEngine(
-    RoarEngineOptions(modelPath: modelPath, route: Route.auto, threads: 4),
-    route: Route.auto,
+    modelPath,
+    options: const RoarOptions(route: Route.auto, threads: 4),
   );
   try {
     final result = await engine.transcribe(samples);

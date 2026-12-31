@@ -288,14 +288,14 @@ impl ModelStore {
     }
 
     fn resolve_builtin(&self, info: &ModelInfo) -> ResolvedModel {
-        let mirror = self.mirrors.get(info.id).cloned();
+        let mirror = self.mirrors.get(&info.id).cloned();
         let is_mirror = mirror.is_some();
         let url = mirror.unwrap_or_else(|| info.url.to_owned());
         ResolvedModel {
             id: info.id.to_owned(),
             name: info.name.to_owned(),
             file_name: info.file_name.to_owned(),
-            path: self.dir.join(info.file_name),
+            path: self.dir.join(&info.file_name),
             url: Some(url),
             size: Some(info.size),
             sha256: Some(info.sha256.to_ascii_lowercase()),

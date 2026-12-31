@@ -1859,6 +1859,7 @@ pub unsafe extern "C" fn roar_load(
         let summary = match verify_gguf(&model_path) {
             Ok(s) => s,
             Err(err) => {
+                log_warn(&format!("load failed: {}", err.detail.as_str()));
                 set_last_error(&err.message);
                 return ROAR_ERR_MODEL_INVALID;
             }
@@ -1899,6 +1900,7 @@ pub unsafe extern "C" fn roar_load(
                 ROAR_OK
             }
             Err(err) => {
+                log_warn(&format!("load failed: {}", err.detail.as_str()));
                 set_last_error(&err.message);
                 err.status() as i32
             }

@@ -1,7 +1,8 @@
 import 'dart:io';
 
 import 'package:meta/meta.dart';
-import 'package:roar_dart/roar_dart.dart';
+import 'package:roar_dart/roar_dart.dart' as dart_ffi
+    show RoarEngine, RoarLibrary, RoarOptions, Route;
 
 import 'android_environment.dart';
 import 'android_types.dart';
@@ -29,27 +30,27 @@ enum RoarAndroidLibrary {
 /// Flutter entry point for Roar direct-FFI access on Android and desktop platforms.
 abstract final class RoarFlutter {
   static RoarAndroidLibrary? _selectedAndroidLibrary;
-  static RoarLibrary? _openedAndroidLibrary;
+  static dart_ffi.RoarLibrary? _openedAndroidLibrary;
 
   /// Test hook to simulate Android or desktop behavior in host unit tests.
   @visibleForTesting
   static bool? isAndroidOverride;
 
-  /// Test hook to intercept [RoarLibrary.open] calls in host unit tests.
+  /// Test hook to intercept [dart_ffi.RoarLibrary.open] calls in host unit tests.
   @visibleForTesting
-  static RoarLibrary Function({String? path})? libraryOpenerOverride;
+  static dart_ffi.RoarLibrary Function({String? path})? libraryOpenerOverride;
 
   static bool get _isAndroid => isAndroidHost;
 
   /// Whether the current host is Android (honoring [isAndroidOverride] in tests).
   static bool get isAndroidHost => isAndroidOverride ?? Platform.isAndroid;
 
-  static RoarLibrary _openNativeLibrary({String? path}) {
+  static dart_ffi.RoarLibrary _openNativeLibrary({String? path}) {
     final override = libraryOpenerOverride;
     if (override != null) {
       return override(path: path);
     }
-    return RoarLibrary.open(path: path);
+    return dart_ffi.RoarLibrary.open(path: path);
   }
 
   /// The Android library profile last selected for this process, or `null`.
@@ -115,8 +116,8 @@ abstract final class RoarFlutter {
     return RoarPlatformChannel.getEnvironment();
   }
 
-  /// Opens [RoarLibrary] for the current platform.
-  static RoarLibrary openLibrary({
+  /// Opens [dart_ffi.RoarLibrary] for the current platform.
+  static dart_ffi.RoarLibrary openLibrary({
     Route route = Route.cpu,
     RoarAndroidLibrary? androidLibrary,
     String? path,
@@ -142,19 +143,35 @@ abstract final class RoarFlutter {
   }
 
   /// Prepares platform directories (DSP skeleton and Vulkan cache on Android),
-  /// opens the native library, and loads a [RoarEngine].
+  /// opens the native library, and loads a [dart_ffi.RoarEngine].
   ///
-  /// When [route] is explicitly [Route.npu] and no `dspLibDir` is available on
+  /// When `options.route` is explicitly [Route.npu] and no `dspLibDir` is available on
   /// Android, throws [RoarVoiceError] with [ErrorKind.hardwareFailed].
-  static Future<RoarEngine> loadEngine(
-    RoarEngineOptions options, {
-    Route route = Route.auto,
+  static Future<dart_ffi.RoarEngine> loadEngine(
+    String modelPath, {
+    RoarOptions options = const RoarOptions(),
+    String? dspLibDir,
+    String? pipelineCacheDir,
     RoarAndroidLibrary? androidLibrary,
     String? libraryPath,
   }) async {
+    final route = options.route;
+    final ffiRoute = dart_ffi.Route.values[route.index];
     if (!_isAndroid) {
       final lib = openLibrary(path: libraryPath);
-      return RoarEngine.load(options, library: lib);
+      return dart_ffi.RoarEngine.load(
+        dart_ffi.RoarOptions(
+          modelPath: modelPath,
+          route: ffiRoute,
+          threads: options.threads,
+          lowPriority: options.lowPriority,
+          npuWaitMs: options.npuWaitMs,
+          dspLibDir: dspLibDir,
+          pipelineCacheDir: pipelineCacheDir,
+          strict: options.strict,
+        ),
+        library: lib,
+      );
     }
 
     final env = await RoarPlatformChannel.getEnvironment();
@@ -165,8 +182,7 @@ abstract final class RoarFlutter {
     final needsDsp =
         desired == RoarAndroidLibrary.hexagon &&
         (route == Route.npu || route == Route.auto);
-    final effectiveDspDir =
-        options.dspLibDir ?? (needsDsp ? env.dspLibDir : null);
+    final effectiveDspDir = dspLibDir ?? (needsDsp ? env.dspLibDir : null);
 
     if (route == Route.npu &&
         (effectiveDspDir == null || effectiveDspDir.isEmpty)) {
@@ -182,16 +198,16 @@ abstract final class RoarFlutter {
         desired == RoarAndroidLibrary.vulkan ||
         desired == RoarAndroidLibrary.hexagon;
 
-    final effectiveOptions = RoarEngineOptions(
-      modelPath: options.modelPath,
-      route: route,
+    final effectiveOptions = dart_ffi.RoarOptions(
+      modelPath: modelPath,
+      route: ffiRoute,
       threads: options.threads,
       lowPriority: options.lowPriority,
       npuWaitMs: options.npuWaitMs,
       dspLibDir: effectiveDspDir,
       pipelineCacheDir:
-          options.pipelineCacheDir ??
-          (needsVulkanCache ? env.vulkanCacheDir : null),
+          pipelineCacheDir ?? (needsVulkanCache ? env.vulkanCacheDir : null),
+      strict: options.strict,
     );
 
     final lib = openLibrary(
@@ -199,7 +215,7 @@ abstract final class RoarFlutter {
       androidLibrary: desired,
       path: libraryPath,
     );
-    return RoarEngine.load(effectiveOptions, library: lib);
+    return dart_ffi.RoarEngine.load(effectiveOptions, library: lib);
   }
 
   /// Resets the cached Android library handle and test overrides.

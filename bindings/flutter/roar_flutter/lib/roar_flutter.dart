@@ -8,7 +8,15 @@
 ///   [RoarAndroidEnvironment], [RoarPlatformChannel]).
 library;
 
-export 'package:roar_dart/roar_dart.dart';
+export 'package:roar_dart/roar_dart.dart'
+    hide
+        ErrorKind,
+        HardwareEvent,
+        HardwareEventType,
+        HardwareReason,
+        RoarOptions,
+        Route,
+        TranscribeResult;
 
 export 'src/android_environment.dart'
     show RoarAndroidEnvironment, RoarPlatformChannel;

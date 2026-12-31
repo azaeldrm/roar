@@ -175,12 +175,8 @@ import 'package:roar_flutter/roar_flutter.dart';
 
 Future<String> transcribeClip(String modelPath, Float32List samples) async {
   final engine = await RoarFlutter.loadEngine(
-    RoarEngineOptions(
-      modelPath: modelPath,
-      route: Route.auto,
-      threads: 4,
-    ),
-    route: Route.auto,
+    modelPath,
+    options: const RoarOptions(route: Route.auto, threads: 4),
   );
   try {
     final result = await engine.transcribe(samples);
@@ -198,7 +194,7 @@ Future<String> transcribeClip(String modelPath, Float32List samples) async {
 | Primitive | Purpose |
 |---|---|
 | `RoarFlutter.openLibrary({route, androidLibrary, path})` | Opens the native library (on Android opens the unified `libroar.so`). |
-| `RoarFlutter.loadEngine(options, {route, androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
+| `RoarFlutter.loadEngine(modelPath, {options, dspLibDir, pipelineCacheDir, androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
 | `library.abiVersion`, `library.models`, `library.findModel(id)` | Draft 7 ABI version (`1`) and catalog entries (`ModelInfo`: `id`, `name`, `family`, `license`, `memoryBytes`, `fileName`, `size`, `sha256`, `url`, `gpu`, `hints`, `strict`, `npu`). |
 | `RoarOptions` & `Route` | `auto`, `npu`, `gpu`, `cpu`; `threads` (`0`: engine picks), `lowPriority`, `npuWaitMs` (`250` default), `dspLibDir`, `pipelineCacheDir`. |
 | `engine.transcribe(samples, {options})` | Transcribes audio with optional listener returning `bool` and `engine.cancel(job)`. `hints` are `", "`-separated with most important last. |
@@ -227,8 +223,8 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
   final threads = lib.threadsFor(cores: 4);
 
   final engine = await RoarFlutter.loadEngine(
-    RoarEngineOptions(modelPath: modelPath, route: Route.auto, threads: threads),
-    route: Route.auto,
+    modelPath,
+    options: RoarOptions(route: Route.auto, threads: threads),
   );
   try {
     final res = await engine.transcribe(

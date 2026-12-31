@@ -740,6 +740,7 @@ impl Engine {
     /// Longer recordings are split automatically inside the native engine. An optional `listener`
     /// receives `(committed, partial)` progress updates and returns `true` to continue or `false`
     /// to stop normally (`result.stopped == true`).
+    #[allow(clippy::type_complexity)]
     pub fn transcribe(
         &self,
         samples: &[f32],

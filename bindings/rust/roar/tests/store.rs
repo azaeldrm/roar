@@ -40,20 +40,20 @@ fn store_resolves_catalog_entries_mirrors_and_custom_models() {
     let mut store = ModelStore::new(&dir);
 
     for info in models().unwrap() {
-        let resolved = store.resolve(info.id).unwrap();
+        let resolved = store.resolve(&info.id).unwrap();
         assert_eq!(resolved.id, info.id);
         assert_eq!(resolved.name, info.name);
         assert_eq!(resolved.file_name, info.file_name);
-        assert_eq!(resolved.path, dir.join(info.file_name));
-        assert_eq!(resolved.url.as_deref(), Some(info.url));
+        assert_eq!(resolved.path, dir.join(&info.file_name));
+        assert_eq!(resolved.url.as_deref(), Some(info.url.as_str()));
         assert_eq!(resolved.size, Some(info.size));
-        assert_eq!(resolved.sha256.as_deref(), Some(info.sha256));
+        assert_eq!(resolved.sha256.as_deref(), Some(info.sha256.as_str()));
         assert_eq!(resolved.strict, info.strict);
         assert_eq!(resolved.hints, info.hints);
         assert!(!resolved.is_custom);
         assert!(!resolved.is_local_path);
         assert!(!resolved.is_mirror);
-        assert_eq!(store.local_path(info.id).unwrap(), resolved.path);
+        assert_eq!(store.local_path(&info.id).unwrap(), resolved.path);
     }
 
     // Unknown id fails.
@@ -74,7 +74,7 @@ fn store_resolves_catalog_entries_mirrors_and_custom_models() {
     );
     assert!(mirrored.is_mirror);
     assert_eq!(mirrored.size, Some(ws_info.size));
-    assert_eq!(mirrored.sha256.as_deref(), Some(ws_info.sha256));
+    assert_eq!(mirrored.sha256.as_deref(), Some(ws_info.sha256.as_str()));
     assert_eq!(mirrored.file_name, ws_info.file_name);
 
     // Invalid mirrors are rejected.
@@ -219,9 +219,9 @@ fn without_download_feature_ensure_tells_url_and_file_name() {
     let err = store.ensure("whisperSmall").unwrap_err();
     assert_eq!(err.kind(), StoreErrorKind::DownloadDisabled);
     let msg = err.to_string();
-    assert!(msg.contains(info.url), "message missing URL: {msg}");
+    assert!(msg.contains(&info.url), "message missing URL: {msg}");
     assert!(
-        msg.contains(info.file_name),
+        msg.contains(&info.file_name),
         "message missing file_name: {msg}"
     );
     let _ = fs::remove_dir_all(&dir);

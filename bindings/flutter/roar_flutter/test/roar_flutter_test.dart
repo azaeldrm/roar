@@ -150,8 +150,8 @@ void main() {
 
         await expectLater(
           RoarFlutter.loadEngine(
-            const RoarEngineOptions(modelPath: 'missing.gguf', route: Route.npu),
-            route: Route.npu,
+            'missing.gguf',
+            options: const RoarOptions(route: Route.npu),
           ),
           throwsA(
             isA<RoarVoiceError>()
