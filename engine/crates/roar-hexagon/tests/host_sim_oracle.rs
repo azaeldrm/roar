@@ -585,7 +585,7 @@ fn host_sim_cohere_nano_jfk_54_layer_oracle_and_cancel() {
     let gguf = GgufFile::open(&model_path).expect("open cohere nano gguf");
     let transport = HostSimTransport::open_default().expect("open HostSimTransport");
     let mut model =
-        CohereDspModel::load(gguf, Box::new(transport), 4).expect("load CohereDspModel");
+        CohereDspModel::load(gguf, std::sync::Arc::new(transport), 4).expect("load CohereDspModel");
 
     assert_eq!(model.arch_name(), "cohere_v2");
     assert_eq!(model.backend(), BackendKind::Hexagon);
@@ -716,7 +716,7 @@ fn host_sim_cohere_nano_jfk_54_layer_oracle_and_cancel() {
     let gguf2 = GgufFile::open(&model_path).expect("reopen gguf");
     let transport2 = HostSimTransport::open_default().expect("reopen HostSimTransport");
     let mut model2 =
-        CohereDspModel::load(gguf2, Box::new(transport2), 4).expect("reload CohereDspModel");
+        CohereDspModel::load(gguf2, std::sync::Arc::new(transport2), 4).expect("reload CohereDspModel");
     let mut opts2 = RunOptions::default();
     let out2 = model2
         .transcribe(&samples, &mut opts2)

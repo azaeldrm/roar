@@ -218,6 +218,8 @@ fn main() {
         };
         let id = as_str(obj_get(obj, "id"));
         let name = as_str(obj_get(obj, "name"));
+        let family = as_str(obj_get(obj, "family"));
+        let license = as_str(obj_get(obj, "license"));
         let prefix = as_str(obj_get(obj, "prefix"));
         let size = as_u64(obj_get(obj, "size"));
         let sha256 = as_str(obj_get(obj, "sha256"));
@@ -239,7 +241,7 @@ fn main() {
         };
 
         code.push_str(&format!(
-            "    CatalogEntry {{\n        id: {id:?},\n        name: {name:?},\n        file_name: {file_name:?},\n        size: {size}u64,\n        sha256: {sha256:?},\n        url: {url:?},\n        gpu: {gpu},\n        hints: {hints},\n        strict: {strict},\n        npu: {npu},\n        npu_decoder: {npu_decoder},\n        gpu_backend: {gpu_backend},\n    }},\n"
+            "    CatalogEntry {{\n        id: {id:?},\n        name: {name:?},\n        family: {family:?},\n        license: {license:?},\n        prefix: {prefix:?},\n        file_name: {file_name:?},\n        size: {size}u64,\n        sha256: {sha256:?},\n        url: {url:?},\n        gpu: {gpu},\n        hints: {hints},\n        strict: {strict},\n        npu: {npu},\n        npu_decoder: {npu_decoder},\n        gpu_backend: {gpu_backend},\n    }},\n"
         ));
     }
     code.push_str("];\n");

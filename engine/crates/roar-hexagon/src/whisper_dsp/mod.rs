@@ -405,7 +405,7 @@ mod tests {
             cancel_after_first_decode,
             ..MockState::default()
         }));
-        let transport = Box::new(MockTransport {
+        let transport: Arc<dyn DspTransport> = Arc::new(MockTransport {
             state: state.clone(),
             drop_log: drop_log.clone(),
         });

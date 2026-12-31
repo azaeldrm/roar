@@ -1,13 +1,15 @@
 //! `ParakeetDspModel`: Hexagon DSP FastConformer encoder + pure-Rust CPU LSTM/TDT decoder.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
 use roar_core::audio::{drop_padding_frame, read_mel_config, Mel, MelFrontend, MelPad};
 use roar_core::gguf::GgufFile;
 use roar_core::text::{build_for_vocabulary, PhraseBoost, Tokenizer};
 use roar_core::{
-    BackendKind, DetailCode, ModelCapabilities, RoarError, RoarResult, RunOptions, SpeechModel,
-    Timings, TranscribeOutput,
+    BackendKind, DetailCode, LeaseStats, ModelCapabilities, RoarError, RoarResult, RunOptions,
+    SpeechModel, Timings, TranscribeOutput,
 };
 use roar_cpu::parakeet::decoder::decode_tdt_greedy;
 use roar_cpu::parakeet::encoder::{run_vad_block, EncoderState};
@@ -17,7 +19,8 @@ use roar_cpu::parakeet::weights::{read_hparams, HParams, ParakeetWeights};
 use roar_cpu::pool::CpuPool;
 
 use crate::fastrpc::{
-    read_hmx_flags_env, read_udma_mode_env, DspLeaseGuard, DspResourceLease, DspSlab, DspTransport,
+    read_hmx_flags_env, read_udma_mode_env, AcquireOpts, DspLeaseGuard, DspResourceLease,
+    DspSlab, DspTransport,
 };
 use crate::wire::{RoarDspInitIn, RoarParakeetModelDesc};
 
@@ -83,7 +86,7 @@ pub struct ParakeetDspModel {
     enc_out_slab: Option<Box<dyn DspSlab>>,
     dump_slab: Option<Box<dyn DspSlab>>,
 
-    transport: Box<dyn DspTransport>,
+    transport: Arc<dyn DspTransport>,
 }
 
 impl Drop for ParakeetDspModel {
@@ -95,7 +98,7 @@ impl Drop for ParakeetDspModel {
 impl ParakeetDspModel {
     pub fn load(
         gguf: GgufFile,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
         threads: usize,
     ) -> RoarResult<Self> {
         let hp = read_hparams(&gguf)?;
@@ -106,7 +109,6 @@ impl ParakeetDspModel {
         let cpu_weights = ParakeetWeights::load(&gguf, &hp)?;
         let pool = CpuPool::new(threads);
 
-        let _probe = transport.probe()?;
         let init_req = RoarDspInitIn {
             req_threads: REQ_DSP_THREADS,
             req_vtcm_bytes: REQ_VTCM_BYTES,
@@ -115,16 +117,23 @@ impl ParakeetDspModel {
             reserved: [0; 4],
         };
         let lease = DspResourceLease::new(init_req, false);
-        let init_out = lease.validate_and_yield(transport.as_ref())?;
+        let _probe = lease.probe_with_watchdog(&transport)?;
+        let init_out = lease.validate_at_load(&transport)?;
         if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
-            eprintln!(
-                "roar-hexagon parakeet init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={}",
-                transport.dsp_arch(),
-                init_out.vtcm_bytes,
-                init_out.n_threads,
-                init_out.udma_ok,
-                init_out.hmx_ok,
-            );
+            match init_out {
+                Some(out) => eprintln!(
+                    "roar-hexagon parakeet init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={}",
+                    transport.dsp_arch(),
+                    out.vtcm_bytes,
+                    out.n_threads,
+                    out.udma_ok,
+                    out.hmx_ok,
+                ),
+                None => eprintln!(
+                    "roar-hexagon parakeet init: arch=v{} busy at load; keeping NPU untried for first job",
+                    transport.dsp_arch()
+                ),
+            }
         }
 
         let packed = match pack_parakeet_weights(&gguf, &hp, transport.as_ref()) {
@@ -232,7 +241,7 @@ impl ParakeetDspModel {
 
     #[allow(clippy::too_many_arguments)]
     fn run_one_shot_with_lease<'a>(
-        transport: &'a dyn DspTransport,
+        transport: &'a Arc<dyn DspTransport>,
         lease: &'a DspResourceLease,
         lease_guard: &mut Option<DspLeaseGuard<'a>>,
         hp: &HParams,
@@ -266,14 +275,37 @@ impl ParakeetDspModel {
             obs.observe("mel", &[n_mels, n_frames], &mel_buf.data);
         }
 
-        Self::ensure_session_capacity_raw(transport, hp, desc, session_slab, n_frames)?;
+        Self::ensure_session_capacity_raw(transport.as_ref(), hp, desc, session_slab, n_frames)?;
 
         if lease_guard.is_none() {
-            *lease_guard = Some(lease.acquire_guard(transport)?);
+            let yield_flag: Option<&AtomicBool> = opts.yield_requested;
+            let mut acq_opts = AcquireOpts {
+                npu_wait_ms: opts.npu_wait_ms,
+                cancel: opts.cancel,
+                yield_requested: yield_flag,
+                on_waiting: opts.on_npu_waiting.as_deref_mut(),
+            };
+            match lease.acquire_guard_with_opts(transport, &mut acq_opts) {
+                Ok((guard, meta)) => {
+                    if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                        stats.hardware_wait_ms += meta.hardware_wait_ms;
+                        stats.npu_dropped |= meta.npu_dropped;
+                    }
+                    *lease_guard = Some(guard);
+                }
+                Err((err, meta)) => {
+                    if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                        let s: &mut LeaseStats = stats;
+                        s.hardware_wait_ms += meta.hardware_wait_ms;
+                        s.npu_dropped |= meta.npu_dropped;
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         let (enc_res, enc_ms) = run_parakeet_dsp_encode(
-            transport,
+            transport.as_ref(),
             desc,
             hp,
             &mel_buf.data,
@@ -329,7 +361,7 @@ impl ParakeetDspModel {
         desc: RoarParakeetModelDesc,
         weight_slabs: Vec<Box<dyn DspSlab>>,
         session_slab: Box<dyn DspSlab>,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
     ) -> Self {
         Self {
             gguf: None,
@@ -366,6 +398,11 @@ impl SpeechModel for ParakeetDspModel {
         BackendKind::Cpu
     }
 
+    fn memory_bytes(&self) -> u64 {
+        let w: u64 = self._weight_slabs.iter().map(|s| s.len() as u64).sum();
+        w.saturating_add(self.session_slab.len() as u64)
+    }
+
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             supports_vocabulary: true,
@@ -382,7 +419,7 @@ impl SpeechModel for ParakeetDspModel {
     ) -> RoarResult<TranscribeOutput> {
         let t_total0 = Instant::now();
         if samples.is_empty() {
-            return Err(RoarError::invalid_arg("empty audio"));
+            return Err(RoarError::input("empty audio"));
         }
         if opts.cancel.is_cancelled() {
             return Err(RoarError::cancelled());
@@ -444,7 +481,7 @@ impl SpeechModel for ParakeetDspModel {
                 }
                 let chunk = &samples[seg.start..seg.start + seg.n_samples];
                 let (t, ids) = Self::run_one_shot_with_lease(
-                    self.transport.as_ref(),
+                    &self.transport,
                     &self.lease,
                     &mut _lease_guard,
                     &self.hp,
@@ -472,7 +509,7 @@ impl SpeechModel for ParakeetDspModel {
             (texts.join(" "), toks)
         } else {
             Self::run_one_shot_with_lease(
-                self.transport.as_ref(),
+                &self.transport,
                 &self.lease,
                 &mut _lease_guard,
                 &self.hp,

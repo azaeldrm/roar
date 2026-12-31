@@ -76,6 +76,10 @@ export function validateCatalog(data) {
     allIds.add(f.id);
 
     assertString(f.name, `${p}.name`);
+    if (f.family !== "whisper" && f.family !== "cohere" && f.family !== "parakeet") {
+      fail(`${p}.family must be "whisper", "cohere", or "parakeet"`);
+    }
+    assertString(f.license, `${p}.license`);
     assertString(f.prefix, `${p}.prefix`);
     assertPositiveInt(f.size, `${p}.size`);
     assertPattern(f.sha256, SHA256_RE, "a 64-char lowercase hex sha256", `${p}.sha256`);
@@ -98,6 +102,8 @@ function renderCatalogKt(data) {
     `  val ${f.id}: File = File(`,
     `    id = ${ktStr(f.id)},`,
     `    name = ${ktStr(f.name)},`,
+    `    family = ${ktStr(f.family)},`,
+    `    license = ${ktStr(f.license)},`,
     `    prefix = ${ktStr(f.prefix)},`,
     `    size = ${f.size}L,`,
     `    sha256 = ${ktStr(f.sha256)},`,
@@ -125,6 +131,8 @@ function renderCatalogKt(data) {
     "  data class File(",
     "    val id: String,",
     "    val name: String,",
+    "    val family: String,",
+    "    val license: String,",
     "    val prefix: String,",
     "    val size: Long,",
     "    val sha256: String,",

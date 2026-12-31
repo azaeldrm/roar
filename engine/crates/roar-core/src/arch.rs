@@ -1,17 +1,52 @@
+use std::sync::atomic::AtomicBool;
+
 use crate::cancel::CancelCheck;
 use crate::error::{DetailCode, RoarResult};
 use crate::gguf::GgufFile;
 
-/// Execution backend kind (matches `roar_backend` in `core/include/roar.h`).
+/// Default wall-clock wait limit for a busy NPU on Roar (Draft 6 Section 1).
+pub const DEFAULT_NPU_WAIT_MS: u32 = 250;
+
+/// Public execution route (matches Draft 6 `roar_route` enum values literally).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Auto = 0,
+    Npu = 1,
+    Gpu = 2,
+    Cpu = 3,
+}
+
+impl Route {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Npu),
+            2 => Some(Self::Gpu),
+            3 => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Npu => "NPU",
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+/// Internal execution backend kind.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Cpu = 0,
     Gpu = 1,
     Hexagon = 2,
-    OpenCl = 3,
-    Vulkan = 4,
-    Auto = 5,
+    Vulkan = 3,
+    Auto = 4,
 }
 
 impl BackendKind {
@@ -20,15 +55,23 @@ impl BackendKind {
             0 => Some(Self::Cpu),
             1 => Some(Self::Gpu),
             2 => Some(Self::Hexagon),
-            3 => Some(Self::OpenCl),
-            4 => Some(Self::Vulkan),
-            5 => Some(Self::Auto),
+            3 => Some(Self::Vulkan),
+            4 => Some(Self::Auto),
             _ => None,
         }
     }
 
     pub const fn is_valid_decoder(v: i32) -> bool {
-        matches!(v, 0..=5)
+        matches!(v, 0..=4)
+    }
+
+    pub const fn to_route(self) -> Route {
+        match self {
+            Self::Hexagon => Route::Npu,
+            Self::Gpu | Self::Vulkan => Route::Gpu,
+            Self::Cpu => Route::Cpu,
+            Self::Auto => Route::Auto,
+        }
     }
 }
 
@@ -41,6 +84,15 @@ pub struct Timings {
     pub total_ms: f64,
 }
 
+/// Hardware-lease outcome reported back from a backend call to `roar-abi`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LeaseStats {
+    /// Total wall-clock milliseconds spent waiting on a busy NPU (0 if acquired immediately).
+    pub hardware_wait_ms: f64,
+    /// True if the NPU entered `BROKEN` state during this call and should be dropped for good.
+    pub npu_dropped: bool,
+}
+
 /// Capabilities advertised by a loaded speech model.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelCapabilities {
@@ -51,13 +103,48 @@ pub struct ModelCapabilities {
 }
 
 /// Per-call transcription options passed to `SpeechModel::transcribe`.
-#[derive(Default)]
 pub struct RunOptions<'a> {
     pub language: Option<&'a str>,
     pub vocabulary: &'a [String],
     pub prompt: Option<&'a str>,
     pub cancel: CancelCheck<'a>,
     pub observer: Option<&'a mut dyn LayerObserver>,
+    /// Wall-clock wait limit for a busy NPU (milliseconds). Defaults to `DEFAULT_NPU_WAIT_MS` (250 ms).
+    pub npu_wait_ms: u32,
+    /// Optional cooperative yield flag checked during NPU busy-wait loops.
+    pub yield_requested: Option<&'a AtomicBool>,
+    /// Optional callback invoked once when the backend starts waiting on a busy NPU.
+    pub on_npu_waiting: Option<&'a mut (dyn FnMut() + Send)>,
+    /// Optional output slot populated with NPU wait duration and drop status.
+    pub lease_stats: Option<&'a mut LeaseStats>,
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            language: None,
+            vocabulary: &[],
+            prompt: None,
+            cancel: CancelCheck::default(),
+            observer: None,
+            npu_wait_ms: DEFAULT_NPU_WAIT_MS,
+            yield_requested: None,
+            on_npu_waiting: None,
+            lease_stats: None,
+        }
+    }
+}
+
+impl RunOptions<'_> {
+    pub fn with_npu_wait_ms(mut self, npu_wait_ms: u32) -> Self {
+        self.npu_wait_ms = npu_wait_ms;
+        self
+    }
+
+    pub fn is_yield_requested(&self) -> bool {
+        self.yield_requested
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// Output of one `SpeechModel::transcribe` call.
@@ -112,6 +199,24 @@ pub trait SpeechModel: Send {
     fn arch_name(&self) -> &str;
     fn backend(&self) -> BackendKind;
     fn decoder_backend(&self) -> BackendKind;
+    fn route(&self) -> Route {
+        self.backend().to_route()
+    }
+    fn route_detail(&self) -> &'static str {
+        match (self.backend(), self.decoder_backend()) {
+            (BackendKind::Hexagon, BackendKind::Hexagon) => "NPU",
+            (BackendKind::Hexagon, BackendKind::Vulkan | BackendKind::Gpu) => "NPU+Vulkan",
+            (BackendKind::Hexagon, BackendKind::Cpu) => "NPU+CPU",
+            (BackendKind::Vulkan | BackendKind::Gpu, BackendKind::Cpu) => "Vulkan+CPU",
+            (BackendKind::Vulkan | BackendKind::Gpu, _) => "Vulkan",
+            (BackendKind::Cpu, _) => "CPU",
+            _ => "AUTO",
+        }
+    }
+    /// Approximate loaded RAM used by weights/slabs in bytes (0 if unknown).
+    fn memory_bytes(&self) -> u64 {
+        0
+    }
     fn capabilities(&self) -> ModelCapabilities;
     fn transcribe(
         &mut self,
@@ -120,7 +225,7 @@ pub trait SpeechModel: Send {
     ) -> RoarResult<TranscribeOutput>;
 }
 
-/// Backend loader interface implemented by `roar-cpu`, and later `roar-hexagon` / `roar-vulkan`.
+/// Backend loader interface implemented by `roar-cpu`, `roar-vulkan`, and `roar-hexagon`.
 pub trait SpeechBackend {
     fn kind(&self) -> BackendKind;
     fn load_gguf(
@@ -128,4 +233,27 @@ pub trait SpeechBackend {
         gguf: GgufFile,
         threads: usize,
     ) -> RoarResult<Box<dyn SpeechModel>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_enum_matches_draft6() {
+        assert_eq!(Route::Auto as i32, 0);
+        assert_eq!(Route::Npu as i32, 1);
+        assert_eq!(Route::Gpu as i32, 2);
+        assert_eq!(Route::Cpu as i32, 3);
+        assert_eq!(Route::from_i32(0), Some(Route::Auto));
+        assert_eq!(Route::from_i32(1), Some(Route::Npu));
+        assert_eq!(Route::from_i32(2), Some(Route::Gpu));
+        assert_eq!(Route::from_i32(3), Some(Route::Cpu));
+        assert_eq!(Route::from_i32(4), None);
+        assert_eq!(Route::Auto.as_str(), "AUTO");
+        assert_eq!(Route::Npu.as_str(), "NPU");
+        assert_eq!(Route::Gpu.as_str(), "GPU");
+        assert_eq!(Route::Cpu.as_str(), "CPU");
+        assert_eq!(RunOptions::default().npu_wait_ms, 250);
+    }
 }

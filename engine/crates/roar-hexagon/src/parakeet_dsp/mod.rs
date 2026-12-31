@@ -318,7 +318,7 @@ mod tests {
         let shutdown_calls = Arc::new(Mutex::new(0usize));
         let encode_calls = Arc::new(Mutex::new(0usize));
         let fail_encode = Arc::new(Mutex::new(false));
-        let transport = Box::new(MockTransport {
+        let transport: Arc<dyn DspTransport> = Arc::new(MockTransport {
             drop_log: drop_log.clone(),
             init_calls: init_calls.clone(),
             shutdown_calls: shutdown_calls.clone(),

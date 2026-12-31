@@ -620,7 +620,7 @@ impl Live {
     pub fn feed(&self, pcm: &[i16]) -> Result<LiveFed, RoarStatus> {
         let mut st = self.lock_state();
         if st.finished || pcm.len() > (i32::MAX as usize) - st.pcm.len() {
-            return Err(RoarStatus::InvalidArg);
+            return Err(RoarStatus::InvalidUse);
         }
         st.pcm.extend_from_slice(pcm);
         let mut out = LiveFed::default();
@@ -635,7 +635,7 @@ impl Live {
     pub fn feed_float(&self, samples: &[f32]) -> Result<LiveFed, RoarStatus> {
         let mut st = self.lock_state();
         if st.finished || samples.len() > (i32::MAX as usize) - st.pcm.len() {
-            return Err(RoarStatus::InvalidArg);
+            return Err(RoarStatus::InvalidUse);
         }
         st.pcm.reserve(samples.len());
         st.pcm.extend(samples.iter().copied().map(float_to_pcm16));
@@ -651,7 +651,7 @@ impl Live {
     pub fn finish(&self, hints: Option<&str>) -> Result<FinishResult, RoarStatus> {
         let mut st = self.lock_state();
         if st.finished {
-            return Err(RoarStatus::InvalidArg);
+            return Err(RoarStatus::InvalidUse);
         }
         let new_hints = hints.map(str::to_string);
         let mut ignored = LiveFed::default();
@@ -783,7 +783,7 @@ impl Live {
     ) -> RoarStatus {
         let mut st = self.lock_state();
         let Some(job) = st.job else {
-            return RoarStatus::InvalidArg;
+            return RoarStatus::InvalidUse;
         };
         let Some(text) = text else {
             st.job = None;
@@ -1053,14 +1053,14 @@ mod tests {
         assert!(!live.feed(&[]).unwrap().ready);
         assert_eq!(
             live.accept(Some("x"), None, 1.0, BackendKind::Cpu),
-            RoarStatus::InvalidArg
+            RoarStatus::InvalidUse
         );
         let mut f = [0.0f32; 1];
         assert!(!live.audio(&mut f));
         assert!(live.next().is_none());
         assert!(live.finish(None).is_ok());
-        assert_eq!(live.finish(None), Err(RoarStatus::InvalidArg));
-        assert_eq!(live.feed(&[1i16]), Err(RoarStatus::InvalidArg));
+        assert_eq!(live.finish(None), Err(RoarStatus::InvalidUse));
+        assert_eq!(live.feed(&[1i16]), Err(RoarStatus::InvalidUse));
     }
 
     #[test]

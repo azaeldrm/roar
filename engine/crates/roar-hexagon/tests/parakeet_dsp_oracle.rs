@@ -128,7 +128,7 @@ fn parakeet_ultra_dsp_60_layer_oracle_and_e2e() {
     let wav_bytes = std::fs::read(&jfk_wav).expect("read jfk.wav");
     let samples = read_wav_all(&wav_bytes).expect("parse jfk.wav");
 
-    let transport = Box::new(HostSimTransport::open_default().expect("open HostSimTransport"));
+    let transport = std::sync::Arc::new(HostSimTransport::open_default().expect("open HostSimTransport"));
     let gguf = GgufFile::open(&model_path).expect("open parakeetUltra gguf");
     let mut model = ParakeetDspModel::load(gguf, transport, 4).expect("load ParakeetDspModel Ultra");
 
@@ -249,7 +249,7 @@ fn parakeet_ultra_dsp_60_layer_oracle_and_e2e() {
 
     // Clean shutdown + re-open check
     drop(model);
-    let transport2 = Box::new(HostSimTransport::open_default().expect("re-open HostSimTransport"));
+    let transport2 = std::sync::Arc::new(HostSimTransport::open_default().expect("re-open HostSimTransport"));
     let gguf2 = GgufFile::open(&model_path).expect("re-open gguf");
     let mut model2 = ParakeetDspModel::load(gguf2, transport2, 4).expect("re-load Ultra");
     let mut opts2 = RunOptions::default();
@@ -275,7 +275,7 @@ fn parakeet_110m_dsp_e2e_and_lifecycle() {
     let wav_bytes = std::fs::read(&jfk_wav).expect("read jfk.wav");
     let samples = read_wav_all(&wav_bytes).expect("parse jfk.wav");
 
-    let transport = Box::new(HostSimTransport::open_default().expect("open HostSimTransport"));
+    let transport = std::sync::Arc::new(HostSimTransport::open_default().expect("open HostSimTransport"));
     let gguf = GgufFile::open(&model_path).expect("open parakeet110m gguf");
     let mut model = ParakeetDspModel::load(gguf, transport, 4).expect("load ParakeetDspModel 110M");
 
@@ -354,7 +354,7 @@ fn parakeet_110m_dsp_e2e_and_lifecycle() {
 
     // Clean shutdown + re-open check
     drop(model);
-    let transport2 = Box::new(HostSimTransport::open_default().expect("re-open HostSimTransport"));
+    let transport2 = std::sync::Arc::new(HostSimTransport::open_default().expect("re-open HostSimTransport"));
     let gguf2 = GgufFile::open(&model_path).expect("re-open 110m gguf");
     let mut model2 = ParakeetDspModel::load(gguf2, transport2, 4).expect("re-load 110m");
     let mut opts2 = RunOptions::default();

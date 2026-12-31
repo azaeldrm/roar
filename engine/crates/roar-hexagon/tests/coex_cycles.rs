@@ -279,7 +279,7 @@ fn coex_twelve_cycles_all_three_families() {
     // 1. Cohere Nano: 12 init -> transcribe -> yield cycles.
     {
         let gguf = GgufFile::open(&cohere_path).expect("open cohere-nano gguf");
-        let transport = Box::new(HostSimTransport::open_default().expect("open HostSimTransport"));
+        let transport = std::sync::Arc::new(HostSimTransport::open_default().expect("open HostSimTransport"));
         let mut model = CohereDspModel::load(gguf, transport, 4).expect("load CohereDspModel");
         if keep_npu {
             assert!(
@@ -328,7 +328,7 @@ fn coex_twelve_cycles_all_three_families() {
     // 2. Parakeet 110M: 12 init -> transcribe -> yield cycles.
     {
         let gguf = GgufFile::open(&parakeet_path).expect("open parakeet-110m gguf");
-        let transport = Box::new(HostSimTransport::open_default().expect("open HostSimTransport"));
+        let transport = std::sync::Arc::new(HostSimTransport::open_default().expect("open HostSimTransport"));
         let mut model = ParakeetDspModel::load(gguf, transport, 4).expect("load ParakeetDspModel");
         if keep_npu {
             assert!(
@@ -379,7 +379,7 @@ fn coex_twelve_cycles_all_three_families() {
     // 3. Whisper Small: 3 init -> transcribe -> yield cycles (fixed 30 s encoder window).
     {
         let gguf = GgufFile::open(&whisper_path).expect("open whisper-small gguf");
-        let transport = Box::new(HostSimTransport::open_default().expect("open HostSimTransport"));
+        let transport = std::sync::Arc::new(HostSimTransport::open_default().expect("open HostSimTransport"));
         let mut model = WhisperDspModel::load(gguf, transport, 4).expect("load WhisperDspModel");
         if keep_npu {
             assert!(

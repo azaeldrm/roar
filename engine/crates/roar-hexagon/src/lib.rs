@@ -14,6 +14,7 @@ pub mod whisper_dsp;
 pub mod wire;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use roar_core::gguf::{GgufFile, GgufMeta};
 use roar_core::{BackendKind, RoarError, RoarResult, SpeechBackend, SpeechModel};
@@ -39,7 +40,7 @@ impl HexagonBackend {
     pub fn load_with_transport(
         &self,
         gguf: GgufFile,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
         threads: usize,
     ) -> RoarResult<Box<dyn SpeechModel>> {
         let arch = gguf.kv_str("general.architecture").unwrap_or("");
@@ -61,6 +62,6 @@ impl SpeechBackend for HexagonBackend {
 
     fn load_gguf(&self, gguf: GgufFile, threads: usize) -> RoarResult<Box<dyn SpeechModel>> {
         let transport = FastRpcTransport::open(self.dsp_lib_dir.as_deref())?;
-        self.load_with_transport(gguf, Box::new(transport), threads)
+        self.load_with_transport(gguf, Arc::new(transport), threads)
     }
 }

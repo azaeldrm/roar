@@ -1,5 +1,6 @@
 //! `CohereDspModel`: 100% DSP-resident Cohere Transcribe 2 model implementing [`SpeechModel`].
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use roar_core::audio::{read_mel_config, Mel, MelFrontend};
@@ -13,7 +14,7 @@ use roar_cpu::cohere::weights::{read_hparams, HParams};
 use roar_cpu::cohere::{is_cjk_dominant, strip_unicode_space};
 
 use crate::fastrpc::{
-    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, DspLeaseGuard,
+    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, AcquireOpts, DspLeaseGuard,
     DspResourceLease, DspSlab, DspTransport,
 };
 use crate::pack::{
@@ -134,7 +135,7 @@ pub struct CohereDspModel {
     dump_slab: Option<Box<dyn DspSlab>>,
     logits_slab: Option<Box<dyn DspSlab>>,
 
-    transport: Box<dyn DspTransport>,
+    transport: Arc<dyn DspTransport>,
 }
 
 impl Drop for CohereDspModel {
@@ -146,7 +147,7 @@ impl Drop for CohereDspModel {
 impl CohereDspModel {
     pub fn load(
         gguf: GgufFile,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
         threads: usize,
     ) -> RoarResult<Self> {
         let hp = read_hparams(&gguf)?;
@@ -157,7 +158,6 @@ impl CohereDspModel {
             return Err(RoarError::bad_file("cohere: tokenizer size mismatch"));
         }
 
-        let _probe = transport.probe()?;
         let init_req = RoarDspInitIn {
             req_threads: REQ_DSP_THREADS,
             req_vtcm_bytes: REQ_VTCM_BYTES,
@@ -166,20 +166,27 @@ impl CohereDspModel {
             reserved: [0; 4],
         };
         let lease = DspResourceLease::new(init_req, false);
-        let init_out = lease.validate_and_yield(transport.as_ref())?;
+        let _probe = lease.probe_with_watchdog(&transport)?;
+        let init_out = lease.validate_at_load(&transport)?;
         if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
-            eprintln!(
-                "roar-hexagon init: arch=v{} vtcm={} threads={} pwr_mask=0x{:x} udma_ok={} udma_rc={} hmx_ok={} hmx_step={} hmx_rc={}",
-                transport.dsp_arch(),
-                init_out.vtcm_bytes,
-                init_out.n_threads,
-                init_out.pwr_mask,
-                init_out.udma_ok,
-                init_out.udma_rc,
-                init_out.hmx_ok,
-                init_out.hmx_step,
-                init_out.hmx_rc
-            );
+            match init_out {
+                Some(out) => eprintln!(
+                    "roar-hexagon init: arch=v{} vtcm={} threads={} pwr_mask=0x{:x} udma_ok={} udma_rc={} hmx_ok={} hmx_step={} hmx_rc={}",
+                    transport.dsp_arch(),
+                    out.vtcm_bytes,
+                    out.n_threads,
+                    out.pwr_mask,
+                    out.udma_ok,
+                    out.udma_rc,
+                    out.hmx_ok,
+                    out.hmx_step,
+                    out.hmx_rc
+                ),
+                None => eprintln!(
+                    "roar-hexagon init: arch=v{} busy at load; keeping NPU untried for first job",
+                    transport.dsp_arch()
+                ),
+            }
         }
 
         let packed = match pack_cohere_weights(&gguf, &hp, transport.as_ref()) {
@@ -297,7 +304,7 @@ impl CohereDspModel {
         desc: RoarCohereModelDesc,
         weight_slabs: Vec<Box<dyn DspSlab>>,
         session_slab: Box<dyn DspSlab>,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
     ) -> Self {
         Self {
             hp,
@@ -331,6 +338,11 @@ impl SpeechModel for CohereDspModel {
         BackendKind::Hexagon
     }
 
+    fn memory_bytes(&self) -> u64 {
+        let w: u64 = self._weight_slabs.iter().map(|s| s.len() as u64).sum();
+        w.saturating_add(self._session_slab.len() as u64)
+    }
+
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             supports_vocabulary: true,
@@ -347,7 +359,7 @@ impl SpeechModel for CohereDspModel {
     ) -> RoarResult<TranscribeOutput> {
         let t_total0 = Instant::now();
         if samples.is_empty() {
-            return Err(RoarError::invalid_arg("empty audio"));
+            return Err(RoarError::input("empty audio"));
         }
         if opts.cancel.is_cancelled() {
             return Err(RoarError::cancelled());
@@ -395,7 +407,7 @@ impl SpeechModel for CohereDspModel {
                 if !single_pass && ci > 0 {
                     continue;
                 }
-                return Err(RoarError::invalid_arg("audio too short"));
+                return Err(RoarError::input("audio too short"));
             }
 
             let t_mel0 = Instant::now();
@@ -419,7 +431,31 @@ impl SpeechModel for CohereDspModel {
             }
 
             if _lease_guard.is_none() {
-                _lease_guard = Some(self.lease.acquire_guard(self.transport.as_ref())?);
+                let mut acq_opts = AcquireOpts {
+                    npu_wait_ms: opts.npu_wait_ms,
+                    cancel: opts.cancel,
+                    yield_requested: opts.yield_requested,
+                    on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                };
+                match self
+                    .lease
+                    .acquire_guard_with_opts(&self.transport, &mut acq_opts)
+                {
+                    Ok((guard, meta)) => {
+                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                            stats.npu_dropped |= meta.npu_dropped;
+                        }
+                        _lease_guard = Some(guard);
+                    }
+                    Err((err, meta)) => {
+                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                            stats.npu_dropped |= meta.npu_dropped;
+                        }
+                        return Err(err);
+                    }
+                }
             }
 
             let (enc_res, enc_ms) = run_dsp_encode(

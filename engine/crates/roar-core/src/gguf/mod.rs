@@ -688,6 +688,51 @@ impl GgufMeta for GgufFile {
     }
 }
 
+/// Summary metadata returned by [`verify_gguf`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufSummary {
+    pub architecture: String,
+    pub family: &'static str,
+    pub file_size: u64,
+    pub tensor_bytes: u64,
+    pub estimated_memory_bytes: u64,
+}
+
+/// Validates a GGUF file on disk without loading weights into backend memory.
+///
+/// Checks that the file exists, is a valid GGUF v2/v3 file with consistent headers,
+/// metadata, alignment, and tensor bounds, and reports a supported Roar architecture
+/// (`"whisper"`, `"cohere_v2"`, or `"parakeet"`).
+pub fn verify_gguf(path: &Path) -> RoarResult<GgufSummary> {
+    let gguf = GgufFile::open(path)?;
+    let arch = gguf.kv_str("general.architecture")?;
+    let family = match arch {
+        "whisper" => "whisper",
+        "cohere_v2" => "cohere",
+        "parakeet" => "parakeet",
+        other => {
+            return Err(RoarError::unsupported_model(format!(
+                "unsupported architecture '{other}'"
+            )));
+        }
+    };
+    let file_size = gguf.file_len() as u64;
+    let tensor_bytes = gguf
+        .tensors()
+        .iter()
+        .try_fold(0u64, |acc, t| acc.checked_add(t.nbytes as u64))
+        .ok_or_else(|| RoarError::bad_file("gguf: tensor size sum overflow"))?;
+    // Conservative estimate: weights plus ~15% runtime/KV/workspace overhead.
+    let estimated_memory_bytes = tensor_bytes.saturating_add(tensor_bytes / 7);
+    Ok(GgufSummary {
+        architecture: arch.to_string(),
+        family,
+        file_size,
+        tensor_bytes,
+        estimated_memory_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,6 +955,53 @@ mod tests {
         let p_align = write_temp_file("align", &bad_align);
         let _g5 = TempGuard(p_align.clone());
         assert_eq!(GgufFile::open(&p_align).unwrap_err().detail, DetailCode::BadFile);
+    }
+
+    #[test]
+    fn verify_gguf_checks_architecture_and_summarizes() {
+        let missing = Path::new("/tmp/roar-verify-does-not-exist-987654321.gguf");
+        assert_eq!(verify_gguf(missing).unwrap_err().detail, DetailCode::FileNotFound);
+
+        let build_with_arch = |arch: &str| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&GGUF_MAGIC);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors
+            buf.extend_from_slice(&1u64.to_le_bytes()); // n_kv
+            push_kv_header(&mut buf, "general.architecture", 8);
+            push_str(&mut buf, arch);
+            push_str(&mut buf, "w");
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let pad = align_up(buf.len(), GGUF_DEFAULT_ALIGNMENT).unwrap() - buf.len();
+            buf.resize(buf.len() + pad, 0);
+            buf.resize(buf.len() + 16, 0);
+            buf
+        };
+
+        for (arch, expected_family) in [
+            ("whisper", "whisper"),
+            ("cohere_v2", "cohere"),
+            ("parakeet", "parakeet"),
+        ] {
+            let p = write_temp_file(&format!("verify-{arch}"), &build_with_arch(arch));
+            let _g = TempGuard(p.clone());
+            let summary = verify_gguf(&p).unwrap();
+            assert_eq!(summary.architecture, arch);
+            assert_eq!(summary.family, expected_family);
+            assert_eq!(summary.tensor_bytes, 16);
+            assert!(summary.estimated_memory_bytes >= 16);
+            assert!(summary.file_size > 16);
+        }
+
+        let p_bad = write_temp_file("verify-unknown", &build_with_arch("llama"));
+        let _g = TempGuard(p_bad.clone());
+        assert_eq!(
+            verify_gguf(&p_bad).unwrap_err().detail,
+            DetailCode::UnsupportedModel
+        );
     }
 
     fn find_local_fixture(rel: &str) -> Option<std::path::PathBuf> {

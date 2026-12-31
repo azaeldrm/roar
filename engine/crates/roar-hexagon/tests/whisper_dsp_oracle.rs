@@ -119,7 +119,7 @@ fn whisper_small_41_layer_golden_oracle_and_features() {
     let t_load = Instant::now();
     let gguf = GgufFile::open(&model_path).expect("open whisper-small GGUF");
     let transport = HostSimTransport::open_default().expect("open HostSimTransport");
-    let mut model = WhisperDspModel::load(gguf, Box::new(transport), 4).expect("load WhisperDspModel");
+    let mut model = WhisperDspModel::load(gguf, std::sync::Arc::new(transport), 4).expect("load WhisperDspModel");
     eprintln!("whisper-small load: {:.2}s", t_load.elapsed().as_secs_f64());
 
     assert_eq!(model.arch_name(), "whisper");
@@ -308,7 +308,7 @@ fn whisper_turbo_jfk_end_to_end() {
     let t_load = Instant::now();
     let gguf = GgufFile::open(&model_path).expect("open whisper-turbo GGUF");
     let transport = HostSimTransport::open_default().expect("open HostSimTransport");
-    let mut model = WhisperDspModel::load(gguf, Box::new(transport), 4).expect("load turbo");
+    let mut model = WhisperDspModel::load(gguf, std::sync::Arc::new(transport), 4).expect("load turbo");
     eprintln!("whisper-turbo load: {:.2}s", t_load.elapsed().as_secs_f64());
 
     let jfk_bytes = std::fs::read(&jfk_path).expect("read jfk.wav bytes");

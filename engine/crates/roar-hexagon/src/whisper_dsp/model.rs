@@ -1,6 +1,7 @@
 //! `WhisperDspModel`: 100% DSP-resident OpenAI Whisper engine (`whisperSmall` & `whisper` Turbo)
 //! implementing [`SpeechModel`] with ZERO Vulkan dependency.
 
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use roar_core::audio::lanes::{
@@ -22,7 +23,7 @@ use roar_cpu::whisper::weights::{load_lang_table, read_hparams, WhisperHParams};
 
 use crate::fastrpc::{
     read_batch_hmx_env, read_decode_chunk_env, read_hmx_flags_env, read_max_lanes_env,
-    read_udma_mode_env, DspLeaseGuard, DspResourceLease, DspSlab, DspTransport,
+    read_udma_mode_env, AcquireOpts, DspLeaseGuard, DspResourceLease, DspSlab, DspTransport,
 };
 use crate::wire::{
     RoarDspInitIn, RoarWhisperModelDesc, ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS,
@@ -122,7 +123,7 @@ pub struct WhisperDspModel {
     dump_slab: Option<Box<dyn DspSlab>>,
     logits_slab: Option<Box<dyn DspSlab>>,
 
-    transport: Box<dyn DspTransport>,
+    transport: Arc<dyn DspTransport>,
 }
 
 impl Drop for WhisperDspModel {
@@ -134,7 +135,7 @@ impl Drop for WhisperDspModel {
 impl WhisperDspModel {
     pub fn load(
         gguf: GgufFile,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
         threads: usize,
     ) -> RoarResult<Self> {
         let hp = read_hparams(&gguf)?;
@@ -160,7 +161,6 @@ impl WhisperDspModel {
         let (lang_codes, lang_token_ids) = load_lang_table(&gguf, &tokenizer, is_multilingual)?;
         let eos_id = tokenizer.eos().unwrap_or(50257);
 
-        let _probe = transport.probe()?;
         let init_req = RoarDspInitIn {
             req_threads: REQ_DSP_THREADS,
             req_vtcm_bytes: REQ_VTCM_BYTES,
@@ -169,17 +169,24 @@ impl WhisperDspModel {
             reserved: [0; 4],
         };
         let lease = DspResourceLease::new(init_req, false);
-        let init_out = lease.validate_and_yield(transport.as_ref())?;
+        let _probe = lease.probe_with_watchdog(&transport)?;
+        let init_out = lease.validate_at_load(&transport)?;
         if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
-            eprintln!(
-                "roar-hexagon whisper init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={} hmx_rc={}",
-                transport.dsp_arch(),
-                init_out.vtcm_bytes,
-                init_out.n_threads,
-                init_out.udma_ok,
-                init_out.hmx_ok,
-                init_out.hmx_rc
-            );
+            match init_out {
+                Some(out) => eprintln!(
+                    "roar-hexagon whisper init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={} hmx_rc={}",
+                    transport.dsp_arch(),
+                    out.vtcm_bytes,
+                    out.n_threads,
+                    out.udma_ok,
+                    out.hmx_ok,
+                    out.hmx_rc
+                ),
+                None => eprintln!(
+                    "roar-hexagon whisper init: arch=v{} busy at load; keeping NPU untried for first job",
+                    transport.dsp_arch()
+                ),
+            }
         }
 
         let packed = match pack_whisper_weights(&gguf, &hp, eos_id, transport.as_ref()) {
@@ -351,7 +358,7 @@ impl WhisperDspModel {
         desc: RoarWhisperModelDesc,
         weight_slabs: Vec<Box<dyn DspSlab>>,
         session_slab: Box<dyn DspSlab>,
-        transport: Box<dyn DspTransport>,
+        transport: Arc<dyn DspTransport>,
     ) -> Self {
         let vocab_size = hp.dec_vocab_size;
         let max_lanes = default_max_lanes(&hp);
@@ -400,6 +407,13 @@ impl SpeechModel for WhisperDspModel {
         BackendKind::Hexagon
     }
 
+    fn memory_bytes(&self) -> u64 {
+        let w: u64 = self._weight_slabs.iter().map(|s| s.len() as u64).sum();
+        let extra: u64 = self.extra_lane_slabs.iter().map(|s| s.len() as u64).sum();
+        w.saturating_add(self._session_slab.len() as u64)
+            .saturating_add(extra)
+    }
+
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             supports_vocabulary: false,
@@ -416,7 +430,7 @@ impl SpeechModel for WhisperDspModel {
     ) -> RoarResult<TranscribeOutput> {
         let t_total0 = Instant::now();
         if samples.is_empty() {
-            return Err(RoarError::invalid_arg("empty audio"));
+            return Err(RoarError::input("empty audio"));
         }
         if opts.cancel.is_cancelled() {
             return Err(RoarError::cancelled());
@@ -580,8 +594,31 @@ impl SpeechModel for WhisperDspModel {
                                 &mut self.chunk_mel,
                             );
                             if _lease_guard.is_none() {
-                                _lease_guard =
-                                    Some(self.lease.acquire_guard(self.transport.as_ref())?);
+                                let mut acq_opts = AcquireOpts {
+                                    npu_wait_ms: opts.npu_wait_ms,
+                                    cancel: opts.cancel,
+                                    yield_requested: opts.yield_requested,
+                                    on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                                };
+                                match self
+                                    .lease
+                                    .acquire_guard_with_opts(&self.transport, &mut acq_opts)
+                                {
+                                    Ok((guard, meta)) => {
+                                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                                            stats.npu_dropped |= meta.npu_dropped;
+                                        }
+                                        _lease_guard = Some(guard);
+                                    }
+                                    Err((err, meta)) => {
+                                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                                            stats.npu_dropped |= meta.npu_dropped;
+                                        }
+                                        return Err(err);
+                                    }
+                                }
                             }
                             let (enc_res, enc_ms) = run_whisper_encode(
                                 self.transport.as_ref(),
@@ -854,7 +891,31 @@ impl SpeechModel for WhisperDspModel {
             }
 
             if _lease_guard.is_none() {
-                _lease_guard = Some(self.lease.acquire_guard(self.transport.as_ref())?);
+                let mut acq_opts = AcquireOpts {
+                    npu_wait_ms: opts.npu_wait_ms,
+                    cancel: opts.cancel,
+                    yield_requested: opts.yield_requested,
+                    on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                };
+                match self
+                    .lease
+                    .acquire_guard_with_opts(&self.transport, &mut acq_opts)
+                {
+                    Ok((guard, meta)) => {
+                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                            stats.npu_dropped |= meta.npu_dropped;
+                        }
+                        _lease_guard = Some(guard);
+                    }
+                    Err((err, meta)) => {
+                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                            stats.hardware_wait_ms += meta.hardware_wait_ms;
+                            stats.npu_dropped |= meta.npu_dropped;
+                        }
+                        return Err(err);
+                    }
+                }
             }
 
             // 1. DSP Encode + one-shot Cross-KV precomputation (reused across lang-detect & ALL fallback tiers!)

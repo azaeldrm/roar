@@ -5,11 +5,11 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use roar_core::{RoarError, RoarResult};
+use roar_core::{DetailCode, RoarError, RoarResult, DEFAULT_NPU_WAIT_MS};
 
 use crate::wire::{
     RoarDspInitIn, RoarDspInitOut, RoarDspProbeOut, ROAR_DSP_MAGIC, ROAR_DSP_METHOD_INIT,
@@ -37,9 +37,14 @@ pub const DSP_IMAGE_CONFIG_AUDIO: u32 = 3;
 
 pub const SUPPORTED_ARCHES: &[u32] = &[73, 75, 79];
 pub const MIN_VTCM_BYTES: u64 = 8 * 1024 * 1024;
+/// Draft 6 Section 6 Rule 2: start-call hang watchdog (3 seconds).
+pub const DEFAULT_START_WATCHDOG: Duration = Duration::from_millis(3000);
+/// Draft 6 Section 6 Rule 8: consecutive all-memory-free busy jobs before dropping NPU.
+pub const ALL_FREE_BUSY_JOBS_TO_DROP: u32 = 3;
 const MAX_VTCM_RETRIES: u32 = 20;
 const VTCM_RETRY_MS: u64 = 10;
-const VTCM_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const WAIT_POLL_SLICE_MS: u64 = 5;
+const VTCM_RETRY_BUDGET: Duration = Duration::from_millis(DEFAULT_NPU_WAIT_MS as u64);
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
@@ -65,7 +70,7 @@ pub trait DspSlab: Send {
 }
 
 /// Transport abstraction implemented by Android FastRPC, x86_64 HostSim, and unit-test mocks.
-pub trait DspTransport: Send {
+pub trait DspTransport: Send + Sync {
     fn alloc_slab(&self, bytes: usize) -> RoarResult<Box<dyn DspSlab>>;
     fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()>;
     fn is_host_sim(&self) -> bool;
@@ -78,13 +83,13 @@ pub trait DspTransport: Send {
         let mut out = RoarDspProbeOut::default();
         self.invoke(ROAR_DSP_METHOD_PROBE, &[], &mut [as_bytes_mut(&mut out)])?;
         if out.magic != ROAR_DSP_MAGIC {
-            return Err(RoarError::backend(format!(
+            return Err(RoarError::hardware_failed(format!(
                 "hexagon: unexpected DSP magic 0x{:08x} (expected 0x{:08x})",
                 out.magic, ROAR_DSP_MAGIC
             )));
         }
         if out.wire_ver != ROAR_DSP_WIRE_VER {
-            return Err(RoarError::backend(format!(
+            return Err(RoarError::hardware_failed(format!(
                 "hexagon: wire version mismatch (got {}, expected {})",
                 out.wire_ver, ROAR_DSP_WIRE_VER
             )));
@@ -92,25 +97,34 @@ pub trait DspTransport: Send {
         Ok(out)
     }
 
+    /// Single non-retrying `INIT` RPC call. All retry/lease policy lives in [`DspResourceLease`].
+    fn init_dsp_once(&self, req: &RoarDspInitIn) -> RoarResult<RoarDspInitOut> {
+        let mut out = RoarDspInitOut::default();
+        self.invoke(
+            ROAR_DSP_METHOD_INIT,
+            &[as_bytes(req)],
+            &mut [as_bytes_mut(&mut out)],
+        )?;
+        Ok(out)
+    }
+
     fn init_dsp(&self, req: &RoarDspInitIn) -> RoarResult<RoarDspInitOut> {
+        let want_hmx = (req.hmx_flags & ROAR_INIT_HMX_ENABLE) != 0;
         let start = Instant::now();
         for attempt in 0..=MAX_VTCM_RETRIES {
-            let mut out = RoarDspInitOut::default();
-            self.invoke(
-                ROAR_DSP_METHOD_INIT,
-                &[as_bytes(req)],
-                &mut [as_bytes_mut(&mut out)],
-            )?;
+            let out = self.init_dsp_once(req)?;
             if out.status == 0 {
-                if req.req_vtcm_bytes > 0 && out.vtcm_bytes < req.req_vtcm_bytes {
+                let partial_vtcm = req.req_vtcm_bytes > 0 && out.vtcm_bytes < req.req_vtcm_bytes;
+                let partial_hmx = want_hmx && out.hmx_ok == 0;
+                if partial_vtcm || partial_hmx {
                     let _ = self.shutdown_dsp();
                     if let Some(sleep_for) = vtcm_retry_sleep(attempt, start.elapsed()) {
                         std::thread::sleep(sleep_for);
                         continue;
                     }
-                    return Err(RoarError::backend_busy(format!(
-                        "hexagon: DSP init returned insufficient VTCM (got {} < requested {}, hmx_ok={}, hmx_step={}, hmx_rc={})",
-                        out.vtcm_bytes, req.req_vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
+                    return Err(RoarError::npu_busy(format!(
+                        "hexagon: DSP init returned partial grant (vtcm={} < requested {}, want_hmx={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
+                        out.vtcm_bytes, req.req_vtcm_bytes, want_hmx, out.hmx_ok, out.hmx_step, out.hmx_rc
                     )));
                 }
                 return Ok(out);
@@ -120,17 +134,23 @@ pub trait DspTransport: Send {
                     std::thread::sleep(sleep_for);
                     continue;
                 }
-                return Err(RoarError::backend_busy(format!(
+                return Err(RoarError::npu_busy(format!(
                     "hexagon: DSP init timed out waiting for VTCM (status {}, vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
                     out.status, out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
                 )));
             }
-            return Err(RoarError::backend(format!(
+            if out.status == -4 {
+                return Err(RoarError::not_supported(format!(
+                    "hexagon: DSP init reports unsupported hardware (status -4, vtcm={}, hmx_ok={})",
+                    out.vtcm_bytes, out.hmx_ok
+                )));
+            }
+            return Err(RoarError::hardware_failed(format!(
                 "hexagon: DSP init failed with status {} (vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
                 out.status, out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
             )));
         }
-        Err(RoarError::backend_busy(
+        Err(RoarError::npu_busy(
             "hexagon: DSP init timed out waiting for VTCM",
         ))
     }
@@ -203,14 +223,14 @@ pub const fn decode_arch_ver_bcd(capability: u32) -> u32 {
 /// Never clamps `< 73` down to `v73`.
 pub fn validate_dsp_arch(arch: u32) -> RoarResult<u32> {
     if arch < 73 {
-        return Err(RoarError::backend(format!(
+        return Err(RoarError::not_supported(format!(
             "hexagon: unsupported legacy DSP arch v{arch} (minimum v73)"
         )));
     }
     if SUPPORTED_ARCHES.contains(&arch) {
         Ok(arch)
     } else {
-        Err(RoarError::backend(format!(
+        Err(RoarError::not_supported(format!(
             "hexagon: unsupported DSP arch v{arch} (supported: {:?})",
             SUPPORTED_ARCHES
         )))
@@ -318,10 +338,84 @@ fn is_debug_enabled() -> bool {
     std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1")
 }
 
-/// Manages lazy acquisition and automatic yield of Hexagon DSP resources (VTCM/HMX/power votes).
+/// Runs a blocking DSP start/shutdown call on a helper thread with a hard wall-clock watchdog.
+///
+/// Draft 6 Section 6 Rule 2: a start call that hangs past the watchdog (3 s in production)
+/// cannot be interrupted, so the caller gives up waiting immediately and treats the NPU as BROKEN.
+pub(crate) fn run_with_watchdog<T: Send + 'static>(
+    watchdog: Duration,
+    f: impl FnOnce() -> RoarResult<T> + Send + 'static,
+    timeout_msg: &'static str,
+) -> RoarResult<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("roar-dsp-wd".to_string())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| {
+            RoarError::hardware_failed(format!("hexagon: failed to spawn watchdog thread: {e}"))
+        })?;
+    match rx.recv_timeout(watchdog) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(RoarError::timeout(timeout_msg)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RoarError::hardware_failed(
+            "hexagon: DSP helper thread exited unexpectedly",
+        )),
+    }
+}
+
+/// Optional options passed to [`DspResourceLease::acquire_guard_with_opts`].
+#[derive(Default)]
+pub(crate) struct AcquireOpts<'a, 'cb, 'f> {
+    pub npu_wait_ms: u32,
+    pub cancel: roar_core::cancel::CancelCheck<'a>,
+    pub yield_requested: Option<&'a AtomicBool>,
+    pub on_waiting: Option<&'cb mut (dyn FnMut() + Send + 'f)>,
+}
+
+/// Outcome metadata returned from [`DspResourceLease::acquire_guard_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AcquireMeta {
+    pub hardware_wait_ms: f64,
+    pub npu_dropped: bool,
+}
+
+enum TakeOutcome {
+    Ready(RoarDspInitOut),
+    Busy {
+        reason: String,
+        saw_vtcm_contention: bool,
+        saw_vtcm_total: bool,
+    },
+    NotSupported(RoarError),
+    Broken(RoarError),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProbeVtcmInfo {
+    total: u32,
+    avail: u32,
+}
+
+fn validate_probe_vtcm(probe: &RoarDspProbeOut, req_vtcm: u32) -> RoarResult<()> {
+    if req_vtcm > 0 && probe.vtcm_total_bytes > 0 && probe.vtcm_total_bytes < req_vtcm {
+        return Err(RoarError::not_supported(format!(
+            "hexagon: total VTCM {} bytes is below required {} bytes",
+            probe.vtcm_total_bytes, req_vtcm
+        )));
+    }
+    Ok(())
+}
+
+/// Manages lazy acquisition, Draft 6 Section 6 contention rules, and automatic yield of
+/// Hexagon DSP resources (VTCM / HMX / power votes).
 pub(crate) struct DspResourceLease {
     lease_id: u64,
     active: AtomicBool,
+    broken: AtomicBool,
+    consecutive_all_free_busy_jobs: AtomicU32,
+    watchdog: Duration,
     lock: Mutex<()>,
     init_req: RoarDspInitIn,
     #[cfg(test)]
@@ -333,6 +427,9 @@ impl DspResourceLease {
         Self {
             lease_id: NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed),
             active: AtomicBool::new(active),
+            broken: AtomicBool::new(false),
+            consecutive_all_free_busy_jobs: AtomicU32::new(0),
+            watchdog: DEFAULT_START_WATCHDOG,
             lock: Mutex::new(()),
             init_req,
             #[cfg(test)]
@@ -341,8 +438,18 @@ impl DspResourceLease {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_watchdog(&mut self, watchdog: Duration) {
+        self.watchdog = watchdog;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_keep_npu_override(&mut self, keep_npu: Option<bool>) {
         self.keep_npu_override = keep_npu;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consecutive_all_free_busy_jobs(&self) -> u32 {
+        self.consecutive_all_free_busy_jobs.load(Ordering::Acquire)
     }
 
     fn effective_keep_npu(&self) -> bool {
@@ -357,6 +464,10 @@ impl DspResourceLease {
         self.active.load(Ordering::Acquire)
     }
 
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
     fn lock_process(transport: &dyn DspTransport) -> Option<MutexGuard<'static, ()>> {
         if transport.is_process_shared() {
             Some(PROCESS_DSP_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
@@ -365,37 +476,183 @@ impl DspResourceLease {
         }
     }
 
-    fn ensure_active_inner(
-        &self,
-        transport: &dyn DspTransport,
-    ) -> RoarResult<Option<RoarDspInitOut>> {
-        let shared = transport.is_process_shared();
-        let still_active = if shared {
+    fn is_still_active_locked(&self, transport: &dyn DspTransport) -> bool {
+        if transport.is_process_shared() {
             self.active.load(Ordering::Acquire)
                 && ACTIVE_SHARED_LEASE_ID.load(Ordering::Acquire) == self.lease_id
         } else {
             self.active.load(Ordering::Acquire)
-        };
-        if still_active {
-            return Ok(None);
         }
-        let t0 = Instant::now();
-        let out = transport.init_dsp(&self.init_req)?;
+    }
+
+    /// Runs `probe()` under the 3 s start-call watchdog and checks total VTCM against requirement.
+    pub(crate) fn probe_with_watchdog(
+        &self,
+        transport: &Arc<dyn DspTransport>,
+    ) -> RoarResult<RoarDspProbeOut> {
+        let t = Arc::clone(transport);
+        let probe = run_with_watchdog(
+            self.watchdog,
+            move || t.probe(),
+            "hexagon: DSP probe hung > 3s",
+        );
+        match probe {
+            Ok(out) => {
+                if let Err(e) = validate_probe_vtcm(&out, self.init_req.req_vtcm_bytes) {
+                    self.broken.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                self.broken.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    /// Probes VTCM for Rule 8 contention evidence. Never turns a missing/unimplemented mock probe
+    /// into a BROKEN error, but propagates Timeout (hung > 3 s) and NOT_SUPPORTED (total < need).
+    fn probe_vtcm_for_contention(
+        &self,
+        transport: &Arc<dyn DspTransport>,
+    ) -> Result<Option<ProbeVtcmInfo>, TakeOutcome> {
+        let t = Arc::clone(transport);
+        match run_with_watchdog(
+            self.watchdog,
+            move || t.probe(),
+            "hexagon: DSP probe hung > 3s",
+        ) {
+            Ok(out) => {
+                if let Err(e) = validate_probe_vtcm(&out, self.init_req.req_vtcm_bytes) {
+                    return Err(TakeOutcome::NotSupported(e));
+                }
+                if out.vtcm_total_bytes == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(ProbeVtcmInfo {
+                        total: out.vtcm_total_bytes,
+                        avail: out.vtcm_avail_bytes,
+                    }))
+                }
+            }
+            Err(e) if e.detail == DetailCode::Timeout => Err(TakeOutcome::Broken(e)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn try_take_once(&self, transport: &Arc<dyn DspTransport>) -> TakeOutcome {
+        let pre_probe = match self.probe_vtcm_for_contention(transport) {
+            Ok(info) => info,
+            Err(outcome) => return outcome,
+        };
+
+        let req = self.init_req;
+        let t = Arc::clone(transport);
+        let init_res = run_with_watchdog(
+            self.watchdog,
+            move || t.init_dsp_once(&req),
+            "hexagon: DSP init hung > 3s",
+        );
+
+        let out = match init_res {
+            Ok(out) => out,
+            Err(e) => return TakeOutcome::Broken(e),
+        };
+
+        let want_hmx = (req.hmx_flags & ROAR_INIT_HMX_ENABLE) != 0;
+
+        if out.status == 0 {
+            let partial_vtcm = req.req_vtcm_bytes > 0 && out.vtcm_bytes < req.req_vtcm_bytes;
+            let partial_hmx = want_hmx && out.hmx_ok == 0;
+            if partial_vtcm || partial_hmx {
+                // Rule 6 partial-grant safety: release what was granted immediately.
+                let t_sd = Arc::clone(transport);
+                if let Err(e) = run_with_watchdog(
+                    self.watchdog,
+                    move || t_sd.shutdown_dsp(),
+                    "hexagon: DSP partial-grant shutdown hung > 3s",
+                ) && e.detail == DetailCode::Timeout
+                {
+                    return TakeOutcome::Broken(e);
+                }
+
+                let post_probe = match self.probe_vtcm_for_contention(transport) {
+                    Ok(info) => info,
+                    Err(outcome) => return outcome,
+                };
+                let (saw_total, saw_contention) = combine_probe_contention(pre_probe, post_probe);
+                let reason = if partial_vtcm && partial_hmx {
+                    format!(
+                        "hexagon: partial grant (vtcm={} < {}, hmx_ok=0, hmx_rc={})",
+                        out.vtcm_bytes, req.req_vtcm_bytes, out.hmx_rc
+                    )
+                } else if partial_vtcm {
+                    format!(
+                        "hexagon: partial VTCM grant ({} < {} bytes)",
+                        out.vtcm_bytes, req.req_vtcm_bytes
+                    )
+                } else {
+                    format!(
+                        "hexagon: partial grant without HMX (hmx_ok=0, hmx_step={}, hmx_rc={})",
+                        out.hmx_step, out.hmx_rc
+                    )
+                };
+                return TakeOutcome::Busy {
+                    reason,
+                    saw_vtcm_contention: saw_contention,
+                    saw_vtcm_total: saw_total,
+                };
+            }
+            return TakeOutcome::Ready(out);
+        }
+
+        if out.status == 1 {
+            let post_probe = match self.probe_vtcm_for_contention(transport) {
+                Ok(info) => info,
+                Err(outcome) => return outcome,
+            };
+            let (saw_total, saw_contention) = combine_probe_contention(pre_probe, post_probe);
+            return TakeOutcome::Busy {
+                reason: format!(
+                    "hexagon: DSP busy (status 1, vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
+                    out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
+                ),
+                saw_vtcm_contention: saw_contention,
+                saw_vtcm_total: saw_total,
+            };
+        }
+
+        if out.status == -4 {
+            return TakeOutcome::NotSupported(RoarError::not_supported(format!(
+                "hexagon: DSP reports unsupported hardware (status -4, vtcm={}, hmx_ok={})",
+                out.vtcm_bytes, out.hmx_ok
+            )));
+        }
+
+        TakeOutcome::Broken(RoarError::hardware_failed(format!(
+            "hexagon: DSP init failed with status {} (vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
+            out.status, out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
+        )))
+    }
+
+    fn mark_active_locked(&self, transport: &dyn DspTransport, out: &RoarDspInitOut, elapsed: Duration) {
         self.active.store(true, Ordering::Release);
-        if shared {
+        self.consecutive_all_free_busy_jobs
+            .store(0, Ordering::Release);
+        if transport.is_process_shared() {
             ACTIVE_SHARED_LEASE_ID.store(self.lease_id, Ordering::Release);
         }
         if is_debug_enabled() {
             eprintln!(
                 "roar-hexagon lease ensure_active: elapsed_ms={:.2} hmx_present={} vtcm_kb={} n_workers={} udma_enabled={}",
-                t0.elapsed().as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1000.0,
                 out.hmx_ok,
                 out.vtcm_bytes / 1024,
                 out.n_threads,
                 out.udma_ok
             );
         }
-        Ok(Some(out))
     }
 
     fn yield_resources_inner(&self, transport: &dyn DspTransport, keep_npu: bool) {
@@ -433,27 +690,72 @@ impl DspResourceLease {
         }
     }
 
-    pub(crate) fn validate_and_yield(
+    /// Single non-waiting check at model load (Checklist (f) + Rules 1, 2, 5).
+    ///
+    /// - `READY`: immediately releases resources (Rule 5) and returns `Ok(Some(out))`.
+    /// - `BUSY`: does NOT fail load and does NOT drop NPU (Rule 1); returns `Ok(None)`.
+    /// - `NOT_SUPPORTED` / `BROKEN` / `TIMEOUT`: marks `broken = true` and returns `Err`.
+    pub(crate) fn validate_at_load(
         &self,
-        transport: &dyn DspTransport,
-    ) -> RoarResult<RoarDspInitOut> {
-        let _process_guard = Self::lock_process(transport);
+        transport: &Arc<dyn DspTransport>,
+    ) -> RoarResult<Option<RoarDspInitOut>> {
+        if self.is_broken() {
+            return Err(RoarError::hardware_failed("hexagon: NPU already dropped"));
+        }
+        let _process_guard = Self::lock_process(transport.as_ref());
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let init_out = self
-            .ensure_active_inner(transport)?
-            .expect("fresh lease must init");
-        self.yield_resources_inner(transport, self.effective_keep_npu());
-        Ok(init_out)
+        if self.is_still_active_locked(transport.as_ref()) {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        match self.try_take_once(transport) {
+            TakeOutcome::Ready(out) => {
+                self.mark_active_locked(transport.as_ref(), &out, t0.elapsed());
+                self.yield_resources_inner(transport.as_ref(), self.effective_keep_npu());
+                Ok(Some(out))
+            }
+            TakeOutcome::Busy { reason, .. } => {
+                if is_debug_enabled() {
+                    eprintln!("roar-hexagon lease validate_at_load busy (keeping untried): {reason}");
+                }
+                Ok(None)
+            }
+            TakeOutcome::NotSupported(e) => {
+                self.broken.store(true, Ordering::Release);
+                Err(e)
+            }
+            TakeOutcome::Broken(e) => {
+                self.broken.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn ensure_active(
         &self,
-        transport: &dyn DspTransport,
+        transport: &Arc<dyn DspTransport>,
     ) -> RoarResult<Option<RoarDspInitOut>> {
-        let _process_guard = Self::lock_process(transport);
+        if self.is_broken() {
+            return Err(RoarError::hardware_failed("hexagon: NPU already dropped"));
+        }
+        let _process_guard = Self::lock_process(transport.as_ref());
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_active_inner(transport)
+        if self.is_still_active_locked(transport.as_ref()) {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        match self.try_take_once(transport) {
+            TakeOutcome::Ready(out) => {
+                self.mark_active_locked(transport.as_ref(), &out, t0.elapsed());
+                Ok(Some(out))
+            }
+            TakeOutcome::Busy { reason, .. } => Err(RoarError::npu_busy(reason)),
+            TakeOutcome::NotSupported(e) | TakeOutcome::Broken(e) => {
+                self.broken.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -476,26 +778,223 @@ impl DspResourceLease {
     }
 
     pub(crate) fn force_shutdown(&self, transport: &dyn DspTransport) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         let _process_guard = Self::lock_process(transport);
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.yield_resources_inner(transport, false);
     }
 
+    pub(crate) fn acquire_guard_with_opts<'a>(
+        &'a self,
+        transport: &'a Arc<dyn DspTransport>,
+        opts: &mut AcquireOpts<'_, '_, '_>,
+    ) -> Result<(DspLeaseGuard<'a>, AcquireMeta), (RoarError, AcquireMeta)> {
+        let mut meta = AcquireMeta::default();
+        if self.is_broken() {
+            meta.npu_dropped = true;
+            return Err((
+                RoarError::hardware_failed("hexagon: NPU dropped for this model"),
+                meta,
+            ));
+        }
+
+        let start = Instant::now();
+        let wait_budget = Duration::from_millis(opts.npu_wait_ms as u64);
+        let mut waited = false;
+        let mut emitted_waiting = false;
+        let mut saw_any_vtcm_contention = false;
+        let mut saw_any_vtcm_total = false;
+        let mut last_busy_reason;
+
+        loop {
+            if opts.cancel.is_cancelled() {
+                if waited {
+                    meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                }
+                return Err((RoarError::cancelled(), meta));
+            }
+            if opts
+                .yield_requested
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                if waited {
+                    meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                }
+                return Err((
+                    RoarError::npu_busy("hexagon: yield requested while waiting for NPU"),
+                    meta,
+                ));
+            }
+
+            let outcome = {
+                let process_guard = Self::lock_process(transport.as_ref());
+                let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_broken() {
+                    meta.npu_dropped = true;
+                    return Err((
+                        RoarError::hardware_failed("hexagon: NPU dropped for this model"),
+                        meta,
+                    ));
+                }
+                if self.is_still_active_locked(transport.as_ref()) {
+                    drop(guard);
+                    if waited {
+                        meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    return Ok((
+                        DspLeaseGuard {
+                            lease: self,
+                            transport: transport.as_ref(),
+                            _process_guard: process_guard,
+                        },
+                        meta,
+                    ));
+                }
+                let take_t0 = Instant::now();
+                let outcome = self.try_take_once(transport);
+                match outcome {
+                    TakeOutcome::Ready(out) => {
+                        self.mark_active_locked(transport.as_ref(), &out, take_t0.elapsed());
+                        drop(guard);
+                        if waited {
+                            meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        return Ok((
+                            DspLeaseGuard {
+                                lease: self,
+                                transport: transport.as_ref(),
+                                _process_guard: process_guard,
+                            },
+                            meta,
+                        ));
+                    }
+                    other => other,
+                }
+            };
+
+            match outcome {
+                TakeOutcome::Ready(_) => unreachable!(),
+                TakeOutcome::NotSupported(e) => {
+                    self.broken.store(true, Ordering::Release);
+                    meta.npu_dropped = true;
+                    if waited {
+                        meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    return Err((e, meta));
+                }
+                TakeOutcome::Broken(e) => {
+                    self.broken.store(true, Ordering::Release);
+                    meta.npu_dropped = true;
+                    if waited {
+                        meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    return Err((e, meta));
+                }
+                TakeOutcome::Busy {
+                    reason,
+                    saw_vtcm_contention,
+                    saw_vtcm_total,
+                } => {
+                    if saw_vtcm_contention {
+                        saw_any_vtcm_contention = true;
+                    }
+                    if saw_vtcm_total {
+                        saw_any_vtcm_total = true;
+                    }
+                    last_busy_reason = reason;
+                }
+            }
+
+            let elapsed = start.elapsed();
+            if elapsed >= wait_budget {
+                if waited {
+                    meta.hardware_wait_ms = elapsed.as_secs_f64() * 1000.0;
+                }
+                if saw_any_vtcm_contention {
+                    self.consecutive_all_free_busy_jobs
+                        .store(0, Ordering::Release);
+                } else if wait_budget > Duration::ZERO && saw_any_vtcm_total {
+                    // Rule 8: all VTCM reported free on every try for the full wait limit.
+                    let count = self
+                        .consecutive_all_free_busy_jobs
+                        .fetch_add(1, Ordering::AcqRel)
+                        + 1;
+                    if count >= ALL_FREE_BUSY_JOBS_TO_DROP {
+                        self.broken.store(true, Ordering::Release);
+                        meta.npu_dropped = true;
+                        return Err((
+                            RoarError::hardware_failed(format!(
+                                "hexagon: NPU unavailable across {count} consecutive jobs with full VTCM reported free ({last_busy_reason})"
+                            )),
+                            meta,
+                        ));
+                    }
+                }
+                return Err((RoarError::npu_busy(last_busy_reason), meta));
+            }
+
+            waited = true;
+            if !emitted_waiting {
+                emitted_waiting = true;
+                if let Some(cb) = opts.on_waiting.as_deref_mut() {
+                    cb();
+                }
+            }
+
+            let mut remaining = wait_budget.saturating_sub(elapsed);
+            let mut to_sleep = remaining.min(Duration::from_millis(VTCM_RETRY_MS));
+            while !to_sleep.is_zero() {
+                if opts.cancel.is_cancelled() {
+                    meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    return Err((RoarError::cancelled(), meta));
+                }
+                if opts
+                    .yield_requested
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    meta.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    return Err((
+                        RoarError::npu_busy("hexagon: yield requested while waiting for NPU"),
+                        meta,
+                    ));
+                }
+                let slice = to_sleep.min(Duration::from_millis(WAIT_POLL_SLICE_MS));
+                std::thread::sleep(slice);
+                remaining = wait_budget.saturating_sub(start.elapsed());
+                to_sleep = to_sleep.saturating_sub(slice).min(remaining);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn acquire_guard<'a>(
         &'a self,
-        transport: &'a dyn DspTransport,
+        transport: &'a Arc<dyn DspTransport>,
     ) -> RoarResult<DspLeaseGuard<'a>> {
-        let process_guard = Self::lock_process(transport);
-        {
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.ensure_active_inner(transport)?;
-        }
-        Ok(DspLeaseGuard {
-            lease: self,
-            transport,
-            _process_guard: process_guard,
-        })
+        let mut opts = AcquireOpts::default();
+        self.acquire_guard_with_opts(transport, &mut opts)
+            .map(|(g, _)| g)
+            .map_err(|(e, _)| e)
     }
+}
+
+fn combine_probe_contention(
+    pre: Option<ProbeVtcmInfo>,
+    post: Option<ProbeVtcmInfo>,
+) -> (bool, bool) {
+    let mut saw_total = false;
+    let mut saw_contention = false;
+    for info in [pre, post].into_iter().flatten() {
+        if info.total > 0 {
+            saw_total = true;
+            if info.avail < info.total {
+                saw_contention = true;
+            }
+        }
+    }
+    (saw_total, saw_contention)
 }
 
 pub(crate) struct DspLeaseGuard<'a> {
@@ -834,13 +1333,13 @@ impl FastRpcApi {
         let unsigned_pd = self
             .query_attr(REMOTE_DSP_ATTR_UNSIGNED_PD_SUPPORT)
             .map_err(|rc| {
-                RoarError::backend(format!(
+                RoarError::not_supported(format!(
                     "hexagon: UNSIGNED_PD_SUPPORT query failed: 0x{:08x}",
                     rc as u32
                 ))
             })?;
         if unsigned_pd == 0 {
-            return Err(RoarError::backend(format!(
+            return Err(RoarError::not_supported(format!(
                 "hexagon: unsigned PD unsupported (unsigned_pd={unsigned_pd}, arch=v{arch})"
             )));
         }
@@ -848,13 +1347,13 @@ impl FastRpcApi {
         let hvx_128 = self
             .query_attr(REMOTE_DSP_ATTR_HVX_SUPPORT_128B)
             .map_err(|rc| {
-                RoarError::backend(format!(
+                RoarError::not_supported(format!(
                     "hexagon: HVX_SUPPORT_128B query failed: 0x{:08x}",
                     rc as u32
                 ))
             })?;
         if hvx_128 < 1 {
-            return Err(RoarError::backend(format!(
+            return Err(RoarError::not_supported(format!(
                 "hexagon: no 128B HVX units available (hvx_128={hvx_128})"
             )));
         }
@@ -863,7 +1362,7 @@ impl FastRpcApi {
         let vtcm_count = self.query_attr(REMOTE_DSP_ATTR_VTCM_COUNT).unwrap_or(0) as u64;
         let vtcm_bytes = vtcm_page.saturating_mul(vtcm_count);
         if vtcm_bytes < MIN_VTCM_BYTES {
-            return Err(RoarError::backend(format!(
+            return Err(RoarError::not_supported(format!(
                 "hexagon: insufficient VTCM (page={vtcm_page} count={vtcm_count} total={vtcm_bytes} < {MIN_VTCM_BYTES})"
             )));
         }
@@ -871,7 +1370,7 @@ impl FastRpcApi {
         if let Ok(img_cfg) = self.query_attr(REMOTE_DSP_ATTR_DSP_IMAGE_CONFIG)
             && img_cfg == DSP_IMAGE_CONFIG_AUDIO
         {
-            return Err(RoarError::backend(
+            return Err(RoarError::not_supported(
                 "hexagon: CDSP reports audio-only DSP image",
             ));
         }
@@ -879,7 +1378,7 @@ impl FastRpcApi {
         if let Some(dir) = dsp_dir {
             let skel_path = dir.join(skeleton_filename(arch));
             if !skel_path.is_file() {
-                return Err(RoarError::backend(format!(
+                return Err(RoarError::not_supported(format!(
                     "hexagon: missing DSP skeleton '{}'",
                     skel_path.display()
                 )));
@@ -1070,6 +1569,21 @@ pub struct FastRpcTransport {
 impl FastRpcTransport {
     #[cfg(unix)]
     pub fn open(dsp_dir: Option<&Path>) -> RoarResult<Self> {
+        Self::open_with_watchdog(dsp_dir, DEFAULT_START_WATCHDOG)
+    }
+
+    #[cfg(unix)]
+    pub fn open_with_watchdog(dsp_dir: Option<&Path>, watchdog: Duration) -> RoarResult<Self> {
+        let dir_owned = dsp_dir.map(Path::to_path_buf);
+        run_with_watchdog(
+            watchdog,
+            move || Self::open_inner(dir_owned.as_deref()),
+            "hexagon: FastRPC open hung > 3s",
+        )
+    }
+
+    #[cfg(unix)]
+    fn open_inner(dsp_dir: Option<&Path>) -> RoarResult<Self> {
         let resolved = resolve_dsp_lib_dir(dsp_dir);
         let api = FastRpcApi::load(resolved.as_deref())?;
         let arch = api.probe_cdsp_capabilities(resolved.as_deref())?;
@@ -1083,9 +1597,14 @@ impl FastRpcTransport {
 
     #[cfg(not(unix))]
     pub fn open(_dsp_dir: Option<&Path>) -> RoarResult<Self> {
-        Err(RoarError::backend(
+        Err(RoarError::not_supported(
             "hexagon: FastRPC is only available on Unix/Android targets",
         ))
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_with_watchdog(_dsp_dir: Option<&Path>, _watchdog: Duration) -> RoarResult<Self> {
+        Self::open(None)
     }
 }
 
@@ -1259,45 +1778,93 @@ mod tests {
     }
 
     struct LeaseMockTransport {
+        probe_calls: AtomicUsize,
         init_calls: AtomicUsize,
         shutdown_calls: AtomicUsize,
         statuses: Mutex<Vec<i32>>,
+        hmx_oks: Mutex<Vec<u32>>,
+        vtcm_grants: Mutex<Vec<u32>>,
+        probe_info: Mutex<Option<(u32, u32)>>,
         transport_err_on_init: AtomicBool,
         shutdown_err: AtomicBool,
         is_shared: AtomicBool,
         init_sleep: Mutex<Option<Duration>>,
+        probe_sleep: Mutex<Option<Duration>>,
         vtcm_bytes_override: Mutex<Option<u32>>,
     }
 
     impl LeaseMockTransport {
         fn new(statuses: Vec<i32>) -> Self {
             Self {
+                probe_calls: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
                 shutdown_calls: AtomicUsize::new(0),
                 statuses: Mutex::new(statuses),
+                hmx_oks: Mutex::new(Vec::new()),
+                vtcm_grants: Mutex::new(Vec::new()),
+                probe_info: Mutex::new(None),
                 transport_err_on_init: AtomicBool::new(false),
                 shutdown_err: AtomicBool::new(false),
                 is_shared: AtomicBool::new(false),
                 init_sleep: Mutex::new(None),
+                probe_sleep: Mutex::new(None),
                 vtcm_bytes_override: Mutex::new(None),
             }
+        }
+
+        fn with_probe(self, total: u32, avail: u32) -> Self {
+            *self.probe_info.lock().unwrap() = Some((total, avail));
+            self
+        }
+
+        fn set_probe(&self, total: u32, avail: u32) {
+            *self.probe_info.lock().unwrap() = Some((total, avail));
+        }
+
+        fn set_hmx_oks(&self, vals: Vec<u32>) {
+            *self.hmx_oks.lock().unwrap() = vals;
+        }
+
+        fn set_vtcm_grants(&self, vals: Vec<u32>) {
+            *self.vtcm_grants.lock().unwrap() = vals;
         }
     }
 
     impl DspTransport for LeaseMockTransport {
         fn alloc_slab(&self, _bytes: usize) -> RoarResult<Box<dyn DspSlab>> {
-            Err(RoarError::backend("unused in lease mock"))
+            Err(RoarError::hardware_failed("unused in lease mock"))
         }
 
         fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()> {
             match method {
+                ROAR_DSP_METHOD_PROBE => {
+                    self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(d) = *self.probe_sleep.lock().unwrap() {
+                        std::thread::sleep(d);
+                    }
+                    if let Some((total, avail)) = *self.probe_info.lock().unwrap() {
+                        let out = RoarDspProbeOut {
+                            magic: ROAR_DSP_MAGIC,
+                            wire_ver: ROAR_DSP_WIRE_VER,
+                            dsp_arch: 75,
+                            vtcm_total_bytes: total,
+                            vtcm_avail_bytes: avail,
+                            hvx_units: 6,
+                            hmx_compiled: 1,
+                            reserved: 0,
+                        };
+                        let bytes = as_bytes(&out);
+                        outs[0][..bytes.len()].copy_from_slice(bytes);
+                    }
+                    Ok(())
+                }
                 ROAR_DSP_METHOD_INIT => {
                     self.init_calls.fetch_add(1, Ordering::SeqCst);
                     if let Some(d) = *self.init_sleep.lock().unwrap() {
                         std::thread::sleep(d);
                     }
                     if self.transport_err_on_init.load(Ordering::SeqCst) {
-                        return Err(RoarError::backend("mock transport error"));
+                        return Err(RoarError::hardware_failed("mock transport error"));
                     }
                     let req_vtcm = ins
                         .first()
@@ -1307,18 +1874,30 @@ mod tests {
                                 .req_vtcm_bytes
                         })
                         .unwrap_or(0);
-                    let mut st = self.statuses.lock().unwrap();
-                    let status = if st.is_empty() { 0 } else { st.remove(0) };
-                    let vtcm_bytes = self
-                        .vtcm_bytes_override
-                        .lock()
-                        .unwrap()
-                        .unwrap_or_else(|| req_vtcm.max(MIN_VTCM_BYTES as u32));
+                    let status = {
+                        let mut st = self.statuses.lock().unwrap();
+                        if st.is_empty() { 0 } else { st.remove(0) }
+                    };
+                    let vtcm_bytes = {
+                        let mut g = self.vtcm_grants.lock().unwrap();
+                        if !g.is_empty() {
+                            g.remove(0)
+                        } else {
+                            self.vtcm_bytes_override
+                                .lock()
+                                .unwrap()
+                                .unwrap_or_else(|| req_vtcm.max(MIN_VTCM_BYTES as u32))
+                        }
+                    };
+                    let hmx_ok = {
+                        let mut h = self.hmx_oks.lock().unwrap();
+                        if h.is_empty() { 1 } else { h.remove(0) }
+                    };
                     let out = RoarDspInitOut {
                         status,
                         vtcm_bytes,
                         n_threads: 4,
-                        hmx_ok: 1,
+                        hmx_ok,
                         udma_ok: 1,
                         ..RoarDspInitOut::default()
                     };
@@ -1329,7 +1908,7 @@ mod tests {
                 ROAR_DSP_METHOD_SHUTDOWN => {
                     self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
                     if self.shutdown_err.load(Ordering::SeqCst) {
-                        return Err(RoarError::backend("mock shutdown error"));
+                        return Err(RoarError::hardware_failed("mock shutdown error"));
                     }
                     Ok(())
                 }
@@ -1529,32 +2108,33 @@ mod tests {
 
     #[test]
     fn lease_ensure_yield_reacquire_and_guard() {
-        let transport = LeaseMockTransport::new(vec![]);
+        let mock = Arc::new(LeaseMockTransport::new(vec![]));
+        let transport: Arc<dyn DspTransport> = mock.clone();
         let mut lease = DspResourceLease::new(RoarDspInitIn::default(), false);
         lease.set_keep_npu_override(Some(false));
 
         assert!(!lease.is_active());
         assert!(lease.ensure_active(&transport).unwrap().is_some());
         assert!(lease.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
 
         // Second ensure_active is a no-op.
         assert!(lease.ensure_active(&transport).unwrap().is_none());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
 
         // Yield shuts down once; second yield is a no-op.
-        lease.yield_resources(&transport);
+        lease.yield_resources(transport.as_ref());
         assert!(!lease.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
-        lease.yield_resources(&transport);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 1);
+        lease.yield_resources(transport.as_ref());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 1);
 
         // Re-acquire re-initializes DSP.
         assert!(lease.ensure_active(&transport).unwrap().is_some());
         assert!(lease.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 2);
-        lease.yield_resources(&transport);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 2);
+        lease.yield_resources(transport.as_ref());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 2);
 
         // DspLeaseGuard yields on normal exit.
         {
@@ -1562,34 +2142,35 @@ mod tests {
             assert!(lease.is_active());
         }
         assert!(!lease.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 3);
 
         // DspLeaseGuard yields on early `?` error exit.
         let res: RoarResult<()> = (|| {
             let _g = lease.acquire_guard(&transport)?;
             assert!(lease.is_active());
-            Err(RoarError::backend("boom"))
+            Err(RoarError::hardware_failed("boom"))
         })();
         assert!(res.is_err());
         assert!(!lease.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 4);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 4);
 
         // keep_npu=true skips yield_resources, but force_shutdown still shuts down.
         assert!(lease.ensure_active(&transport).unwrap().is_some());
-        lease.yield_resources_with_keep_npu(&transport, true);
+        lease.yield_resources_with_keep_npu(transport.as_ref(), true);
         assert!(lease.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 4);
-        lease.force_shutdown(&transport);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 4);
+        lease.force_shutdown(transport.as_ref());
         assert!(!lease.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 5);
     }
 
     #[test]
     fn failed_shutdown_keeps_lease_active_for_retry() {
-        let transport = LeaseMockTransport::new(vec![]);
-        transport.shutdown_err.store(true, Ordering::SeqCst);
+        let mock = Arc::new(LeaseMockTransport::new(vec![]));
+        mock.shutdown_err.store(true, Ordering::SeqCst);
+        let transport: Arc<dyn DspTransport> = mock.clone();
         let mut lease = DspResourceLease::new(RoarDspInitIn::default(), false);
         lease.set_keep_npu_override(Some(false));
 
@@ -1597,63 +2178,64 @@ mod tests {
         assert!(lease.is_active());
 
         // Failed shutdown must keep lease active so subsequent yield/Drop retries cleanly.
-        lease.yield_resources(&transport);
+        lease.yield_resources(transport.as_ref());
         assert!(lease.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 1);
 
         // Once shutdown succeeds, force_shutdown clears active flag.
-        transport.shutdown_err.store(false, Ordering::SeqCst);
-        lease.force_shutdown(&transport);
+        mock.shutdown_err.store(false, Ordering::SeqCst);
+        lease.force_shutdown(transport.as_ref());
         assert!(!lease.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn shared_transport_tracks_active_lease_id_across_models() {
         let _lock = SHARED_LEASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let transport = LeaseMockTransport::new(vec![]);
-        transport.is_shared.store(true, Ordering::SeqCst);
+        let mock = Arc::new(LeaseMockTransport::new(vec![]));
+        mock.is_shared.store(true, Ordering::SeqCst);
+        let transport: Arc<dyn DspTransport> = mock.clone();
 
         let mut lease_a = DspResourceLease::new(RoarDspInitIn::default(), false);
         let mut lease_b = DspResourceLease::new(RoarDspInitIn::default(), false);
         lease_a.set_keep_npu_override(Some(true));
         lease_b.set_keep_npu_override(Some(true));
 
-        lease_a.validate_and_yield(&transport).unwrap();
+        lease_a.validate_at_load(&transport).unwrap();
         assert!(lease_a.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 0);
 
         // Model B takes over shared g_ctx.
-        lease_b.validate_and_yield(&transport).unwrap();
+        lease_b.validate_at_load(&transport).unwrap();
         assert!(lease_b.is_active());
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 0);
 
         // Model A force_shutdown while Model B owns g_ctx must NOT shut down Model B's g_ctx.
-        lease_a.force_shutdown(&transport);
+        lease_a.force_shutdown(transport.as_ref());
         assert!(!lease_a.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 0);
 
         // Model B shuts down cleanly.
-        lease_b.force_shutdown(&transport);
+        lease_b.force_shutdown(transport.as_ref());
         assert!(!lease_b.is_active());
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 1);
 
         // Re-validate Model A, then Model B takes over and shuts down.
         // Model A's next acquire_guard must detect ownership change and re-run init_dsp.
-        lease_a.validate_and_yield(&transport).unwrap();
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 3);
-        lease_b.validate_and_yield(&transport).unwrap();
-        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 4);
-        lease_b.force_shutdown(&transport);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+        lease_a.validate_at_load(&transport).unwrap();
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 3);
+        lease_b.validate_at_load(&transport).unwrap();
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 4);
+        lease_b.force_shutdown(transport.as_ref());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 2);
         {
             let _g = lease_a.acquire_guard(&transport).unwrap();
-            assert_eq!(transport.init_calls.load(Ordering::SeqCst), 5);
+            assert_eq!(mock.init_calls.load(Ordering::SeqCst), 5);
         }
-        lease_a.force_shutdown(&transport);
-        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 3);
+        lease_a.force_shutdown(transport.as_ref());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1667,7 +2249,7 @@ mod tests {
         let t_busy = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
         let start = Instant::now();
         let err = t_busy.init_dsp(&RoarDspInitIn::default()).unwrap_err();
-        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
+        assert_eq!(err.detail, DetailCode::NpuBusy);
         assert!(err.to_string().contains("status 1"));
         let calls = t_busy.init_calls.load(Ordering::SeqCst);
         assert!(calls >= 1 && calls <= (MAX_VTCM_RETRIES + 1) as usize);
@@ -1677,7 +2259,7 @@ mod tests {
         let t_slow = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
         *t_slow.init_sleep.lock().unwrap() = Some(Duration::from_millis(60));
         let err = t_slow.init_dsp(&RoarDspInitIn::default()).unwrap_err();
-        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
+        assert_eq!(err.detail, DetailCode::NpuBusy);
         assert!(err.to_string().contains("status 1"));
         let slow_calls = t_slow.init_calls.load(Ordering::SeqCst);
         assert!(
@@ -1699,9 +2281,9 @@ mod tests {
             ..RoarDspInitIn::default()
         };
         let err = t_partial.init_dsp(&req).unwrap_err();
-        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
+        assert_eq!(err.detail, DetailCode::NpuBusy);
         assert!(
-            err.to_string().to_ascii_lowercase().contains("insufficient vtcm"),
+            err.to_string().to_ascii_lowercase().contains("partial"),
             "unexpected error: {err}"
         );
         assert!(t_partial.shutdown_calls.load(Ordering::SeqCst) >= 1);
@@ -1713,7 +2295,7 @@ mod tests {
         // Fatal status (status == 2) fails immediately without retry.
         let t_fatal = LeaseMockTransport::new(vec![2, 0, 0]);
         let err = t_fatal.init_dsp(&RoarDspInitIn::default()).unwrap_err();
-        assert_eq!(err.detail, roar_core::DetailCode::Backend);
+        assert_eq!(err.detail, DetailCode::HardwareFailed);
         assert!(err.to_string().contains("status 2"));
         assert_eq!(t_fatal.init_calls.load(Ordering::SeqCst), 1);
 
@@ -1722,5 +2304,410 @@ mod tests {
         t_err.transport_err_on_init.store(true, Ordering::SeqCst);
         assert!(t_err.init_dsp(&RoarDspInitIn::default()).is_err());
         assert_eq!(t_err.init_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn full_hmx_req() -> RoarDspInitIn {
+        RoarDspInitIn {
+            req_threads: 4,
+            req_vtcm_bytes: MIN_VTCM_BYTES as u32,
+            udma_mode: 1,
+            hmx_flags: ROAR_INIT_HMX_ENABLE,
+            reserved: [0; 4],
+        }
+    }
+
+    #[test]
+    fn checklist_a_partial_grant_without_hmx_releases_and_retries() {
+        let mock = Arc::new(LeaseMockTransport::new(vec![0, 0, 0]).with_probe(
+            MIN_VTCM_BYTES as u32,
+            MIN_VTCM_BYTES as u32,
+        ));
+        // First 2 grants have full VTCM but hmx_ok=0; third succeeds with HMX.
+        mock.set_hmx_oks(vec![0, 0, 1]);
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        let mut waiting_events = 0usize;
+        let mut cb = || waiting_events += 1;
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 250,
+            on_waiting: Some(&mut cb),
+            ..AcquireOpts::default()
+        };
+        let (guard, meta) = lease.acquire_guard_with_opts(&transport, &mut opts).unwrap();
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 3);
+        // The 2 partial grants must each have called shutdown_dsp immediately.
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(waiting_events, 1);
+        assert!(meta.hardware_wait_ms > 0.0);
+        assert!(!meta.npu_dropped);
+        assert!(lease.is_active());
+        drop(guard);
+        assert!(!lease.is_active());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn checklist_b_partial_vtcm_and_status_1_retry_as_busy() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![0, 1, 0]).with_probe(MIN_VTCM_BYTES as u32, 4 * 1024 * 1024),
+        );
+        // First call: status=0 with 4 MiB VTCM (partial grant -> shutdown_dsp!).
+        // Second call: status=1 (power vote / hmx_lock failure from DSP).
+        // Third call: status=0 with full 8 MiB VTCM + HMX.
+        mock.set_vtcm_grants(vec![4 * 1024 * 1024, 0, MIN_VTCM_BYTES as u32]);
+        mock.set_hmx_oks(vec![1, 0, 1]);
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 250,
+            ..AcquireOpts::default()
+        };
+        let (guard, meta) = lease.acquire_guard_with_opts(&transport, &mut opts).unwrap();
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 3);
+        // Only the status=0 partial grant needed shutdown_dsp (status=1 granted nothing).
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert!(!meta.npu_dropped);
+        assert!(meta.hardware_wait_ms > 0.0);
+        drop(guard);
+        assert!(!lease.is_active());
+        assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn checklist_c_busy_shorter_than_wait_emits_waiting_once_and_releases_on_drop() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1, 1, 0]).with_probe(MIN_VTCM_BYTES as u32, 0),
+        );
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        let mut waiting_events = 0usize;
+        let mut cb = || waiting_events += 1;
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 250,
+            on_waiting: Some(&mut cb),
+            ..AcquireOpts::default()
+        };
+        let (guard, meta) = lease.acquire_guard_with_opts(&transport, &mut opts).unwrap();
+        assert_eq!(waiting_events, 1);
+        assert!(meta.hardware_wait_ms > 0.0);
+        assert!(!meta.npu_dropped);
+        assert!(!lease.is_broken());
+        drop(guard);
+        assert!(!lease.is_active());
+    }
+
+    #[test]
+    fn checklist_d_busy_past_wait_with_contention_does_not_drop_and_next_job_succeeds() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1; 20]).with_probe(MIN_VTCM_BYTES as u32, 2 * 1024 * 1024),
+        );
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        // Job 1 waits full budget, hits NPU_BUSY, does NOT drop NPU.
+        let mut waiting_events = 0usize;
+        let mut cb = || waiting_events += 1;
+        let mut opts1 = AcquireOpts {
+            npu_wait_ms: 35,
+            on_waiting: Some(&mut cb),
+            ..AcquireOpts::default()
+        };
+        let (err, meta1) = lease
+            .acquire_guard_with_opts(&transport, &mut opts1)
+            .err()
+            .expect("job 1 must fail with NpuBusy");
+        assert_eq!(err.detail, DetailCode::NpuBusy);
+        assert_eq!(err.status(), roar_core::RoarStatus::NpuBusy);
+        assert!(err.status().is_retryable());
+        assert_eq!(waiting_events, 1);
+        assert!(!meta1.npu_dropped);
+        assert!(!lease.is_broken());
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 0);
+
+        // Other program releases NPU. Job 2 succeeds on NPU without reloading.
+        mock.statuses.lock().unwrap().clear();
+        mock.set_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32);
+        let mut opts2 = AcquireOpts {
+            npu_wait_ms: 35,
+            ..AcquireOpts::default()
+        };
+        let (guard, meta2) = lease.acquire_guard_with_opts(&transport, &mut opts2).unwrap();
+        assert_eq!(meta2.hardware_wait_ms, 0.0);
+        assert!(!meta2.npu_dropped);
+        drop(guard);
+        assert!(!lease.is_active());
+    }
+
+    #[test]
+    fn checklist_e_hung_start_or_probe_times_out_and_drops_npu() {
+        // Hung init_dsp_once
+        let mock_init = Arc::new(LeaseMockTransport::new(vec![0]));
+        *mock_init.init_sleep.lock().unwrap() = Some(Duration::from_millis(500));
+        let transport_init: Arc<dyn DspTransport> = mock_init;
+        let mut lease_init = DspResourceLease::new(full_hmx_req(), false);
+        lease_init.set_watchdog(Duration::from_millis(80));
+        lease_init.set_keep_npu_override(Some(false));
+
+        let t0 = Instant::now();
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 250,
+            ..AcquireOpts::default()
+        };
+        let (err, meta) = lease_init
+            .acquire_guard_with_opts(&transport_init, &mut opts)
+            .err()
+            .expect("hung init must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "watchdog must give up promptly, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(err.detail, DetailCode::Timeout);
+        assert_eq!(err.status(), roar_core::RoarStatus::Timeout);
+        assert!(meta.npu_dropped);
+        assert!(lease_init.is_broken());
+
+        // Hung probe
+        let mock_probe = Arc::new(LeaseMockTransport::new(vec![0]));
+        *mock_probe.probe_sleep.lock().unwrap() = Some(Duration::from_millis(500));
+        let transport_probe: Arc<dyn DspTransport> = mock_probe;
+        let mut lease_probe = DspResourceLease::new(full_hmx_req(), false);
+        lease_probe.set_watchdog(Duration::from_millis(80));
+        let err = lease_probe
+            .probe_with_watchdog(&transport_probe)
+            .unwrap_err();
+        assert_eq!(err.detail, DetailCode::Timeout);
+        assert!(lease_probe.is_broken());
+    }
+
+    #[test]
+    fn checklist_f_busy_at_load_keeps_npu_untried_and_idle() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1, 0]).with_probe(MIN_VTCM_BYTES as u32, 0),
+        );
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        // Load sees BUSY: returns Ok(None), NOT dropped, NOT active, counter still 0.
+        let res = lease.validate_at_load(&transport).unwrap();
+        assert!(res.is_none());
+        assert!(!lease.is_active());
+        assert!(!lease.is_broken());
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 0);
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
+
+        // First job tries NPU and succeeds.
+        mock.set_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32);
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 50,
+            ..AcquireOpts::default()
+        };
+        let (guard, meta) = lease.acquire_guard_with_opts(&transport, &mut opts).unwrap();
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 2);
+        assert!(!meta.npu_dropped);
+        assert!(lease.is_active());
+        drop(guard);
+        assert!(!lease.is_active());
+    }
+
+    #[test]
+    fn rule8_total_vtcm_below_need_and_status_neg4_are_not_supported_at_once() {
+        // Probe reports total VTCM = 4 MiB (< 8 MiB required): immediate NOT_SUPPORTED, 0 init calls.
+        let mock = Arc::new(LeaseMockTransport::new(vec![0]).with_probe(4 * 1024 * 1024, 4 * 1024 * 1024));
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let lease = DspResourceLease::new(full_hmx_req(), false);
+        let err = lease.probe_with_watchdog(&transport).unwrap_err();
+        assert_eq!(err.detail, DetailCode::NotSupported);
+        assert_eq!(err.status(), roar_core::RoarStatus::HardwareFailed);
+        assert!(lease.is_broken());
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 0);
+
+        // init_dsp_once returns status == -4: immediate NOT_SUPPORTED without retrying.
+        let mock4 = Arc::new(
+            LeaseMockTransport::new(vec![-4, 0]).with_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32),
+        );
+        let transport4: Arc<dyn DspTransport> = mock4.clone();
+        let lease4 = DspResourceLease::new(full_hmx_req(), false);
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 100,
+            ..AcquireOpts::default()
+        };
+        let (err, meta) = lease4
+            .acquire_guard_with_opts(&transport4, &mut opts)
+            .err()
+            .expect("status -4 must fail");
+        assert_eq!(err.detail, DetailCode::NotSupported);
+        assert!(meta.npu_dropped);
+        assert!(lease4.is_broken());
+        assert_eq!(mock4.init_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rule8_all_free_escalates_on_third_job_and_resets_on_success_or_contention() {
+        // Case 1: 3 consecutive jobs with full VTCM reported free -> job 1 NpuBusy, job 2 NpuBusy, job 3 BROKEN.
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1; 100])
+                .with_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32),
+        );
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let mut lease = DspResourceLease::new(full_hmx_req(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        let mut opts1 = AcquireOpts {
+            npu_wait_ms: 25,
+            ..AcquireOpts::default()
+        };
+        let (e1, m1) = lease.acquire_guard_with_opts(&transport, &mut opts1).err().unwrap();
+        assert_eq!(e1.detail, DetailCode::NpuBusy);
+        assert!(!m1.npu_dropped);
+        assert!(!lease.is_broken());
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 1);
+
+        let mut opts2 = AcquireOpts {
+            npu_wait_ms: 25,
+            ..AcquireOpts::default()
+        };
+        let (e2, m2) = lease.acquire_guard_with_opts(&transport, &mut opts2).err().unwrap();
+        assert_eq!(e2.detail, DetailCode::NpuBusy);
+        assert!(!m2.npu_dropped);
+        assert!(!lease.is_broken());
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 2);
+
+        let mut opts3 = AcquireOpts {
+            npu_wait_ms: 25,
+            ..AcquireOpts::default()
+        };
+        let (e3, m3) = lease.acquire_guard_with_opts(&transport, &mut opts3).err().unwrap();
+        assert_eq!(e3.detail, DetailCode::HardwareFailed);
+        assert!(m3.npu_dropped);
+        assert!(lease.is_broken());
+
+        // Case 2: 2 all-free jobs then success on job 3 -> NOT dropped, counter resets to 0.
+        let mock2 = Arc::new(
+            LeaseMockTransport::new(vec![1; 50])
+                .with_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32),
+        );
+        let transport2: Arc<dyn DspTransport> = mock2.clone();
+        let mut lease2 = DspResourceLease::new(full_hmx_req(), false);
+        lease2.set_keep_npu_override(Some(false));
+
+        for expected in [1, 2] {
+            let mut o = AcquireOpts {
+                npu_wait_ms: 25,
+                ..AcquireOpts::default()
+            };
+            let (e, m) = lease2.acquire_guard_with_opts(&transport2, &mut o).err().unwrap();
+            assert_eq!(e.detail, DetailCode::NpuBusy);
+            assert!(!m.npu_dropped);
+            assert_eq!(lease2.consecutive_all_free_busy_jobs(), expected);
+        }
+        mock2.statuses.lock().unwrap().clear();
+        let mut o_ok = AcquireOpts {
+            npu_wait_ms: 25,
+            ..AcquireOpts::default()
+        };
+        let (g, _) = lease2.acquire_guard_with_opts(&transport2, &mut o_ok).unwrap();
+        assert_eq!(lease2.consecutive_all_free_busy_jobs(), 0);
+        drop(g);
+
+        // Case 3: job 1 all-free (1), job 2 contention (resets to 0), job 3 all-free (1, not dropped).
+        let mock3 = Arc::new(
+            LeaseMockTransport::new(vec![1; 100])
+                .with_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32),
+        );
+        let transport3: Arc<dyn DspTransport> = mock3.clone();
+        let lease3 = DspResourceLease::new(full_hmx_req(), false);
+        let mut o = AcquireOpts {
+            npu_wait_ms: 25,
+            ..AcquireOpts::default()
+        };
+        assert_eq!(lease3.acquire_guard_with_opts(&transport3, &mut o).err().unwrap().0.detail, DetailCode::NpuBusy);
+        assert_eq!(lease3.consecutive_all_free_busy_jobs(), 1);
+        mock3.set_probe(MIN_VTCM_BYTES as u32, 0);
+        assert_eq!(lease3.acquire_guard_with_opts(&transport3, &mut o).err().unwrap().0.detail, DetailCode::NpuBusy);
+        assert_eq!(lease3.consecutive_all_free_busy_jobs(), 0);
+        mock3.set_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32);
+        assert_eq!(lease3.acquire_guard_with_opts(&transport3, &mut o).err().unwrap().0.detail, DetailCode::NpuBusy);
+        assert_eq!(lease3.consecutive_all_free_busy_jobs(), 1);
+        assert!(!lease3.is_broken());
+    }
+
+    #[test]
+    fn rule8_cancel_and_yield_during_wait_do_not_increment_counter() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1; 50])
+                .with_probe(MIN_VTCM_BYTES as u32, MIN_VTCM_BYTES as u32),
+        );
+        let transport: Arc<dyn DspTransport> = mock;
+        let lease = DspResourceLease::new(full_hmx_req(), false);
+
+        // Pre-cancelled / cancelled while waiting
+        let canceller = roar_core::Canceller::new();
+        canceller.cancel(7);
+        let mut cancel_opts = AcquireOpts {
+            npu_wait_ms: 100,
+            cancel: roar_core::cancel::CancelCheck::new(Some(&canceller), 7),
+            ..AcquireOpts::default()
+        };
+        let (err, meta) = lease
+            .acquire_guard_with_opts(&transport, &mut cancel_opts)
+            .err()
+            .unwrap();
+        assert_eq!(err.detail, DetailCode::Cancelled);
+        assert!(!meta.npu_dropped);
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 0);
+
+        // Yield requested during wait
+        let yield_flag = AtomicBool::new(true);
+        let mut yield_opts = AcquireOpts {
+            npu_wait_ms: 100,
+            yield_requested: Some(&yield_flag),
+            ..AcquireOpts::default()
+        };
+        let (err, meta) = lease
+            .acquire_guard_with_opts(&transport, &mut yield_opts)
+            .err()
+            .unwrap();
+        assert_eq!(err.detail, DetailCode::NpuBusy);
+        assert!(!meta.npu_dropped);
+        assert_eq!(lease.consecutive_all_free_busy_jobs(), 0);
+    }
+
+    #[test]
+    fn rule3_wall_clock_wait_includes_slow_start_calls() {
+        let mock = Arc::new(
+            LeaseMockTransport::new(vec![1; 20]).with_probe(MIN_VTCM_BYTES as u32, 0),
+        );
+        *mock.init_sleep.lock().unwrap() = Some(Duration::from_millis(35));
+        let transport: Arc<dyn DspTransport> = mock.clone();
+        let lease = DspResourceLease::new(full_hmx_req(), false);
+
+        let t0 = Instant::now();
+        let mut opts = AcquireOpts {
+            npu_wait_ms: 60,
+            ..AcquireOpts::default()
+        };
+        let (err, meta) = lease
+            .acquire_guard_with_opts(&transport, &mut opts)
+            .err()
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.detail, DetailCode::NpuBusy);
+        assert!(!meta.npu_dropped);
+        assert_eq!(
+            mock.init_calls.load(Ordering::SeqCst),
+            2,
+            "two 35 ms slow start calls must exhaust the 60 ms wall-clock budget"
+        );
+        assert!(elapsed < Duration::from_millis(160), "took too long: {elapsed:?}");
+        assert!(meta.hardware_wait_ms >= 35.0);
     }
 }
