@@ -38,11 +38,10 @@ pub(crate) fn wait_fence_loop(
         poll_slice
     };
 
+    let mut cancelled_seen = false;
     loop {
-        if is_cancelled() {
-            device_lost.store(true, Ordering::Release);
-            // Leave submission_in_flight = true for strict zero-UAF.
-            return Err(RoarError::cancelled());
+        if !cancelled_seen && is_cancelled() {
+            cancelled_seen = true;
         }
 
         let elapsed = start.elapsed();
@@ -61,6 +60,9 @@ pub(crate) fn wait_fence_loop(
         match wait_slice(slice) {
             VK_SUCCESS => {
                 submission_in_flight.store(false, Ordering::Release);
+                if cancelled_seen || is_cancelled() {
+                    return Err(RoarError::cancelled());
+                }
                 return Ok(());
             }
             VK_TIMEOUT => continue,
@@ -276,6 +278,12 @@ impl VkContext {
         }
         if let Err(err) = self.wait_for_fence_sliced("vkWaitForFences(split)") {
             self.batch_open = false;
+            if !self.is_submission_in_flight() {
+                self.active_cb_idx = 0;
+                self.pending_macs = 0;
+                self.last_pipeline = VK_NULL_HANDLE;
+                self.sync.end_batch_and_wait();
+            }
             return Err(err);
         }
 
@@ -494,11 +502,38 @@ impl VkContext {
             return self.check_vk_rc("vkQueueSubmit", rc2);
         }
 
-        self.wait_for_fence_sliced("vkWaitForFences")?;
+        if let Err(err) = self.wait_for_fence_sliced("vkWaitForFences") {
+            if !self.is_submission_in_flight() {
+                self.active_cb_idx = 0;
+                self.pending_macs = 0;
+                self.last_pipeline = VK_NULL_HANDLE;
+                self.sync.end_batch_and_wait();
+            }
+            return Err(err);
+        }
 
         self.pending_macs = 0;
         self.last_pipeline = VK_NULL_HANDLE;
         self.sync.end_batch_and_wait();
         Ok(())
+    }
+
+    /// Discards an unsubmitted open command batch cleanly without submitting GPU work.
+    /// Safe when `!submission_in_flight && !device_lost` because all prior split submits
+    /// waited on their fences and the current command buffer was never submitted.
+    pub fn abort_open_batch(&mut self) {
+        if !self.batch_open || self.is_submission_in_flight() || self.is_device_lost() {
+            return;
+        }
+        let cb = self.active_cb();
+        unsafe {
+            let _ = (self.fns.reset_command_buffer)(cb, 0);
+            let _ = (self.fns.reset_descriptor_pool)(self.device, self.desc_pool, 0);
+        }
+        self.batch_open = false;
+        self.active_cb_idx = 0;
+        self.pending_macs = 0;
+        self.last_pipeline = VK_NULL_HANDLE;
+        self.sync.end_batch_and_wait();
     }
 }

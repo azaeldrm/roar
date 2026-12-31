@@ -142,7 +142,7 @@ pub fn run_encoder_gpu(
     ops::linear_ex(ctx, w, &w.conv0_w, state.im2col.buffer, 0, Some(w.conv0_b), state.stem_a.buffer, 0, n_mel_frames, false, 1.0, ActKind::GeluErf, None, None, false, true)?;
 
     if cancel.is_cancelled() {
-        let _ = ctx.submit_and_wait();
+        ctx.abort_open_batch();
         return Err(RoarError::cancelled());
     }
 
@@ -166,7 +166,7 @@ pub fn run_encoder_gpu(
 
     for (li, b) in w.enc_blocks.iter().enumerate() {
         if cancel.is_cancelled() {
-            let _ = ctx.submit_and_wait();
+            ctx.abort_open_batch();
             return Err(RoarError::cancelled());
         }
 

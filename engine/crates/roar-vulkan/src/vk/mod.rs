@@ -1639,21 +1639,24 @@ impl VkContext {
     }
 
     /// Scopes an active `CancelCheck` to this context for sliced fence waits.
-    /// An RAII guard unconditionally restores the previous cancel pointer on return or unwind.
+    /// An RAII guard unconditionally restores the previous cancel pointer (and discards any
+    /// unsubmitted open batch) on return or unwind.
     pub fn with_cancel<R>(&mut self, cancel: CancelCheck<'_>, f: impl FnOnce(&mut Self) -> R) -> R {
-        struct RestoreCancel {
-            ptr_slot: *const AtomicPtr<Canceller>,
-            job_slot: *const AtomicI64,
+        struct RestoreCancel<'a> {
+            ctx: &'a mut VkContext,
             prev_ptr: *mut Canceller,
             prev_job: i64,
         }
-        impl Drop for RestoreCancel {
+        impl Drop for RestoreCancel<'_> {
             fn drop(&mut self) {
                 // Clear/restore pointer before job id so readers never observe a mismatched pair.
-                unsafe {
-                    (*self.ptr_slot).store(self.prev_ptr, Ordering::Release);
-                    (*self.job_slot).store(self.prev_job, Ordering::Release);
-                }
+                self.ctx
+                    .active_cancel_ptr
+                    .store(self.prev_ptr, Ordering::Release);
+                self.ctx
+                    .active_cancel_job
+                    .store(self.prev_job, Ordering::Release);
+                self.ctx.abort_open_batch();
             }
         }
         let prev_job = self
@@ -1665,13 +1668,12 @@ impl VkContext {
                 .map_or(std::ptr::null_mut(), |p| p.cast_mut()),
             Ordering::AcqRel,
         );
-        let _guard = RestoreCancel {
-            ptr_slot: &self.active_cancel_ptr,
-            job_slot: &self.active_cancel_job,
+        let guard = RestoreCancel {
+            ctx: self,
             prev_ptr,
             prev_job,
         };
-        f(self)
+        f(guard.ctx)
     }
 
     /// Bounded wait for an abandoned in-flight submission to finish.
@@ -2251,11 +2253,13 @@ mod tests {
         assert!(timed_out.load(Ordering::Acquire));
         assert!(lost.load(Ordering::Acquire));
 
-        // 3. Cancelled mid-wait -> latches device_lost, leaves submission_in_flight = true, returns Cancelled.
+        // 3a. Cancelled mid-wait while GPU finishes cleanly -> waits for VK_SUCCESS, clears
+        //     submission_in_flight = false, keeps device_lost = false, returns Cancelled.
         let in_flight = AtomicBool::new(true);
         let timed_out = AtomicBool::new(false);
         let lost = AtomicBool::new(false);
-        let mut polls = 0u32;
+        let mut wait_calls = 0u32;
+        let mut cancel_polls = 0u32;
         let err = dispatch::wait_fence_loop(
             "vkWaitForFences",
             Duration::from_secs(5),
@@ -2263,16 +2267,44 @@ mod tests {
             &in_flight,
             &timed_out,
             &lost,
-            |_| VK_TIMEOUT,
+            |_| {
+                wait_calls += 1;
+                if wait_calls < 5 { VK_TIMEOUT } else { VK_SUCCESS }
+            },
             || {
-                polls += 1;
-                polls >= 3
+                cancel_polls += 1;
+                cancel_polls >= 2
             },
         )
         .unwrap_err();
         assert_eq!(err.detail, DetailCode::Cancelled);
-        assert!(in_flight.load(Ordering::Acquire));
+        assert_eq!(wait_calls, 5, "must keep polling until in-flight submit finishes");
+        assert!(!in_flight.load(Ordering::Acquire));
         assert!(!timed_out.load(Ordering::Acquire));
+        assert!(!lost.load(Ordering::Acquire));
+
+        // 3b. Cancelled mid-wait AND GPU genuinely hangs past fence_timeout -> latches
+        //     device_lost + timed_out, leaves submission_in_flight = true for zero-UAF abandon.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let err = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |slice| {
+                std::thread::sleep(slice.min(Duration::from_millis(5)));
+                VK_TIMEOUT
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(err.detail, DetailCode::Timeout);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(timed_out.load(Ordering::Acquire));
         assert!(lost.load(Ordering::Acquire));
 
         // 4. VK_ERROR_DEVICE_LOST -> clears submission_in_flight, latches device_lost.

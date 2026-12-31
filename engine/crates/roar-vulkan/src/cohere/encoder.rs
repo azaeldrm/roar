@@ -291,7 +291,7 @@ pub fn run_encoder_gpu(
     // 5. Conformer blocks.
     for (il, b) in w.enc_blocks.iter().enumerate() {
         if cancel.is_cancelled() {
-            let _ = ctx.submit_and_wait();
+            ctx.abort_open_batch();
             return Err(RoarError::cancelled());
         }
 

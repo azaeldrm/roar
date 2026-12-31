@@ -302,3 +302,100 @@ fn whisper_turbo_features_and_device_lost_fallback() {
     assert_eq!(model.decoder_backend(), BackendKind::Cpu);
     println!("WHISPER TURBO DEVICE_LOST CPU FALLBACK PASS");
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "slow in debug mode; run with cargo test --release -p roar-vulkan --test whisper_vk_oracle"
+)]
+fn whisper_turbo_mid_encode_cancel_keeps_gpu_healthy() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    if !VulkanBackend::is_available() {
+        eprintln!("SKIP: Vulkan not available on this host");
+        return;
+    }
+    let (Some(model_path), Some(jfk_path)) =
+        (find_local_fixture(WTURBO_REL), find_local_fixture(JFK_REL))
+    else {
+        eprintln!("SKIP: local whisper turbo/jfk fixtures missing");
+        return;
+    };
+
+    let gguf = GgufFile::open(&model_path).expect("open whisper turbo gguf");
+    let mut model =
+        WhisperVulkanModel::load(gguf, 6, &VulkanConfig::default()).expect("load whisper turbo vk");
+    let pcm = load_wav_mono_f32(&jfk_path);
+    assert_eq!(model.backend(), BackendKind::Vulkan);
+    assert_eq!(model.decoder_backend(), BackendKind::Vulkan);
+
+    // 1. Mid-encode cancel via background thread during active GPU fence wait (~40 ms into ~400 ms encode).
+    let canceller = Arc::new(Canceller::new());
+    let canceller_bg = Arc::clone(&canceller);
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        canceller_bg.cancel(77);
+    });
+    let mut opts_mid = RunOptions {
+        cancel: CancelCheck::new(Some(&canceller), 77),
+        ..Default::default()
+    };
+    let err_mid = model
+        .transcribe(&pcm, &mut opts_mid)
+        .expect_err("mid-encode cancel must return Cancelled");
+    cancel_thread.join().unwrap();
+    assert_eq!(err_mid.detail, DetailCode::Cancelled);
+    assert_eq!(model.backend(), BackendKind::Vulkan, "cancel must not downgrade GPU to CPU");
+    assert_eq!(model.decoder_backend(), BackendKind::Vulkan);
+
+    // 2. Next job on the exact same model (no reload) must run on Vulkan GPU and match JFK.
+    let mut opts_next = RunOptions::default();
+    let out_next = model
+        .transcribe(&pcm, &mut opts_next)
+        .expect("post-cancel GPU run must succeed");
+    assert_eq!(out_next.text, EXPECTED_TURBO_JFK);
+    assert_eq!(model.backend(), BackendKind::Vulkan, "post-cancel job must stay on Vulkan");
+    assert_eq!(model.decoder_backend(), BackendKind::Vulkan);
+
+    // 3. Deterministic cancel right inside encoder layer observer (exercises open-batch abort) ->
+    //    following job still runs cleanly on Vulkan GPU.
+    struct CancelAtLayerObserver {
+        canceller: Arc<Canceller>,
+        job: i64,
+    }
+    impl roar_core::LayerObserver for CancelAtLayerObserver {
+        fn observe(&mut self, name: &str, _shape: &[usize], _data: &[f32]) {
+            if name == "encoder_layer_2" {
+                self.canceller.cancel(self.job);
+            }
+        }
+    }
+    let mut obs = CancelAtLayerObserver {
+        canceller: Arc::clone(&canceller),
+        job: 88,
+    };
+    let mut opts_obs_cancel = RunOptions {
+        cancel: CancelCheck::new(Some(&canceller), 88),
+        observer: Some(&mut obs),
+        ..Default::default()
+    };
+    let err_obs = model
+        .transcribe(&pcm, &mut opts_obs_cancel)
+        .expect_err("layer-observer cancel must return Cancelled");
+    assert_eq!(err_obs.detail, DetailCode::Cancelled);
+    assert_eq!(model.backend(), BackendKind::Vulkan);
+
+    let mut opts_after_obs = RunOptions::default();
+    let out_after_obs = model
+        .transcribe(&pcm, &mut opts_after_obs)
+        .expect("post-observer-cancel GPU run must succeed");
+    assert_eq!(out_after_obs.text, EXPECTED_TURBO_JFK);
+    assert_eq!(model.backend(), BackendKind::Vulkan);
+    assert_eq!(model.decoder_backend(), BackendKind::Vulkan);
+    println!(
+        "WHISPER TURBO MID-ENCODE CANCEL PASS: post_cancel_total={:.2}ms backend={:?}",
+        out_next.timings.total_ms,
+        model.backend()
+    );
+}

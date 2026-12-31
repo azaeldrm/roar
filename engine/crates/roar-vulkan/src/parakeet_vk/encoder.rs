@@ -374,7 +374,7 @@ pub fn run_encoder_gpu(
     // 5. FastConformer blocks.
     for (li, blk) in w.blocks.iter().enumerate() {
         if cancel.is_cancelled() {
-            let _ = ctx.submit_and_wait();
+            ctx.abort_open_batch();
             return Err(RoarError::cancelled());
         }
 
