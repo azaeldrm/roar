@@ -155,10 +155,21 @@ unsafe fn load_engine(
         params.low_priority = i32::from(low_priority != 0);
 
         let mut engine: *mut RoarEngine = ptr::null_mut();
-        let st = roar_engine_load(&params, &mut engine, ptr::null_mut());
+        let mut detail: *const std::ffi::c_char = ptr::null();
+        let st = roar_engine_load(&params, &mut engine, &mut detail);
         drop((cache_guard, dsp_guard, path_guard));
 
-        state.lock_last().last_oom = st == ROAR_ERR_OOM;
+        let status_ptr = if !detail.is_null() && *detail != 0 {
+            detail
+        } else {
+            roar_status_name(st)
+        };
+        let status_str = CStr::from_ptr(status_ptr).to_string_lossy().into_owned();
+        {
+            let mut last = state.lock_last();
+            last.last_oom = st == ROAR_ERR_OOM;
+            last.status = status_str;
+        }
         if st != ROAR_OK || engine.is_null() {
             return 0;
         }

@@ -39,6 +39,7 @@ pub enum DetailCode {
     UnsupportedModel,
     OutOfMemory,
     Backend,
+    BackendBusy,
     Cancelled,
     UnsupportedLanguage,
     InputTooLong,
@@ -57,6 +58,7 @@ impl DetailCode {
             Self::UnsupportedModel => b"unsupported architecture\0",
             Self::OutOfMemory => b"out of memory\0",
             Self::Backend => b"backend error\0",
+            Self::BackendBusy => b"npu_busy\0",
             Self::Cancelled => b"aborted by callback\0",
             Self::UnsupportedLanguage => b"unsupported language\0",
             Self::InputTooLong => b"input audio too long for model context\0",
@@ -83,7 +85,7 @@ impl DetailCode {
         match self {
             Self::Ok => RoarStatus::Ok,
             Self::OutOfMemory => RoarStatus::Oom,
-            Self::Backend => RoarStatus::Backend,
+            Self::Backend | Self::BackendBusy => RoarStatus::Backend,
             Self::InvalidArg => RoarStatus::InvalidArg,
             _ => RoarStatus::Load,
         }
@@ -93,7 +95,7 @@ impl DetailCode {
         match self {
             Self::Ok | Self::OutputTruncated | Self::OutputRepetition => RoarStatus::Ok,
             Self::OutOfMemory => RoarStatus::Oom,
-            Self::Backend => RoarStatus::Backend,
+            Self::Backend | Self::BackendBusy => RoarStatus::Backend,
             Self::Cancelled => RoarStatus::Cancelled,
             Self::InvalidArg => RoarStatus::InvalidArg,
             _ => RoarStatus::Failed,
@@ -137,6 +139,10 @@ impl RoarError {
 
     pub fn backend(msg: impl Into<String>) -> Self {
         Self::new(DetailCode::Backend, msg)
+    }
+
+    pub fn backend_busy(msg: impl Into<String>) -> Self {
+        Self::new(DetailCode::BackendBusy, msg)
     }
 
     pub fn cancelled() -> Self {

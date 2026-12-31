@@ -616,6 +616,7 @@ pub unsafe extern "C" fn roar_engine_load(
                                     Ok(m) => resolved = Some(Ok(m)),
                                     Err(err)
                                         if err.detail == DetailCode::Backend
+                                            || err.detail == DetailCode::BackendBusy
                                             || err.detail == DetailCode::UnsupportedModel =>
                                     {
                                         log_info(&format!(
@@ -656,6 +657,7 @@ pub unsafe extern "C" fn roar_engine_load(
                                     Ok(m) => resolved = Some(Ok(m)),
                                     Err(err)
                                         if err.detail == DetailCode::Backend
+                                            || err.detail == DetailCode::BackendBusy
                                             || err.detail == DetailCode::UnsupportedModel =>
                                     {
                                         log_info(&format!(

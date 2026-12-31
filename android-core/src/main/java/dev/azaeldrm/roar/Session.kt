@@ -89,10 +89,11 @@ internal class Session(
   ) : this(engines, threads, log, { null })
 
   /** Why the currently loaded route is past the first allowed route. */
-  private enum class FallbackKind(val label: String?) {
-    NONE(null),
-    LOAD("load"),
-    TRANSCRIBE("transcribe"),
+  private enum class FallbackKind(val label: String?, val retryNextDictation: Boolean) {
+    NONE(null, false),
+    LOAD("load", false),
+    TRANSIENT_LOAD("load", true),
+    TRANSCRIBE("transcribe", true),
   }
 
   private var handle = 0L
@@ -145,13 +146,15 @@ internal class Session(
       if (firstRouteUsesVulkan) vulkanDisabledReason?.let { return it.label }
       return when (fallbackKind) {
         FallbackKind.TRANSCRIBE -> "transcribe"
-        FallbackKind.LOAD -> "load"
+        FallbackKind.LOAD, FallbackKind.TRANSIENT_LOAD -> "load"
         FallbackKind.NONE -> vulkanDisabledReason?.label
       }
     }
 
   private fun isVulkanBlocked(): Boolean = vulkanDisabled || vulkanGuard()?.isDisabled() == true
   private fun isRouteAllowed(engine: SpeechLib): Boolean = !engine.usesVulkan || !isVulkanBlocked()
+  private fun isTransientNpuBusy(engine: SpeechLib): Boolean =
+    engine.processor == "NPU" && runCatching { engine.lastStatus() }.getOrDefault("") == "npu_busy"
 
   private fun disableVulkan(reason: FallbackKind) {
     vulkanDisabled = true
@@ -163,7 +166,7 @@ internal class Session(
   /** Whether [pin] is already loaded on an allowed route and [ensure] will reuse it without reloading. */
   fun isLoadedAndReusable(pin: ModelPin, sameDictation: Boolean = false): Boolean {
     val cur = lib ?: return false
-    return handle != 0L && loaded == pin && isRouteAllowed(cur) && (sameDictation || fallbackKind != FallbackKind.TRANSCRIBE)
+    return handle != 0L && loaded == pin && isRouteAllowed(cur) && (sameDictation || !fallbackKind.retryNextDictation)
   }
 
   /** Whether [pin]'s currently loaded handle still requires a warm-up clip. */
@@ -180,7 +183,7 @@ internal class Session(
   fun ensure(pin: ModelPin, file: () -> File?, sameDictation: Boolean = false): SpeechLib {
     lib?.let { cur ->
       if (handle != 0L && loaded == pin && isRouteAllowed(cur)) {
-        val reuseAllowed = sameDictation || fallbackKind != FallbackKind.TRANSCRIBE
+        val reuseAllowed = sameDictation || !fallbackKind.retryNextDictation
         if (reuseAllowed) return cur
       }
     }
@@ -198,14 +201,18 @@ internal class Session(
     started: Long,
     priorFallback: FallbackKind? = null,
     isCancelled: () -> Boolean = { false },
+    skipNpu: Boolean = false,
   ): SpeechLib? {
     val guardDisabledAtStart = vulkanGuard()?.isDisabled() == true
     val firstEligibleIdx = routes.indexOfFirst { !(it.usesVulkan && guardDisabledAtStart) }
     var tried: SpeechLib? = null
     var loadFailedEarlierAllowed = false
+    var npuBusyEarlier = false
+    var skipNpuNow = skipNpu
     for (idx in startIndex until routes.size) {
       if (isCancelled()) return null
       val engine = routes[idx]
+      if (skipNpuNow && engine.processor == "NPU") continue
       if (!isRouteAllowed(engine)) continue
       if (engine.usesVulkan) {
         val guard = vulkanGuard()
@@ -226,6 +233,7 @@ internal class Session(
         fallbackKind = when {
           priorFallback != null -> priorFallback
           loadFailedEarlierAllowed -> FallbackKind.LOAD
+          npuBusyEarlier -> FallbackKind.TRANSIENT_LOAD
           else -> FallbackKind.NONE
         }
         warmedUp = false
@@ -233,7 +241,13 @@ internal class Session(
         return loadedOn(engine, pin, started, isFallback)
       }
       val oom = runCatching { engine.outOfMemory() }.getOrDefault(false)
-      if (engine.usesVulkan) {
+      val npuBusy = !oom && isTransientNpuBusy(engine)
+      if (npuBusy) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+        npuBusyEarlier = true
+        skipNpuNow = true
+        log("${pin.id}: ${engine.routeName} NPU busy; falling back transiently")
+      } else if (engine.usesVulkan) {
         vulkanGuard()?.onVulkanCleanFailure()
         if (!oom) {
           disableVulkan(FallbackKind.LOAD)
@@ -340,14 +354,19 @@ internal class Session(
       log("warm-up: model=${pin.id} ms=$ms status=$status")
       val failedIdx = loadedRouteIndex
       val wasVulkan = engine.usesVulkan
-      if (wasVulkan) {
+      val npuBusy = engine.processor == "NPU" && status == "npu_busy"
+      if (npuBusy) {
+        if (wasVulkan) vulkanGuard()?.onVulkanCancelled()
+      } else if (wasVulkan) {
         vulkanGuard()?.onVulkanCleanFailure()
         disableVulkan(FallbackKind.LOAD)
       }
       free()
       val routes = engines(pin)
       val nextStart = failedIdx + 1
-      val hasNext = (nextStart until routes.size).any { isRouteAllowed(routes[it]) }
+      val hasNext = (nextStart until routes.size).any {
+        isRouteAllowed(routes[it]) && !(npuBusy && routes[it].processor == "NPU")
+      }
       if (!hasNext) return false
       val model = file() ?: return false
       val nextEngine = runCatching {
@@ -357,7 +376,12 @@ internal class Session(
           routes = routes,
           startIndex = nextStart,
           started = System.nanoTime(),
-          priorFallback = if (wasVulkan) null else FallbackKind.LOAD,
+          priorFallback = when {
+            npuBusy -> FallbackKind.TRANSIENT_LOAD
+            wasVulkan -> null
+            else -> FallbackKind.LOAD
+          },
+          skipNpu = npuBusy,
         )
       }.getOrNull() ?: return false
       if (!nextEngine.needsWarmUp || workWaiting()) return false
@@ -415,7 +439,11 @@ internal class Session(
       }
 
       val status = runCatching { engine.lastStatus() }.getOrDefault("failed")
-      if (engine.usesVulkan) {
+      val npuBusy = engine.processor == "NPU" && status == "npu_busy"
+      if (npuBusy) {
+        if (engine.usesVulkan) vulkanGuard()?.onVulkanCancelled()
+        nonVulkanTranscribeFailed = true
+      } else if (engine.usesVulkan) {
         vulkanGuard()?.onVulkanCleanFailure()
         disableVulkan(FallbackKind.TRANSCRIBE)
       } else {
@@ -423,7 +451,9 @@ internal class Session(
       }
 
       val nextStart = currentIdx + 1
-      val hasNext = (nextStart until routes.size).any { isRouteAllowed(routes[it]) }
+      val hasNext = (nextStart until routes.size).any {
+        isRouteAllowed(routes[it]) && !(npuBusy && routes[it].processor == "NPU")
+      }
       if (!hasNext) {
         free()
         log("transcription failed on the ${engine.routeName} ($status); the model loads again next time")
@@ -442,6 +472,7 @@ internal class Session(
         started = System.nanoTime(),
         priorFallback = if (nonVulkanTranscribeFailed) FallbackKind.TRANSCRIBE else null,
         isCancelled = { current() != job },
+        skipNpu = npuBusy,
       ) ?: return null
       if (current() != job) {
         if (nextEngine.usesVulkan) vulkanGuard()?.onVulkanCancelled()

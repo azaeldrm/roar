@@ -629,4 +629,132 @@ class HexagonWiringTest {
     assertEquals(listOf(null, null, "en"), hex.seenLangs)
     assertTrue(logs.none { "secret" in it || "Real dictation" in it })
   }
+
+  // ─── Transient NPU-busy overlap recovery tests ───
+
+  private class TaggedFakeEngine(
+    override val processor: String,
+    override val routeName: String,
+    override val usesVulkan: Boolean,
+    var loads: Boolean = true,
+  ) : SpeechLib {
+    val events = mutableListOf<String>()
+    var heard: ByteArray? = "ok-$routeName".toByteArray()
+    var status = "ok"
+    private var next = 0L
+
+    override fun load(file: String, threads: Int): Long {
+      events += "load"
+      return if (loads) ++next else 0L
+    }
+    override fun outOfMemory() = false
+    override fun free(handle: Long) { events += "free $handle" }
+    override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long): ByteArray? =
+      transcribe(handle, pcm, count, hints, job, null)
+    override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long, language: String?): ByteArray? {
+      events += "transcribe $handle"
+      return heard
+    }
+    override fun abort(job: Long) { events += "abort $job" }
+    override fun lastStatus() = status
+  }
+
+  @Test fun npuBusyOverlapOnNpuVulkanFallsBackToCpuWithoutDisablingVulkanAndReturnsToNpuNextJob() = withTempDir { dir ->
+    val guard = VulkanCrashGuard(File(dir, "vk-guard"), "tag-1")
+    val hexVk = TaggedFakeEngine("NPU", "NPU+Vulkan", usesVulkan = true)
+    val hexCpu = TaggedFakeEngine("NPU", "NPU+CPU", usesVulkan = false)
+    val cpu = TaggedFakeEngine("CPU", "CPU", usesVulkan = false)
+    val session = Session(
+      engines = { listOf(hexVk, hexCpu, cpu) },
+      threads = { 4 },
+      log = {},
+      vulkanGuard = { guard },
+    )
+    val file = { File("whisper-small.gguf") }
+
+    // 1. Prime succeeds on NPU+Vulkan.
+    val r1 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 1, { 1 }, sameDictation = false)!!
+    assertEquals("NPU+Vulkan", r1.route)
+    assertEquals("NPU", r1.processor)
+    assertFalse(session.fellBack)
+
+    // 2. Overlap while peer NPU runtime holds VTCM: NPU+Vulkan transcribe fails with "npu_busy".
+    // Session must NOT disable Vulkan, must NOT record a crash-guard strike, and must skip redundant NPU+CPU load.
+    hexVk.heard = null
+    hexVk.status = "npu_busy"
+    hexCpu.loads = false
+    hexCpu.status = "npu_busy"
+    val r2 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 2, { 2 }, sameDictation = false)!!
+    assertEquals("CPU", r2.route)
+    assertEquals("CPU", r2.processor)
+    assertEquals("transcribe", r2.fallbackReason)
+    assertTrue(session.fellBack)
+    assertFalse(session.vulkanDisabled)
+    assertFalse(guard.isDisabled())
+    assertEquals(emptyList<String>(), hexCpu.events)
+
+    // Remaining pieces of the same dictation stay on CPU without thrashing busy NPU.
+    val r2b = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 2, { 2 }, sameDictation = true)!!
+    assertEquals("CPU", r2b.route)
+    assertEquals(1, hexVk.events.count { it == "load" })
+
+    // 3. Peer releases NPU: the NEXT dictation automatically returns to NPU+Vulkan!
+    hexVk.heard = "ok-NPU+Vulkan".toByteArray()
+    hexVk.status = "ok"
+    val r3 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 3, { 3 }, sameDictation = false)!!
+    assertEquals("NPU+Vulkan", r3.route)
+    assertEquals("NPU", r3.processor)
+    assertNull(r3.fallbackReason)
+    assertFalse(session.fellBack)
+    assertFalse(session.vulkanDisabled)
+  }
+
+  @Test fun npuBusyDuringLoadOrWarmUpFallsBackTransientlyAndReturnsToNpuNextDictation() = withTempDir { dir ->
+    val guard = VulkanCrashGuard(File(dir, "vk-guard"), "tag-1")
+    val hexVk = TaggedFakeEngine("NPU", "NPU+Vulkan", usesVulkan = true, loads = false).apply { status = "npu_busy" }
+    val hexCpu = TaggedFakeEngine("NPU", "NPU+CPU", usesVulkan = false, loads = false).apply { status = "npu_busy" }
+    val cpu = TaggedFakeEngine("CPU", "CPU", usesVulkan = false)
+    val session = Session(
+      engines = { listOf(hexVk, hexCpu, cpu) },
+      threads = { 4 },
+      log = {},
+      vulkanGuard = { guard },
+    )
+    val file = { File("whisper-small.gguf") }
+
+    // 1. Cold load while peer holds NPU -> transient CPU fallback (fallbackReason="load", vulkanDisabled=false).
+    val r1 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 1, { 1 }, sameDictation = false)!!
+    assertEquals("CPU", r1.route)
+    assertEquals("load", r1.fallbackReason)
+    assertTrue(session.fellBack)
+    assertFalse(session.vulkanDisabled)
+    assertFalse(guard.isDisabled())
+    assertEquals(emptyList<String>(), hexCpu.events)
+
+    // 2. Peer finishes -> next dictation returns to NPU+Vulkan.
+    hexVk.loads = true
+    hexVk.status = "ok"
+    val r2 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 2, { 2 }, sameDictation = false)!!
+    assertEquals("NPU+Vulkan", r2.route)
+    assertNull(r2.fallbackReason)
+    assertFalse(session.fellBack)
+
+    // 3. Warm-up hitting npu_busy also stays transient and returns to NPU+Vulkan on the next dictation.
+    session.free()
+    hexVk.heard = null
+    hexVk.status = "npu_busy"
+    session.ensure(ModelPin.whisperSmall, file)
+    assertFalse(session.warmUp(ModelPin.whisperSmall, file))
+    assertEquals("CPU", session.routeName)
+    assertEquals("load", session.currentFallbackReason)
+    assertFalse(session.vulkanDisabled)
+    assertFalse(guard.isDisabled())
+
+    hexVk.heard = "ok-NPU+Vulkan".toByteArray()
+    hexVk.status = "ok"
+    val r3 = session.transcribePiece(ModelPin.whisperSmall, file, directFloats(16), null, null, 3, { 3 }, sameDictation = false)!!
+    assertEquals("NPU+Vulkan", r3.route)
+    assertNull(r3.fallbackReason)
+    assertFalse(session.fellBack)
+  }
 }

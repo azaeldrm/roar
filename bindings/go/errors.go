@@ -15,7 +15,7 @@ import (
 
 const (
 	// Version is the Go connector release version.
-	Version = "0.1.2"
+	Version = "0.1.3"
 
 	// ExpectedABIVersion is the C ABI revision this connector targets.
 	ExpectedABIVersion = C.ROAR_ABI_VERSION

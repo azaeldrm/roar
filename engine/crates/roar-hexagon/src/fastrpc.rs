@@ -108,25 +108,31 @@ pub trait DspTransport: Send {
                         std::thread::sleep(sleep_for);
                         continue;
                     }
-                    return Err(RoarError::backend(format!(
+                    return Err(RoarError::backend_busy(format!(
                         "hexagon: DSP init returned insufficient VTCM (got {} < requested {}, hmx_ok={}, hmx_step={}, hmx_rc={})",
                         out.vtcm_bytes, req.req_vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
                     )));
                 }
                 return Ok(out);
             }
-            if out.status == 1
-                && let Some(sleep_for) = vtcm_retry_sleep(attempt, start.elapsed())
-            {
-                std::thread::sleep(sleep_for);
-                continue;
+            if out.status == 1 {
+                if let Some(sleep_for) = vtcm_retry_sleep(attempt, start.elapsed()) {
+                    std::thread::sleep(sleep_for);
+                    continue;
+                }
+                return Err(RoarError::backend_busy(format!(
+                    "hexagon: DSP init timed out waiting for VTCM (status {}, vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
+                    out.status, out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
+                )));
             }
             return Err(RoarError::backend(format!(
                 "hexagon: DSP init failed with status {} (vtcm={}, hmx_ok={}, hmx_step={}, hmx_rc={})",
                 out.status, out.vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
             )));
         }
-        Err(RoarError::backend("hexagon: DSP init timed out waiting for VTCM"))
+        Err(RoarError::backend_busy(
+            "hexagon: DSP init timed out waiting for VTCM",
+        ))
     }
 
     fn shutdown_dsp(&self) -> RoarResult<()> {
@@ -1661,6 +1667,7 @@ mod tests {
         let t_busy = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
         let start = Instant::now();
         let err = t_busy.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
         assert!(err.to_string().contains("status 1"));
         let calls = t_busy.init_calls.load(Ordering::SeqCst);
         assert!(calls >= 1 && calls <= (MAX_VTCM_RETRIES + 1) as usize);
@@ -1670,6 +1677,7 @@ mod tests {
         let t_slow = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
         *t_slow.init_sleep.lock().unwrap() = Some(Duration::from_millis(60));
         let err = t_slow.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
         assert!(err.to_string().contains("status 1"));
         let slow_calls = t_slow.init_calls.load(Ordering::SeqCst);
         assert!(
@@ -1691,6 +1699,7 @@ mod tests {
             ..RoarDspInitIn::default()
         };
         let err = t_partial.init_dsp(&req).unwrap_err();
+        assert_eq!(err.detail, roar_core::DetailCode::BackendBusy);
         assert!(
             err.to_string().to_ascii_lowercase().contains("insufficient vtcm"),
             "unexpected error: {err}"
@@ -1704,6 +1713,7 @@ mod tests {
         // Fatal status (status == 2) fails immediately without retry.
         let t_fatal = LeaseMockTransport::new(vec![2, 0, 0]);
         let err = t_fatal.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert_eq!(err.detail, roar_core::DetailCode::Backend);
         assert!(err.to_string().contains("status 2"));
         assert_eq!(t_fatal.init_calls.load(Ordering::SeqCst), 1);
 
