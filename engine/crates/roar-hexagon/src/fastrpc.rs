@@ -371,17 +371,15 @@ pub(crate) fn run_with_watchdog_cancelable<T: Send + 'static>(
     timeout_msg: &'static str,
 ) -> RoarResult<T> {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("roar-dsp-wd".to_string())
-        .spawn(move || {
-            let res = f();
-            if let Err(mpsc::SendError(Ok(val))) = tx.send(res) {
-                on_late_ok(&val);
-            }
-        })
-        .map_err(|e| {
-            RoarError::hardware_failed(format!("hexagon: failed to spawn watchdog thread: {e}"))
-        })?;
+    roar_core::raw_thread::RawThread::spawn_detached(move || {
+        let res = f();
+        if let Err(mpsc::SendError(Ok(val))) = tx.send(res) {
+            on_late_ok(&val);
+        }
+    })
+    .map_err(|e| {
+        RoarError::hardware_failed(format!("hexagon: failed to spawn watchdog thread: {e}"))
+    })?;
     let start = Instant::now();
     let slice = Duration::from_millis(25);
     loop {

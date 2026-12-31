@@ -7,7 +7,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle, ThreadId};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use roar_core::audio::{merge_chunk_texts, split_offline};
@@ -146,7 +146,7 @@ struct EventDispatcher {
     queue: Arc<(Mutex<EventQueue>, Condvar)>,
     listener: Arc<ListenerState>,
     thread_id: Arc<OnceLock<ThreadId>>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<roar_core::raw_thread::RawThread>>,
 }
 
 struct ListenerCallbackGuard<'a>(&'a ListenerState);
@@ -177,42 +177,40 @@ impl EventDispatcher {
         let q = Arc::clone(&queue);
         let l = Arc::clone(&listener);
         let tid_slot = Arc::clone(&thread_id);
-        let handle = thread::Builder::new()
-            .name("roar-hw-events".to_string())
-            .spawn(move || {
-                let _ = tid_slot.set(thread::current().id());
-                let (lock, cv) = &*q;
-                loop {
-                    let event = {
-                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        while guard.items.is_empty() && !guard.closed {
-                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
-                        }
-                        if guard.closed {
-                            break;
-                        }
-                        guard.items.pop_front()
-                    };
-                    let Some(ev) = event else {
+        let handle = roar_core::raw_thread::RawThread::spawn(move || {
+            let _ = tid_slot.set(thread::current().id());
+            let (lock, cv) = &*q;
+            loop {
+                let event = {
+                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    while guard.items.is_empty() && !guard.closed {
+                        guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                    }
+                    if guard.closed {
+                        break;
+                    }
+                    guard.items.pop_front()
+                };
+                let Some(ev) = event else {
+                    continue;
+                };
+                let (func, user) = {
+                    let mut lg = l.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(f) = lg.func else {
                         continue;
                     };
-                    let (func, user) = {
-                        let mut lg = l.inner.lock().unwrap_or_else(|p| p.into_inner());
-                        let Some(f) = lg.func else {
-                            continue;
-                        };
-                        lg.in_callback = true;
-                        (f, lg.user)
-                    };
-                    let _cb_guard = ListenerCallbackGuard(&l);
-                    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-                        func(&ev, user as *mut c_void);
-                    }));
-                }
-            })
-            .map_err(|e| {
-                RoarError::internal(format!("failed to spawn hardware event thread: {e}"))
-            })?;
+                    lg.in_callback = true;
+                    (f, lg.user)
+                };
+                let _cb_guard = ListenerCallbackGuard(&l);
+                let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                    func(&ev, user as *mut c_void);
+                }));
+            }
+        })
+        .map_err(|e| {
+            RoarError::internal(format!("failed to spawn hardware event thread: {e}"))
+        })?;
 
         Ok(Self {
             queue,
@@ -266,11 +264,14 @@ impl EventDispatcher {
             cv.notify_all();
         }
         if self.thread_id.get() == Some(&thread::current().id()) {
+            if let Some(h) = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                h.detach();
+            }
             return;
         }
         let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(h) = handle {
-            let _ = h.join();
+            h.join();
         }
     }
 }

@@ -19,6 +19,7 @@ unsafe extern "C" {
         arg: *mut c_void,
     ) -> c_int;
     fn pthread_join(thread: usize, retval: *mut *mut c_void) -> c_int;
+    fn pthread_detach(thread: usize) -> c_int;
 }
 
 /// Joinable OS thread handle that does not import `prctl` on Android.
@@ -62,6 +63,30 @@ impl RawThread {
             Ok(Self {
                 handle: Some(std::thread::spawn(f)),
             })
+        }
+    }
+
+    /// Spawns a detached OS thread executing `f` (never imports `prctl` on Android).
+    pub fn spawn_detached<F>(f: F) -> std::io::Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let h = Self::spawn(f)?;
+        h.detach();
+        Ok(())
+    }
+
+    /// Detaches the thread so `Drop` will not block in `pthread_join`.
+    pub fn detach(mut self) {
+        #[cfg(unix)]
+        if let Some(tid) = self.handle.take() {
+            unsafe {
+                let _ = pthread_detach(tid);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.handle.take();
         }
     }
 
