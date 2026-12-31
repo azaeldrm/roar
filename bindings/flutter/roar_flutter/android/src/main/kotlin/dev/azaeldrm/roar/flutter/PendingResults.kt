@@ -78,13 +78,13 @@ internal class PendingResultTracker(
             }
         }
         if (alreadyDetached) {
-            handle.error(RoarContract.ErrorCodes.NO_CONTEXT, "Voice input isn't ready yet.")
+            handle.error(RoarContract.ErrorCodes.INVALID_USE, "Voice input isn't ready yet.")
         }
         return handle
     }
 
     fun detachAll(
-        code: String = RoarContract.ErrorCodes.NO_CONTEXT,
+        code: String = RoarContract.ErrorCodes.INVALID_USE,
         message: String = "Voice input isn't ready yet.",
     ) {
         val snapshot: List<OnceResult> = synchronized(lock) {

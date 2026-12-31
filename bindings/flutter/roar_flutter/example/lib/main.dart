@@ -132,11 +132,11 @@ class _RoarDictationScreenState extends State<RoarDictationScreen> {
         child: RoarDictationBuilder(
           model: 'whisperSmall',
           platform: widget.platform,
-          onHeard: (heard) {
+          onResult: (result) {
             if (!mounted) return;
             setState(() {
               _lastRouteSummary =
-                  '${heard.model} on ${heard.route} (${heard.ms} ms)';
+                  'whisperSmall on ${result.routeDetail} (${result.totalMs.round()} ms)';
             });
           },
           builder: (context, controller) {

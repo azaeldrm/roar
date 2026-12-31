@@ -1,11 +1,10 @@
+import 'dart:typed_data';
+
 import 'android_types.dart';
 import 'roar_android_platform.dart';
 
-/// Typed Dart client for Android's bundled `dev.azaeldrm.roar.Roar` engine.
-///
-/// Provides microphone recording, Android runtime permission handling,
-/// SHA-256 verified downloads, custom GGUF registration, HTTPS mirrors,
-/// NPU/Vulkan/CPU routing with fallback, and Vulkan crash protection.
+/// Typed Dart client for Android's bundled Draft 7 `dev.azaeldrm.roar.Roar`
+/// engine, plus `RoarModelStore`, `RoarRecorder`, and `RoarWav` extras.
 ///
 /// Note: using [RoarAndroid] and a direct FFI `RoarEngine` at the same time
 /// loads and holds two separate models in memory.
@@ -25,28 +24,60 @@ class RoarAndroid {
   /// Whether Android's bundled Kotlin `Roar` engine is available on this platform.
   bool get isAvailable => _effectivePlatform.isAvailable;
 
-  /// Built-in catalog model IDs (`["whisper", "whisperSmall", "nano", "cohere2b",
-  /// "parakeetUltra", "parakeet110m"]`).
+  // --- Draft 7 core engine contract ---
+
+  /// Whether [route] is supported on this device.
+  Future<bool> isSupported(Route route) => _effectivePlatform.isSupported(route);
+
+  /// Validates that the GGUF model file at [path] exists and is supported.
+  Future<void> verifyModel(String path) => _effectivePlatform.verifyModel(path);
+
+  /// Loads a model by catalog/custom [model] ID or direct file [path].
+  Future<ModelInfo?> load({
+    String? model,
+    String? path,
+    RoarOptions? options,
+  }) => _effectivePlatform.load(model: model, path: path, options: options);
+
+  /// Cancels any active work and unloads the currently loaded model.
+  Future<bool> unload() => _effectivePlatform.unload();
+
+  /// Transcribes 16 kHz mono float PCM [samples] on the currently loaded model.
+  Future<TranscribeResult> transcribe(
+    Float32List samples, {
+    TranscribeOptions? options,
+  }) => _effectivePlatform.transcribe(samples, options: options);
+
+  /// Cancels [job] (or the current job when `job == 0`). Safe when idle.
+  Future<void> cancel({int job = 0}) => _effectivePlatform.cancel(job: job);
+
+  /// Requests yielding NPU and GPU at the next safe point and waits up to [timeoutMs].
+  Future<bool> yieldHardware({int timeoutMs = 1000}) =>
+      _effectivePlatform.yieldHardware(timeoutMs: timeoutMs);
+
+  /// Resumes hardware use after [yieldHardware]. Never blocks.
+  Future<void> resumeHardware() => _effectivePlatform.resumeHardware();
+
+  /// Whether the loaded engine is currently yielded.
+  Future<bool> isHardwareYielded() => _effectivePlatform.isHardwareYielded();
+
+  /// Route the next job will try first, or `null` if no model is loaded.
+  Future<Route?> currentRoute() => _effectivePlatform.currentRoute();
+
+  /// Metadata describing the currently loaded model, or `null` if none is loaded.
+  Future<ModelInfo?> modelInfo() => _effectivePlatform.modelInfo();
+
+  // --- Model store extras ---
+
+  /// Built-in catalog model IDs.
   Future<List<String>> models() => _effectivePlatform.models();
 
-  /// Custom model IDs currently registered on this Android `Roar` instance.
+  /// Custom model IDs currently registered on this Android `RoarModelStore`.
   Future<List<String>> registeredModels() =>
       _effectivePlatform.registeredModels();
 
-  /// Whether this phone has a supported Hexagon v75 NPU and packaged DSP asset.
-  Future<bool> npuSupported() => _effectivePlatform.npuSupported();
-
-  /// Whether the Vulkan GPU engine is usable on this phone (same as [vulkanSupported]).
-  Future<bool> gpuSupported() => _effectivePlatform.gpuSupported();
-
-  /// Whether the Vulkan GPU engine is usable on this phone.
-  Future<bool> vulkanSupported() => _effectivePlatform.vulkanSupported();
-
   /// Recommended default catalog model ID: `"nano"` on every device.
-  ///
-  /// [npu] and [gpu] are accepted for compatibility and don't change the
-  /// result.
-  Future<String> recommendedModel({bool? npu, bool? gpu}) async => 'nano';
+  Future<String> recommendedModel() async => 'nano';
 
   /// Refreshes and returns the current state of [model].
   Future<RoarModelState> modelState(String model) =>
@@ -85,7 +116,7 @@ class RoarAndroid {
   Future<void> setModelMirror(String id, String? url) =>
       _effectivePlatform.setModelMirror(id, url);
 
-  /// Stops active work using [model], unloads it, and deletes its downloaded files.
+  /// Unloads [model] if loaded and deletes its downloaded files.
   Future<void> deleteModel(String model) =>
       _effectivePlatform.deleteModel(model);
 
@@ -93,10 +124,11 @@ class RoarAndroid {
   Future<RoarModelState> registerModel(RoarAndroidCustomModel model) =>
       _effectivePlatform.registerModel(model);
 
-  /// Stops active work using custom model [id], unloads it, and deletes
-  /// Roar-downloaded files (never deletes a caller-owned local `path` file).
+  /// Unloads custom model [id] if loaded and deletes Roar-downloaded files.
   Future<void> unregisterModel(String id) =>
       _effectivePlatform.unregisterModel(id);
+
+  // --- Microphone permission helpers ---
 
   /// Checks whether `RECORD_AUDIO` permission is already granted.
   Future<bool> checkMicrophonePermission() =>
@@ -106,32 +138,43 @@ class RoarAndroid {
   Future<RoarMicrophonePermission> requestMicrophonePermission() =>
       _effectivePlatform.requestMicrophonePermission();
 
-  /// Opens the microphone and starts recording for [model].
-  ///
-  /// When [live] is `true`, progressive `{committed, partial}` updates arrive
-  /// on [onTranscript]. `committed + partial`, joined as-is, is the text so far.
-  Future<void> start(String model, {String? hints, bool live = false}) =>
-      _effectivePlatform.start(model, hints: hints, live: live);
+  // --- Recorder dictation & WAV file extras ---
 
-  /// Stops recording and returns the final transcript, or `null` if cancelled/idle.
-  Future<RoarHeard?> stop({String? hints}) =>
+  /// Opens the microphone and starts recording for [model].
+  Future<void> start(
+    String model, {
+    String? hints,
+    bool live = false,
+    String? language,
+    RoarOptions? options,
+  }) => _effectivePlatform.start(
+    model,
+    hints: hints,
+    live: live,
+    language: language,
+    options: options,
+  );
+
+  /// Stops recording and returns the final [TranscribeResult], or `null` if idle.
+  Future<TranscribeResult?> stop({String? hints}) =>
       _effectivePlatform.stop(hints: hints);
 
-  /// Drops any active recording or aborts an in-flight transcription.
-  Future<void> cancel() => _effectivePlatform.cancel();
-
-  /// Transcribes a 16 kHz mono WAV file at [path] using [model].
-  Future<RoarHeard?> transcribeFile(
-    String model,
+  /// Transcribes a 16 kHz mono WAV file at [path].
+  Future<TranscribeResult?> transcribeFile(
     String path, {
+    String? model,
     String? hints,
-  }) => _effectivePlatform.transcribeFile(model, path, hints: hints);
+    String? language,
+    RoarOptions? options,
+  }) => _effectivePlatform.transcribeFile(
+    path,
+    model: model,
+    hints: hints,
+    language: language,
+    options: options,
+  );
 
-  /// Preloads and warms up [model], returning load metadata or `null` if skipped.
-  Future<RoarLoadResult?> load(String model) => _effectivePlatform.load(model);
-
-  /// Queues unloading the currently loaded model; returns `true` if unloaded.
-  Future<bool> unload() => _effectivePlatform.unload();
+  // --- Event streams ---
 
   /// Broadcast stream of live microphone levels (~20 Hz while recording).
   Stream<RoarLevelEvent> get onLevel => _effectivePlatform.levelStream;
@@ -144,4 +187,8 @@ class RoarAndroid {
   /// Broadcast stream of model download/readiness state updates.
   Stream<RoarModelState> get onModelState =>
       _effectivePlatform.modelStateStream;
+
+  /// Broadcast stream of ordered Draft 7 hardware transition events.
+  Stream<HardwareEvent> get hardwareEvents =>
+      _effectivePlatform.hardwareEventStream;
 }

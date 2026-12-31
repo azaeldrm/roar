@@ -5,12 +5,6 @@ import 'dictation_controller.dart';
 import 'roar_android_platform.dart';
 
 /// Builder widget that connects a [RoarDictationController] to the widget tree.
-///
-/// Provide either:
-/// - [model] (plus optional dictation options) so the widget creates, updates,
-///   and disposes its own [RoarDictationController], OR
-/// - an existing [controller] managed by the caller (never disposed by this
-///   widget).
 class RoarDictationBuilder extends StatefulWidget {
   /// Creates a [RoarDictationBuilder].
   const RoarDictationBuilder({
@@ -19,7 +13,7 @@ class RoarDictationBuilder extends StatefulWidget {
     this.hints,
     this.hintsBuilder,
     this.live = false,
-    this.onHeard,
+    this.onResult,
     this.postProcess,
     this.errorLines,
     this.requestMicrophone,
@@ -44,14 +38,14 @@ class RoarDictationBuilder extends StatefulWidget {
   final bool live;
 
   /// Callback invoked with metadata after a non-empty transcription (owned-controller mode).
-  final void Function(RoarHeard heard)? onHeard;
+  final void Function(TranscribeResult result)? onResult;
 
   /// Optional transcript post-processor (owned-controller mode).
-  final String Function(String text, String hints, RoarHeard heard)?
+  final String Function(String text, String hints, TranscribeResult result)?
   postProcess;
 
-  /// Optional custom user-facing error lines (owned-controller mode).
-  final Map<RoarVoiceErrorCode, String>? errorLines;
+  /// Optional custom user-facing error lines keyed by camel-case error code.
+  final Map<String, String>? errorLines;
 
   /// Optional custom microphone permission requester (owned-controller mode).
   final Future<RoarMicrophonePermission> Function()? requestMicrophone;
@@ -93,7 +87,7 @@ class _RoarDictationBuilderState extends State<RoarDictationBuilder> {
       hints: widget.hints,
       hintsBuilder: widget.hintsBuilder,
       live: widget.live,
-      onHeard: widget.onHeard,
+      onResult: widget.onResult,
       postProcess: widget.postProcess,
       errorLines: widget.errorLines,
       requestMicrophone: widget.requestMicrophone,
@@ -106,7 +100,6 @@ class _RoarDictationBuilderState extends State<RoarDictationBuilder> {
     super.didUpdateWidget(oldWidget);
 
     if (widget.controller != null) {
-      // Switched from owned to external controller.
       if (_ownedController != null) {
         _ownedController!.dispose();
         _ownedController = null;
@@ -114,7 +107,6 @@ class _RoarDictationBuilderState extends State<RoarDictationBuilder> {
       return;
     }
 
-    // Owned controller mode.
     if (_ownedController == null || widget.platform != oldWidget.platform) {
       _ownedController?.dispose();
       _ownedController = _createOwnedController();
@@ -129,8 +121,8 @@ class _RoarDictationBuilderState extends State<RoarDictationBuilder> {
       clearHintsBuilder:
           widget.hintsBuilder == null && oldWidget.hintsBuilder != null,
       live: widget.live,
-      onHeard: widget.onHeard,
-      clearOnHeard: widget.onHeard == null && oldWidget.onHeard != null,
+      onResult: widget.onResult,
+      clearOnResult: widget.onResult == null && oldWidget.onResult != null,
       postProcess: widget.postProcess,
       clearPostProcess:
           widget.postProcess == null && oldWidget.postProcess != null,

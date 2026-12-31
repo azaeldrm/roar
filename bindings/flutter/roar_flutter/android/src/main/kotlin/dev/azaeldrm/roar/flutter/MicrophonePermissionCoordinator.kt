@@ -77,7 +77,7 @@ internal class MicrophonePermissionCoordinator(
 
     /**
      * Called on `onDetachedFromEngine`: drops references and fails any pending waiters
-     * with `"noContext"` if not already settled.
+     * with `"invalidUse"` if not already settled.
      */
     fun detachEngine() {
         val waiters: List<OnceResult> = synchronized(lock) {
@@ -88,7 +88,7 @@ internal class MicrophonePermissionCoordinator(
             list
         }
         for (waiter in waiters) {
-            waiter.error(RoarContract.ErrorCodes.NO_CONTEXT, "Voice input isn't ready yet.")
+            waiter.error(RoarContract.ErrorCodes.INVALID_USE, "Voice input isn't ready yet.")
         }
     }
 

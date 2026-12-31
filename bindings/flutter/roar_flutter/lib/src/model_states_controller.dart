@@ -7,18 +7,9 @@ import 'dictation_controller.dart';
 import 'roar_android_platform.dart';
 
 /// Tracks every built-in catalog model's live download/readiness state on
-/// Android, mirroring Expo's `useModelStates`.
-///
-/// Ignores download events for custom registered models so [states] keys stay
-/// strictly the built-in catalog IDs. On non-Android platforms, reports
-/// [isAvailable] as `false` and [states] as `null` without throwing
-/// `MissingPluginException`.
+/// Android.
 class RoarModelStatesController extends ChangeNotifier {
   /// Creates a [RoarModelStatesController].
-  ///
-  /// When [allowMobileData] is provided, subscribes to model state events
-  /// BEFORE syncing the mobile-data setting so resumed downloads never miss
-  /// state transitions.
   RoarModelStatesController({
     bool? allowMobileData,
     RoarAndroidPlatform? platform,
@@ -44,8 +35,7 @@ class RoarModelStatesController extends ChangeNotifier {
   String? get unavailableReason =>
       isAvailable ? null : roarAndroidUnavailableMessage;
 
-  /// Unmodifiable snapshot of built-in catalog model states, or `null` when
-  /// unavailable or before the initial snapshot completes.
+  /// Unmodifiable snapshot of built-in catalog model states, or `null`.
   Map<String, RoarModelState>? get states => _states == null
       ? null
       : Map<String, RoarModelState>.unmodifiable(_states!);
@@ -62,7 +52,6 @@ class RoarModelStatesController extends ChangeNotifier {
   void _init({bool? allowMobileData}) {
     if (!isAvailable) return;
 
-    // Subscribe BEFORE syncing allowMobileData so resumed downloads never drop events.
     _sub = _platform.modelStateStream.listen((event) {
       if (_disposed) return;
       if (!_catalogIds.contains(event.model)) return;
@@ -132,9 +121,9 @@ class RoarModelStatesController extends ChangeNotifier {
   }) async {
     if (_disposed) return;
     if (!isAvailable) {
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.noContext,
-        roarVoiceErrorLines[RoarVoiceErrorCode.noContext]!,
+      _error = RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        roarErrorLines[ErrorKind.invalidUse]!,
       );
       _safeNotify();
       return;
@@ -159,9 +148,9 @@ class RoarModelStatesController extends ChangeNotifier {
   Future<void> deleteModel(String model) async {
     if (_disposed) return;
     if (!isAvailable) {
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.noContext,
-        roarVoiceErrorLines[RoarVoiceErrorCode.noContext]!,
+      _error = RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        roarErrorLines[ErrorKind.invalidUse]!,
       );
       _safeNotify();
       return;

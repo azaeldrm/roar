@@ -4,12 +4,12 @@ import 'package:meta/meta.dart';
 import 'package:roar_dart/roar_dart.dart';
 
 import 'android_environment.dart';
+import 'android_types.dart';
 
-/// Android native library selector for Roar's C ABI.
+/// Android native library selector for Roar's Draft 7 C ABI.
 ///
-/// Android now ships a single unified `libroar.so` that supports CPU, Vulkan
-/// GPU, and Hexagon NPU execution in one library, so every variant maps to
-/// `'libroar.so'`.
+/// Android ships a single unified `libroar.so` supporting CPU, Vulkan GPU, and
+/// Hexagon NPU execution in one library, so every profile maps to `'libroar.so'`.
 enum RoarAndroidLibrary {
   /// Unified native library (`libroar.so`, `arm64-v8a` + `x86_64`).
   cpu('libroar.so'),
@@ -26,18 +26,7 @@ enum RoarAndroidLibrary {
   final String fileName;
 }
 
-/// Flutter entry point for Roar on Android and desktop platforms.
-///
-/// On Android:
-/// - Opens the unified `libroar.so` library (supporting CPU, Vulkan GPU, and
-///   Hexagon NPU via runtime loading).
-/// - Rejects [RoarBackend.opencl] with a clear [UnsupportedError] because
-///   OpenCL was removed from Roar.
-/// - Extracts `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` and prepares the
-///   Vulkan pipeline cache directory through the Android Kotlin plugin.
-///
-/// On desktop (Linux, macOS, Windows):
-/// - Opens the bundled or user-supplied `libroar` via [RoarLibrary.open].
+/// Flutter entry point for Roar direct-FFI access on Android and desktop platforms.
 abstract final class RoarFlutter {
   static RoarAndroidLibrary? _selectedAndroidLibrary;
   static RoarLibrary? _openedAndroidLibrary;
@@ -63,33 +52,24 @@ abstract final class RoarFlutter {
     return RoarLibrary.open(path: path);
   }
 
-  /// The Android backend profile last selected for this process, or `null` if
-  /// none has been selected yet.
+  /// The Android library profile last selected for this process, or `null`.
   static RoarAndroidLibrary? get selectedAndroidLibrary =>
       _selectedAndroidLibrary;
 
-  /// Maps a requested [RoarBackend] to the corresponding [RoarAndroidLibrary]
+  /// Maps a requested Draft 7 [Route] to the corresponding [RoarAndroidLibrary]
   /// profile. All profiles resolve to the unified `libroar.so`.
-  ///
-  /// Throws [UnsupportedError] when [backend] is [RoarBackend.opencl].
   static RoarAndroidLibrary resolveAndroidLibrary(
-    RoarBackend backend, {
+    Route route, {
     List<String>? supportedAbis,
   }) {
-    switch (backend) {
-      case RoarBackend.opencl:
-        throw UnsupportedError(
-          'OpenCL was removed from Roar. '
-          'Use RoarBackend.vulkan, RoarBackend.hexagon, or RoarBackend.cpu.',
-        );
-      case RoarBackend.cpu:
+    switch (route) {
+      case Route.cpu:
         return RoarAndroidLibrary.cpu;
-      case RoarBackend.vulkan:
-      case RoarBackend.gpu:
+      case Route.gpu:
         return RoarAndroidLibrary.vulkan;
-      case RoarBackend.hexagon:
+      case Route.npu:
         return RoarAndroidLibrary.hexagon;
-      case RoarBackend.auto:
+      case Route.auto:
         if (supportedAbis != null && !supportedAbis.contains('arm64-v8a')) {
           return RoarAndroidLibrary.cpu;
         }
@@ -98,19 +78,12 @@ abstract final class RoarFlutter {
   }
 
   /// Records the preferred Android library profile for this process.
-  ///
-  /// Because Android now ships a single unified `libroar.so`, switching between
-  /// variants is allowed without conflict.
   static RoarAndroidLibrary selectAndroidLibrary(RoarAndroidLibrary library) {
     _selectedAndroidLibrary = library;
     return library;
   }
 
-  /// Extracts `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` to a versioned
-  /// folder atomically on Android and returns its directory path.
-  ///
-  /// Returns `null` on non-Android platforms or when Hexagon DSP assets are not
-  /// packaged.
+  /// Extracts `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` atomically on Android.
   static Future<String?> prepareHexagonDsp() async {
     if (!_isAndroid) {
       return null;
@@ -118,8 +91,7 @@ abstract final class RoarFlutter {
     return RoarPlatformChannel.prepareHexagonDsp();
   }
 
-  /// Returns the app-private cache directory for Vulkan pipelines on Android,
-  /// or `null` on non-Android platforms.
+  /// Returns the app-private cache directory for Vulkan pipelines on Android.
   static Future<String?> getVulkanCacheDir() async {
     if (!_isAndroid) {
       return null;
@@ -144,25 +116,13 @@ abstract final class RoarFlutter {
   }
 
   /// Opens [RoarLibrary] for the current platform.
-  ///
-  /// On Android:
-  /// - Rejects [RoarBackend.opencl] with [UnsupportedError].
-  /// - Always opens the unified `libroar.so` (or [path] if explicitly given),
-  ///   recording [_selectedAndroidLibrary] only after opening succeeds.
-  ///
-  /// On desktop, opens [path] if given or uses [RoarLibrary.open] lookup rules
-  /// (finding the bundled `libroar.so` / `roar.dll` / `libroar.dylib`).
   static RoarLibrary openLibrary({
-    RoarBackend backend = RoarBackend.cpu,
+    Route route = Route.cpu,
     RoarAndroidLibrary? androidLibrary,
     String? path,
   }) {
     if (_isAndroid) {
-      if (backend == RoarBackend.opencl) {
-        // Always reject OpenCL on Android, even if androidLibrary was supplied.
-        resolveAndroidLibrary(RoarBackend.opencl);
-      }
-      final desired = androidLibrary ?? resolveAndroidLibrary(backend);
+      final desired = androidLibrary ?? resolveAndroidLibrary(route);
 
       final cached = _openedAndroidLibrary;
       if (cached != null && path == null) {
@@ -171,7 +131,6 @@ abstract final class RoarFlutter {
       }
 
       final opened = _openNativeLibrary(path: path ?? 'libroar.so');
-      // Record selection ONLY after opening succeeds.
       _selectedAndroidLibrary = desired;
       if (path == null) {
         _openedAndroidLibrary = opened;
@@ -185,15 +144,11 @@ abstract final class RoarFlutter {
   /// Prepares platform directories (DSP skeleton and Vulkan cache on Android),
   /// opens the native library, and loads a [RoarEngine].
   ///
-  /// On Android:
-  /// - Rejects [RoarBackend.opencl] for both [RoarEngineOptions.backend] and
-  ///   [RoarEngineOptions.decoderBackend] with [UnsupportedError].
-  /// - When [RoarEngineOptions.backend] is explicitly [RoarBackend.hexagon]
-  ///   and no `dspLibDir` is available (extraction failed or asset missing),
-  ///   throws [RoarException] with [RoarStatus.backend]. [RoarBackend.auto]
-  ///   continues so the native engine can fall back to Vulkan or CPU.
+  /// When [route] is explicitly [Route.npu] and no `dspLibDir` is available on
+  /// Android, throws [RoarVoiceError] with [ErrorKind.hardwareFailed].
   static Future<RoarEngine> loadEngine(
     RoarEngineOptions options, {
+    Route route = Route.auto,
     RoarAndroidLibrary? androidLibrary,
     String? libraryPath,
   }) async {
@@ -202,33 +157,24 @@ abstract final class RoarFlutter {
       return RoarEngine.load(options, library: lib);
     }
 
-    if (options.backend == RoarBackend.opencl ||
-        options.decoderBackend == RoarBackend.opencl) {
-      resolveAndroidLibrary(RoarBackend.opencl);
-    }
-
     final env = await RoarPlatformChannel.getEnvironment();
     final desired =
         androidLibrary ??
-        resolveAndroidLibrary(
-          options.backend,
-          supportedAbis: env.supportedAbis,
-        );
+        resolveAndroidLibrary(route, supportedAbis: env.supportedAbis);
 
     final needsDsp =
         desired == RoarAndroidLibrary.hexagon &&
-        (options.backend == RoarBackend.hexagon ||
-            options.backend == RoarBackend.auto);
+        (route == Route.npu || route == Route.auto);
     final effectiveDspDir =
         options.dspLibDir ?? (needsDsp ? env.dspLibDir : null);
 
-    if (options.backend == RoarBackend.hexagon &&
+    if (route == Route.npu &&
         (effectiveDspDir == null || effectiveDspDir.isEmpty)) {
-      throw const RoarException(
-        RoarStatus.backend,
+      throw RoarVoiceError.core(
+        ErrorKind.hardwareFailed,
         'Hexagon DSP library could not be extracted (dspLibDir is null). '
         'Ensure assets/dsp/libroar_dsp_skel_v{73,75,79}.so are packaged or '
-        'fall back to another backend.',
+        'fall back to another route.',
       );
     }
 
@@ -238,18 +184,18 @@ abstract final class RoarFlutter {
 
     final effectiveOptions = RoarEngineOptions(
       modelPath: options.modelPath,
-      backend: options.backend,
+      route: route,
       threads: options.threads,
-      decoderBackend: options.decoderBackend,
+      lowPriority: options.lowPriority,
+      npuWaitMs: options.npuWaitMs,
       dspLibDir: effectiveDspDir,
       pipelineCacheDir:
           options.pipelineCacheDir ??
           (needsVulkanCache ? env.vulkanCacheDir : null),
-      lowPriority: options.lowPriority,
     );
 
     final lib = openLibrary(
-      backend: options.backend,
+      route: route,
       androidLibrary: desired,
       path: libraryPath,
     );

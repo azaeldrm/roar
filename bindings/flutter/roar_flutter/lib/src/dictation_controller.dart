@@ -5,12 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'android_types.dart';
 import 'roar_android_platform.dart';
 
-/// Per-platform coordinator ensuring:
-/// 1. At most one active UI dictation lease per [RoarAndroidPlatform], keyed by
-///    a unique per-run token so an old run can never release a newer run's lease.
-/// 2. Strict FIFO ordering of native `start`, `stop`, and `cancel` operations
-///    across all controllers sharing a platform, so a new `start()` only reaches
-///    native after any superseded `start()` has settled and been cancelled.
+/// Per-platform coordinator ensuring at most one active UI dictation lease and
+/// strict FIFO ordering of native `start`/`stop`/`cancel` calls.
 final class _PlatformDictationCoordinator {
   static final Expando<_PlatformDictationCoordinator> _byPlatform =
       Expando<_PlatformDictationCoordinator>('roarDictationCoordinator');
@@ -36,7 +32,6 @@ final class _PlatformDictationCoordinator {
     }
   }
 
-  /// Runs [action] on the platform's FIFO native operation queue.
   Future<T> enqueueNative<T>(Future<T> Function() action) {
     final completer = Completer<T>();
     final prev = _nativeChain;
@@ -51,9 +46,6 @@ final class _PlatformDictationCoordinator {
     return completer.future;
   }
 
-  /// Joins an out-of-band abort (e.g. cancelling an in-flight `stop()`) onto
-  /// the tail of the native queue so any subsequent `start()` waits for both
-  /// the aborted `stop()` and the `cancel()` to settle.
   void awaitBeforeNext(Future<void> pending) {
     final prev = _nativeChain;
     _nativeChain = Future.wait<void>(<Future<void>>[
@@ -63,10 +55,6 @@ final class _PlatformDictationCoordinator {
   }
 }
 
-/// Per-run state owned exclusively by one dictation attempt.
-///
-/// An old run may only cancel its own [levelSub], release its own [leaseToken],
-/// and mutate controller state while it is still the controller's active run.
 final class _DictationRun {
   _DictationRun({required this.id, required this.live}) : leaseToken = Object();
 
@@ -109,50 +97,30 @@ const String roarAndroidUnavailableMessage =
     'Android microphone dictation is not available on this platform. '
     'Use DictationSession from roar_dart with a 16 kHz PCM microphone stream.';
 
-/// Stateful Flutter `ChangeNotifier` controller for on-device Android dictation.
-///
-/// Mirrors Expo's `useRoarDictation` + `createRecorder` lifecycle rules:
-/// - Checks model readiness before prompting for microphone permission.
-/// - Ignores [start] unless [status] is [RoarDictationStatus.idle].
-/// - Calling [stop] while [RoarDictationStatus.starting] cancels cleanly and
-///   returns `null`.
-/// - Drops stale asynchronous responses from superseded or cancelled runs.
-/// - [dispose] cancels only this controller's own recording and never calls
-///   [notifyListeners] afterwards.
-/// - Two controllers sharing a platform never steal or cancel each other's
-///   recording, and native `start`/`stop`/`cancel` calls are serialized per
-///   platform so a new `start` only reaches native after a superseded `start`
-///   has settled and been cancelled.
-/// - On platforms other than Android, reports [isAvailable] as `false` with a
-///   clear [unavailableReason] instead of throwing `MissingPluginException`.
-///
-/// Note: Expo's Cohere spelling repair (`fixSpelling`) is not ported; supply
-/// [postProcess] if you want custom transcript cleanup.
+/// Stateful Flutter `ChangeNotifier` controller for on-device Android dictation
+/// built on the Draft 7 [RoarAndroidPlatform] contract.
 class RoarDictationController extends ChangeNotifier {
   /// Creates a [RoarDictationController] for [model].
-  ///
-  /// Pass either a static [hints] string or a dynamic [hintsBuilder] function
-  /// evaluated at [start] and [stop] (if both are provided, [hintsBuilder] takes
-  /// precedence).
   RoarDictationController({
     required String model,
     String? hints,
     String Function()? hintsBuilder,
     bool live = false,
-    void Function(RoarHeard heard)? onHeard,
-    String Function(String text, String hints, RoarHeard heard)? postProcess,
-    Map<RoarVoiceErrorCode, String>? errorLines,
+    void Function(TranscribeResult result)? onResult,
+    String Function(String text, String hints, TranscribeResult result)?
+    postProcess,
+    Map<String, String>? errorLines,
     Future<RoarMicrophonePermission> Function()? requestMicrophone,
     RoarAndroidPlatform? platform,
   }) : _model = model,
        _hints = hints,
        _hintsBuilder = hintsBuilder,
        _live = live,
-       _onHeard = onHeard,
+       _onResult = onResult,
        _postProcess = postProcess,
        _errorLines = errorLines == null
            ? null
-           : Map<RoarVoiceErrorCode, String>.unmodifiable(errorLines),
+           : Map<String, String>.unmodifiable(errorLines),
        _requestMicrophone = requestMicrophone,
        _platform = platform ?? RoarAndroidPlatform.instance {
     _subscribeModelState();
@@ -167,9 +135,10 @@ class RoarDictationController extends ChangeNotifier {
   String? _hints;
   String Function()? _hintsBuilder;
   bool _live;
-  void Function(RoarHeard heard)? _onHeard;
-  String Function(String text, String hints, RoarHeard heard)? _postProcess;
-  Map<RoarVoiceErrorCode, String>? _errorLines;
+  void Function(TranscribeResult result)? _onResult;
+  String Function(String text, String hints, TranscribeResult result)?
+  _postProcess;
+  Map<String, String>? _errorLines;
   Future<RoarMicrophonePermission> Function()? _requestMicrophone;
 
   RoarDictationStatus _status = RoarDictationStatus.idle;
@@ -201,16 +170,9 @@ class RoarDictationController extends ChangeNotifier {
   bool get live => _live;
 
   /// Locked text emitted so far during a live run (`""` when not live).
-  ///
-  /// Reset on [start] and [cancel]. Updates continue while [status] is
-  /// [RoarDictationStatus.transcribing]. On a live run, [stop] sets this to
-  /// the text it returns (after `postProcess`). `committed + partial`, joined
-  /// as-is, is the text so far.
   String get committed => _committed;
 
   /// Tentative text for the active phrase during a live run (`""` when not live).
-  ///
-  /// May change or shrink. Reset on [start], [cancel], and [stop].
   String get partial => _partial;
 
   /// Last dictation or download error, or `null`.
@@ -219,8 +181,7 @@ class RoarDictationController extends ChangeNotifier {
   /// Selected model ID (built-in catalog ID or registered custom model ID).
   String get model => _model;
 
-  /// Latest download/readiness state for [model], or `null` when unavailable
-  /// or not yet loaded.
+  /// Latest download/readiness state for [model], or `null` when unavailable.
   RoarModelState? get modelState => _modelState;
 
   /// Most recent microphone permission outcome from [start], if any.
@@ -237,8 +198,6 @@ class RoarDictationController extends ChangeNotifier {
   bool get isDisposed => _disposed;
 
   /// Updates controller options (for example when a widget rebuilds).
-  ///
-  /// Changing [model] refreshes [modelState] for the new model.
   void updateOptions({
     String? model,
     String? hints,
@@ -246,11 +205,12 @@ class RoarDictationController extends ChangeNotifier {
     String Function()? hintsBuilder,
     bool clearHintsBuilder = false,
     bool? live,
-    void Function(RoarHeard heard)? onHeard,
-    bool clearOnHeard = false,
-    String Function(String text, String hints, RoarHeard heard)? postProcess,
+    void Function(TranscribeResult result)? onResult,
+    bool clearOnResult = false,
+    String Function(String text, String hints, TranscribeResult result)?
+    postProcess,
     bool clearPostProcess = false,
-    Map<RoarVoiceErrorCode, String>? errorLines,
+    Map<String, String>? errorLines,
     bool clearErrorLines = false,
     Future<RoarMicrophonePermission> Function()? requestMicrophone,
     bool clearRequestMicrophone = false,
@@ -273,10 +233,10 @@ class RoarDictationController extends ChangeNotifier {
       _live = live;
     }
 
-    if (clearOnHeard) {
-      _onHeard = null;
-    } else if (onHeard != null) {
-      _onHeard = onHeard;
+    if (clearOnResult) {
+      _onResult = null;
+    } else if (onResult != null) {
+      _onResult = onResult;
     }
 
     if (clearPostProcess) {
@@ -288,7 +248,7 @@ class RoarDictationController extends ChangeNotifier {
     if (clearErrorLines) {
       _errorLines = null;
     } else if (errorLines != null) {
-      _errorLines = Map<RoarVoiceErrorCode, String>.unmodifiable(errorLines);
+      _errorLines = Map<String, String>.unmodifiable(errorLines);
     }
 
     if (clearRequestMicrophone) {
@@ -337,9 +297,9 @@ class RoarDictationController extends ChangeNotifier {
   }) async {
     if (_disposed) return;
     if (!isAvailable) {
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.noContext,
-        _lineFor(RoarVoiceErrorCode.noContext),
+      _error = RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        _lineForCore(ErrorKind.invalidUse),
       );
       _safeNotify();
       return;
@@ -361,18 +321,13 @@ class RoarDictationController extends ChangeNotifier {
   }
 
   /// Starts a new dictation session.
-  ///
-  /// Ignored unless [status] is [RoarDictationStatus.idle]. Checks that [model]
-  /// is ready before requesting microphone permission. Never steals an active
-  /// recording owned by another controller. If `hintsBuilder` throws, state and
-  /// lease are cleaned up before rethrowing the caller's error.
   Future<void> start() async {
     if (_disposed || _status != RoarDictationStatus.idle) return;
 
     if (!isAvailable) {
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.noContext,
-        _lineFor(RoarVoiceErrorCode.noContext),
+      _error = RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        _lineForCore(ErrorKind.invalidUse),
       );
       _safeNotify();
       return;
@@ -381,9 +336,9 @@ class RoarDictationController extends ChangeNotifier {
     final useLive = _live;
     final run = _DictationRun(id: ++_nextRunId, live: useLive);
     if (!_coordinator.tryAcquire(run.leaseToken)) {
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.mic,
-        _lineFor(RoarVoiceErrorCode.mic),
+      _error = RoarVoiceError.core(
+        ErrorKind.engineBusy,
+        _lineForCore(ErrorKind.engineBusy),
       );
       _safeNotify();
       return;
@@ -416,9 +371,9 @@ class RoarDictationController extends ChangeNotifier {
     if (!state.isReady) {
       _failStart(
         run,
-        RoarVoiceError(
-          RoarVoiceErrorCode.noModel,
-          _lineFor(RoarVoiceErrorCode.noModel),
+        RoarVoiceError.modelStore(
+          ModelStoreErrorCode.noModel,
+          _lineForStore(ModelStoreErrorCode.noModel),
         ),
       );
       return;
@@ -442,15 +397,15 @@ class RoarDictationController extends ChangeNotifier {
     if (perm != RoarMicrophonePermission.granted) {
       _failStart(
         run,
-        RoarVoiceError(
-          RoarVoiceErrorCode.permission,
-          _lineFor(RoarVoiceErrorCode.permission),
+        RoarVoiceError.core(
+          ErrorKind.permission,
+          _lineForCore(ErrorKind.permission),
         ),
       );
       return;
     }
 
-    // 3. Evaluate caller hints before starting native recording; clean up if app code throws.
+    // 3. Evaluate caller hints before starting native recording.
     final String startHints;
     try {
       startHints = _readHints();
@@ -461,13 +416,11 @@ class RoarDictationController extends ChangeNotifier {
 
     if (!_isCurrentRun(run)) return;
 
-    // 4. Enqueue native start() in FIFO order; subscribe levels only when this run reaches native.
+    // 4. Enqueue native start() in FIFO order.
     run.nativeQueued = true;
 
     try {
       await _coordinator.enqueueNative<void>(() async {
-        // If this run was cancelled before reaching the front of the native queue,
-        // skip calling native start() entirely.
         if (run.cancelled || _disposed) return;
         _subscribeLevel(run);
         if (run.live) {
@@ -481,7 +434,6 @@ class RoarDictationController extends ChangeNotifier {
         run.nativeStarted = true;
       });
     } catch (e) {
-      // Only clean up THIS run's resources; never touch a newer run.
       run.cancelEventSubs();
       _coordinator.release(run.leaseToken);
       if (!_isCurrentRun(run)) return;
@@ -490,9 +442,6 @@ class RoarDictationController extends ChangeNotifier {
     }
 
     if (!_isCurrentRun(run)) {
-      // Superseded while native start() was in flight. Cancel only this run's
-      // own event subs and release only its own token; cleanup cancel was already
-      // queued behind start() on _coordinator (or queue one now if somehow not).
       run.cancelEventSubs();
       _coordinator.release(run.leaseToken);
       if (run.nativeStarted && !run.nativeCancelQueued) {
@@ -507,11 +456,6 @@ class RoarDictationController extends ChangeNotifier {
 
   /// Stops recording and returns the final transcript, or `null` when idle,
   /// already transcribing, cancelled, or when an error occurs (stored in [error]).
-  ///
-  /// Calling [stop] while [status] is [RoarDictationStatus.starting] cancels
-  /// the start cleanly and returns `null`. If `hintsBuilder` throws, the active
-  /// recording is cancelled, state and lease are cleaned up, and the error is
-  /// rethrown to the caller.
   Future<String?> stop() async {
     final run = _activeRun;
     if (_disposed ||
@@ -526,8 +470,6 @@ class RoarDictationController extends ChangeNotifier {
       return null;
     }
 
-    // Evaluate caller hints before entering transcribing; if app code throws,
-    // cancel the active recording so the mic never stays open and rethrow.
     final String stopHints;
     try {
       stopHints = _readHints();
@@ -536,18 +478,18 @@ class RoarDictationController extends ChangeNotifier {
       rethrow;
     }
 
-    // Stop level updates immediately; keep transcript updates alive until
-    // native stop() settles so live text does not freeze during transcribing.
     run.cancelLevelSub();
     run.inStop = true;
     _status = RoarDictationStatus.transcribing;
     _level = 0.0;
     _safeNotify();
 
-    RoarHeard? heard;
+    TranscribeResult? result;
     try {
-      heard = await _coordinator.enqueueNative<RoarHeard?>(() {
-        if (run.cancelled || _disposed) return Future<RoarHeard?>.value(null);
+      result = await _coordinator.enqueueNative<TranscribeResult?>(() {
+        if (run.cancelled || _disposed) {
+          return Future<TranscribeResult?>.value(null);
+        }
         return _platform.stop(hints: stopHints.isEmpty ? null : stopHints);
       });
     } catch (e) {
@@ -578,20 +520,20 @@ class RoarDictationController extends ChangeNotifier {
     _level = 0.0;
     _elapsedMs = 0;
 
-    if (heard == null) {
+    if (result == null) {
       _committed = '';
       _partial = '';
       _safeNotify();
       return null;
     }
 
-    final trimmed = heard.text.trim();
+    final trimmed = result.text.trim();
     if (trimmed.isEmpty) {
       _committed = '';
       _partial = '';
-      _error = RoarVoiceError(
-        RoarVoiceErrorCode.silent,
-        _lineFor(RoarVoiceErrorCode.silent),
+      _error = RoarVoiceError.core(
+        ErrorKind.input,
+        _lineForCore(ErrorKind.input),
       );
       _safeNotify();
       return null;
@@ -602,25 +544,19 @@ class RoarDictationController extends ChangeNotifier {
       _partial = '';
       _safeNotify();
 
-      // Run consumer callbacks outside native error handling so app bugs are
-      // never disguised as transcription failures.
-      _onHeard?.call(heard);
+      _onResult?.call(result);
       final post = _postProcess;
-      return post != null ? post(trimmed, stopHints, heard) : trimmed;
+      return post != null ? post(trimmed, stopHints, result) : trimmed;
     }
 
-    // Live run: clear partial and settle committed before running app callbacks
-    // so an exception in onHeard/postProcess still leaves the controller idle
-    // and notifies listeners. Notify in finally so observers see the final
-    // post-processed text without an intermediate flash.
     var finalText = trimmed;
     _committed = trimmed;
     _partial = '';
     try {
-      _onHeard?.call(heard);
+      _onResult?.call(result);
       final post = _postProcess;
       if (post != null) {
-        finalText = post(trimmed, stopHints, heard);
+        finalText = post(trimmed, stopHints, result);
         if (!_disposed &&
             _activeRun == null &&
             _status == RoarDictationStatus.idle) {
@@ -634,9 +570,6 @@ class RoarDictationController extends ChangeNotifier {
   }
 
   /// Cancels only this controller's own active start, recording, or transcription.
-  ///
-  /// Updates UI state to [RoarDictationStatus.idle] immediately while ordering
-  /// native cleanup before any subsequent `start()`.
   void cancel() {
     if (_disposed) return;
     final run = _activeRun;
@@ -676,8 +609,6 @@ class RoarDictationController extends ChangeNotifier {
     }
 
     if (run.inStop) {
-      // Abort an in-flight native stop() immediately (cannot wait behind stop()
-      // on the chain) and ensure any later start() waits for this cancel too.
       if (!run.nativeCancelQueued) {
         run.nativeCancelQueued = true;
         final abortFuture = _platform.cancel().catchError((Object _) {});
@@ -697,8 +628,6 @@ class RoarDictationController extends ChangeNotifier {
     run.nativeCancelQueued = true;
     unawaited(
       _coordinator.enqueueNative<void>(() async {
-        // Only invoke native cancel if this run actually started natively;
-        // if start() failed or was skipped before calling native, nothing to cancel.
         if (!run.nativeStarted) return;
         run.nativeStarted = false;
         try {
@@ -780,10 +709,16 @@ class RoarDictationController extends ChangeNotifier {
     return _hints ?? '';
   }
 
-  String _lineFor(RoarVoiceErrorCode code) {
-    final custom = _errorLines?[code];
+  String _lineForCore(ErrorKind kind) {
+    final custom = _errorLines?[kind.wireName];
     if (custom != null && custom.isNotEmpty) return custom;
-    return roarVoiceErrorLines[code]!;
+    return roarErrorLines[kind]!;
+  }
+
+  String _lineForStore(ModelStoreErrorCode code) {
+    final custom = _errorLines?[code.wireName];
+    if (custom != null && custom.isNotEmpty) return custom;
+    return roarModelStoreErrorLines[code]!;
   }
 
   void _safeNotify() {

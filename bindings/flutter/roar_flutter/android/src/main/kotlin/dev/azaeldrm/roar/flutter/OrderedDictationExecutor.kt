@@ -1,13 +1,15 @@
 package dev.azaeldrm.roar.flutter
 
+import dev.azaeldrm.roar.ModelStoreException
+import dev.azaeldrm.roar.RoarException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /**
  * Single-thread FIFO executor dedicated to dictation lifecycle commands
- * (`start`, `stop`, `cancel`) so a `cancel` or `stop` can never overtake a
- * `start` dispatched just before it.
+ * (`start`, `stop`) so a `stop` can never overtake a `start` dispatched just
+ * before it.
  */
 internal class OrderedDictationExecutor(
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -20,24 +22,28 @@ internal class OrderedDictationExecutor(
 
     fun execute(once: OnceResult, block: () -> Unit) {
         if (isClosed) {
-            once.error(RoarContract.ErrorCodes.NO_CONTEXT, "Voice input isn't ready yet.")
+            once.error(RoarContract.ErrorCodes.INVALID_USE, "Voice input isn't ready yet.")
             return
         }
         try {
             executor.execute {
                 try {
                     block()
-                } catch (e: dev.azaeldrm.roar.RoarException) {
-                    once.error(e.code, e.message ?: "Operation failed")
+                } catch (e: RoarException) {
+                    val payload = RoarContract.mapError(e)
+                    once.error(payload.code, payload.message, payload.details)
+                } catch (e: ModelStoreException) {
+                    val payload = RoarContract.mapModelStoreError(e)
+                    once.error(payload.code, payload.message, payload.details)
                 } catch (t: Throwable) {
                     once.error(
-                        RoarContract.ErrorCodes.FAILED,
+                        RoarContract.ErrorCodes.INTERNAL,
                         t.message ?: t.javaClass.simpleName,
                     )
                 }
             }
         } catch (_: RejectedExecutionException) {
-            once.error(RoarContract.ErrorCodes.NO_CONTEXT, "Voice input isn't ready yet.")
+            once.error(RoarContract.ErrorCodes.INVALID_USE, "Voice input isn't ready yet.")
         }
     }
 

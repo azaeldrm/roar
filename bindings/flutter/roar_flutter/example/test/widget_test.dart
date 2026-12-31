@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:roar_flutter/roar_flutter.dart';
@@ -9,6 +10,8 @@ class _FakePlatform extends RoarAndroidPlatform {
       StreamController<RoarLevelEvent>.broadcast();
   final StreamController<RoarModelState> modelStateController =
       StreamController<RoarModelState>.broadcast();
+  final StreamController<HardwareEvent> hardwareEventController =
+      StreamController<HardwareEvent>.broadcast();
 
   RoarModelState currentState = const RoarModelState(
     model: 'whisperSmall',
@@ -25,19 +28,59 @@ class _FakePlatform extends RoarAndroidPlatform {
   bool get isAvailable => true;
 
   @override
+  Future<bool> isSupported(Route route) async => route == Route.cpu;
+
+  @override
+  Future<void> verifyModel(String path) async {}
+
+  @override
+  Future<ModelInfo?> load({
+    String? model,
+    String? path,
+    RoarOptions? options,
+  }) async => null;
+
+  @override
+  Future<bool> unload() async => true;
+
+  @override
+  Future<TranscribeResult> transcribe(
+    Float32List samples, {
+    TranscribeOptions? options,
+  }) async => const TranscribeResult(
+    job: 1,
+    route: Route.cpu,
+    fellBack: false,
+    fallbackReason: null,
+    hardwareWaitMs: 0.0,
+    firstOutputMs: 150.0,
+    totalMs: 150.0,
+    stopped: false,
+    text: 'hello from test',
+    routeDetail: 'CPU',
+    audioMs: 1200,
+  );
+
+  @override
+  Future<bool> yieldHardware({int timeoutMs = 1000}) async => true;
+
+  @override
+  Future<void> resumeHardware() async {}
+
+  @override
+  Future<bool> isHardwareYielded() async => false;
+
+  @override
+  Future<Route?> currentRoute() async => Route.cpu;
+
+  @override
+  Future<ModelInfo?> modelInfo() async => null;
+
+  @override
   Future<List<String>> models() async => const ['whisperSmall'];
 
   @override
   Future<List<String>> registeredModels() async => const [];
-
-  @override
-  Future<bool> npuSupported() async => false;
-
-  @override
-  Future<bool> gpuSupported() async => false;
-
-  @override
-  Future<bool> vulkanSupported() async => false;
 
   @override
   Future<RoarModelState> modelState(String model) async => currentState;
@@ -83,35 +126,41 @@ class _FakePlatform extends RoarAndroidPlatform {
       RoarMicrophonePermission.granted;
 
   @override
-  Future<void> start(String model, {String? hints, bool live = false}) async {}
-
-  @override
-  Future<RoarHeard?> stop({String? hints}) async => const RoarHeard(
-    text: 'hello from test',
-    model: 'whisperSmall',
-    audioMs: 1200,
-    ms: 150,
-    waitMs: 0,
-    fellBack: false,
-    processor: 'CPU',
-    route: 'CPU',
-  );
-
-  @override
-  Future<void> cancel() async {}
-
-  @override
-  Future<RoarHeard?> transcribeFile(
-    String model,
-    String path, {
+  Future<void> start(
+    String model, {
     String? hints,
+    bool live = false,
+    String? language,
+    RoarOptions? options,
+  }) async {}
+
+  @override
+  Future<TranscribeResult?> stop({String? hints}) async =>
+      const TranscribeResult(
+        job: 1,
+        route: Route.cpu,
+        fellBack: false,
+        fallbackReason: null,
+        hardwareWaitMs: 0.0,
+        firstOutputMs: 150.0,
+        totalMs: 150.0,
+        stopped: false,
+        text: 'hello from test',
+        routeDetail: 'CPU',
+        audioMs: 1200,
+      );
+
+  @override
+  Future<void> cancel({int job = 0}) async {}
+
+  @override
+  Future<TranscribeResult?> transcribeFile(
+    String path, {
+    String? model,
+    String? hints,
+    String? language,
+    RoarOptions? options,
   }) async => null;
-
-  @override
-  Future<RoarLoadResult?> load(String model) async => null;
-
-  @override
-  Future<bool> unload() async => true;
 
   @override
   Stream<RoarLevelEvent> get levelStream => levelController.stream;
@@ -119,9 +168,14 @@ class _FakePlatform extends RoarAndroidPlatform {
   @override
   Stream<RoarModelState> get modelStateStream => modelStateController.stream;
 
+  @override
+  Stream<HardwareEvent> get hardwareEventStream =>
+      hardwareEventController.stream;
+
   void close() {
     levelController.close();
     modelStateController.close();
+    hardwareEventController.close();
   }
 }
 

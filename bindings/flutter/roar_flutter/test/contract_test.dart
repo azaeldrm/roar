@@ -33,7 +33,7 @@ Map<String, String> _extractObjectConstMap(String source, String objectName) {
 
 void main() {
   test(
-    'Kotlin RoarContract.kt matches Dart channel, method, event, permission, and error contract',
+    'Kotlin RoarContract.kt matches Dart channel, method, event, permission, and Draft 7 error contract',
     () {
       final contractFile = File(
         'android/src/main/kotlin/dev/azaeldrm/roar/flutter/RoarContract.kt',
@@ -70,6 +70,12 @@ void main() {
           'MODEL_STATE_EVENT_CHANNEL = "${RoarChannelContract.modelStateEventChannelName}"',
         ),
       );
+      expect(
+        contractSrc,
+        contains(
+          'HARDWARE_EVENT_CHANNEL = "${RoarChannelContract.hardwareEventChannelName}"',
+        ),
+      );
 
       // 2. Method names (1-to-1 parity between Kotlin and Dart).
       final kotlinMethods = _extractObjectConstants(contractSrc, 'Methods');
@@ -78,11 +84,19 @@ void main() {
         RoarChannelContract.methodGetVulkanCacheDir,
         RoarChannelContract.methodGetSupportedAbis,
         RoarChannelContract.methodGetEnvironment,
+        RoarChannelContract.methodIsSupported,
+        RoarChannelContract.methodVerifyModel,
+        RoarChannelContract.methodLoad,
+        RoarChannelContract.methodUnload,
+        RoarChannelContract.methodTranscribe,
+        RoarChannelContract.methodCancel,
+        RoarChannelContract.methodYieldHardware,
+        RoarChannelContract.methodResumeHardware,
+        RoarChannelContract.methodIsHardwareYielded,
+        RoarChannelContract.methodCurrentRoute,
+        RoarChannelContract.methodModelInfo,
         RoarChannelContract.methodModels,
         RoarChannelContract.methodRegisteredModels,
-        RoarChannelContract.methodNpuSupported,
-        RoarChannelContract.methodGpuSupported,
-        RoarChannelContract.methodVulkanSupported,
         RoarChannelContract.methodModelState,
         RoarChannelContract.methodDownloadModel,
         RoarChannelContract.methodSetMobileDataDownloads,
@@ -94,10 +108,7 @@ void main() {
         RoarChannelContract.methodRequestMicrophonePermission,
         RoarChannelContract.methodStart,
         RoarChannelContract.methodStop,
-        RoarChannelContract.methodCancel,
         RoarChannelContract.methodTranscribeFile,
-        RoarChannelContract.methodLoad,
-        RoarChannelContract.methodUnload,
       };
       expect(kotlinMethods, equals(dartMethods));
 
@@ -125,15 +136,42 @@ void main() {
           .toSet();
       expect(kotlinPermissions, equals(dartPermissions));
 
-      // 4. Error codes and default error copy completeness.
+      // 4. Draft 7 camelCase ErrorKind + RoarModelStore error codes and copy completeness.
       final kotlinErrors = _extractObjectConstants(contractSrc, 'ErrorCodes');
-      final dartErrors = RoarVoiceErrorCode.values
-          .map((e) => e.wireName)
-          .toSet();
+      final dartErrors = <String>{
+        ...ErrorKind.values.map((e) => e.wireName),
+        ...ModelStoreErrorCode.values.map((e) => e.wireName),
+      };
       expect(kotlinErrors, equals(dartErrors));
+      expect(roarErrorLines.keys.toSet(), equals(ErrorKind.values.toSet()));
       expect(
-        roarVoiceErrorLines.keys.toSet(),
-        equals(RoarVoiceErrorCode.values.toSet()),
+        roarModelStoreErrorLines.keys.toSet(),
+        equals(ModelStoreErrorCode.values.toSet()),
+      );
+
+      // 5. Draft 7 enum ordering and hardware event wire names.
+      expect(
+        ErrorKind.values.map((e) => e.nativeStatus).toList(),
+        equals(List<int>.generate(12, (i) => i + 1)),
+      );
+      expect(
+        Route.values.map((r) => r.wireName).toList(),
+        equals(['AUTO', 'NPU', 'GPU', 'CPU']),
+      );
+      expect(
+        HardwareEventType.values.map((t) => t.wireName).toList(),
+        equals([
+          'yielded',
+          'resumed',
+          'waiting',
+          'fellBack',
+          'returned',
+          'npuDropped',
+        ]),
+      );
+      expect(
+        HardwareReason.values.map((r) => r.wireName).toList(),
+        equals(['npuBusy', 'npuFailed', 'notSupported', 'appRequest']),
       );
     },
   );

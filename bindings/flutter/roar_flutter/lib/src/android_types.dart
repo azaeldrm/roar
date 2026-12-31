@@ -3,38 +3,75 @@ import 'package:meta/meta.dart';
 
 import 'channel_contract.dart';
 
-/// Machine-readable error codes returned by the Android Roar engine.
-enum RoarVoiceErrorCode {
-  /// Microphone permission was denied or unavailable.
+/// Shared engine error kind (Draft 7 Section 3), matching `roar_status` `1..12`
+/// and Kotlin `dev.azaeldrm.roar.ErrorKind` in exact declaration order.
+enum ErrorKind {
+  /// Wrong argument, wrong thread, or closed engine.
+  invalidUse(RoarChannelContract.errorInvalidUse),
+
+  /// Not enough memory.
+  outOfMemory(RoarChannelContract.errorOutOfMemory),
+
+  /// Model file missing, damaged, or unsupported.
+  modelInvalid(RoarChannelContract.errorModelInvalid),
+
+  /// No usable hardware route works.
+  hardwareFailed(RoarChannelContract.errorHardwareFailed),
+
+  /// Another program holds the NPU and no other route may be used.
+  npuBusy(RoarChannelContract.errorNpuBusy),
+
+  /// This engine object is already doing a job.
+  engineBusy(RoarChannelContract.errorEngineBusy),
+
+  /// `cancel()` or `close()` ended the job.
+  cancelled(RoarChannelContract.errorCancelled),
+
+  /// Hardware stopped answering.
+  timeout(RoarChannelContract.errorTimeout),
+
+  /// Nothing usable in the input.
+  input(RoarChannelContract.errorInput),
+
+  /// The input does not fit the model.
+  inputTooLong(RoarChannelContract.errorInputTooLong),
+
+  /// The app lacks a required permission, such as the microphone.
   permission(RoarChannelContract.errorPermission),
 
-  /// The requested speech model is not downloaded or unknown.
-  noModel(RoarChannelContract.errorNoModel),
+  /// Anything else.
+  internal(RoarChannelContract.errorInternal);
 
-  /// The microphone could not be opened or is busy.
-  mic(RoarChannelContract.errorMic),
+  const ErrorKind(this.wireName);
 
-  /// No speech was detected in the recording.
-  silent(RoarChannelContract.errorSilent),
+  /// Camel-case wire code emitted by Android's `RoarFlutterPlugin`.
+  final String wireName;
 
-  /// The system muted the microphone (one full second of exact zeros).
-  muted(RoarChannelContract.errorMuted),
+  /// Native `roar_status` integer (`1..12`).
+  int get nativeStatus => index + 1;
 
-  /// Not enough memory to load or run the speech model.
-  memory(RoarChannelContract.errorMemory),
+  /// Whether retrying the same call later with no change can succeed.
+  bool get defaultRetryable =>
+      this == ErrorKind.npuBusy || this == ErrorKind.engineBusy;
 
-  /// The speech model file failed to load.
-  load(RoarChannelContract.errorLoad),
+  /// Parses a camel-case wire [code], or returns `null` if unknown.
+  static ErrorKind? tryParse(String? code) {
+    if (code == null) return null;
+    for (final value in values) {
+      if (value.wireName == code) return value;
+    }
+    return null;
+  }
 
-  /// General transcription failure.
-  failed(RoarChannelContract.errorFailed),
+  /// Maps a native `roar_status` code (`1..12`) to its [ErrorKind].
+  static ErrorKind fromNativeStatus(int code) {
+    if (code >= 1 && code <= values.length) return values[code - 1];
+    return ErrorKind.internal;
+  }
+}
 
-  /// Audio file could not be read or parsed.
-  file(RoarChannelContract.errorFile),
-
-  /// The Android plugin or engine context is not available on this platform.
-  noContext(RoarChannelContract.errorNoContext),
-
+/// Extra error codes thrown by Android `RoarModelStore` (kept separate from [ErrorKind]).
+enum ModelStoreErrorCode {
   /// Custom model configuration or GGUF file is invalid.
   badModel(RoarChannelContract.errorBadModel),
 
@@ -42,15 +79,18 @@ enum RoarVoiceErrorCode {
   duplicateModel(RoarChannelContract.errorDuplicateModel),
 
   /// Download or mirror URL is not a valid default-port HTTPS address.
-  badUrl(RoarChannelContract.errorBadUrl);
+  badUrl(RoarChannelContract.errorBadUrl),
 
-  const RoarVoiceErrorCode(this.wireName);
+  /// The requested speech model is not downloaded or unknown.
+  noModel(RoarChannelContract.errorNoModel);
 
-  /// String code emitted by Android's `RoarException.code`.
+  const ModelStoreErrorCode(this.wireName);
+
+  /// Wire string emitted by Android's `ModelStoreException.code`.
   final String wireName;
 
-  /// Parses a native error [code], or returns `null` if unknown.
-  static RoarVoiceErrorCode? tryParse(String? code) {
+  /// Parses a wire [code], or returns `null` if unknown.
+  static ModelStoreErrorCode? tryParse(String? code) {
     if (code == null) return null;
     for (final value in values) {
       if (value.wireName == code) return value;
@@ -59,118 +99,161 @@ enum RoarVoiceErrorCode {
   }
 }
 
-/// Default user-facing error messages matching Roar's `src/errors.ts`.
-const Map<RoarVoiceErrorCode, String>
-roarVoiceErrorLines = <RoarVoiceErrorCode, String>{
-  RoarVoiceErrorCode.permission: 'Microphone permission is required.',
-  RoarVoiceErrorCode.noModel: "The speech model isn't on this phone yet.",
-  RoarVoiceErrorCode.mic: 'The microphone is unavailable. Try again.',
-  RoarVoiceErrorCode.silent: 'Nothing heard.',
-  RoarVoiceErrorCode.muted: 'The phone muted the microphone.',
-  RoarVoiceErrorCode.memory:
+/// Default user-facing error lines for Draft 7 [ErrorKind] values.
+const Map<ErrorKind, String> roarErrorLines = <ErrorKind, String>{
+  ErrorKind.invalidUse: "Voice input isn't ready yet. Try again.",
+  ErrorKind.outOfMemory:
       'Not enough memory for the speech model. Close other apps and try again.',
-  RoarVoiceErrorCode.load:
+  ErrorKind.modelInvalid:
       "The speech model couldn't load. Delete it in Settings and download it again.",
-  RoarVoiceErrorCode.failed: 'Transcription failed. Try again.',
-  RoarVoiceErrorCode.file: 'Transcription failed. Try again.',
-  RoarVoiceErrorCode.noContext: "Voice input isn't ready yet. Try again.",
-  RoarVoiceErrorCode.badModel:
-      'The speech model file or configuration is invalid.',
-  RoarVoiceErrorCode.duplicateModel:
-      'A speech model with that ID is already registered.',
-  RoarVoiceErrorCode.badUrl:
-      'The model download URL must be a valid HTTPS address.',
+  ErrorKind.hardwareFailed: 'The speech engine hardware is unavailable. Try again.',
+  ErrorKind.npuBusy: 'The NPU is busy with another task. Try again.',
+  ErrorKind.engineBusy: 'Transcription is already in progress. Try again.',
+  ErrorKind.cancelled: 'Transcription was cancelled.',
+  ErrorKind.timeout: 'Transcription timed out. Try again.',
+  ErrorKind.input: 'Nothing heard.',
+  ErrorKind.inputTooLong: 'The audio clip is too long for this model.',
+  ErrorKind.permission: 'Microphone permission is required.',
+  ErrorKind.internal: 'Transcription failed. Try again.',
 };
 
-/// Structured error from the Android Roar engine or dictation controller.
+/// Default user-facing error lines for [ModelStoreErrorCode] values.
+const Map<ModelStoreErrorCode, String> roarModelStoreErrorLines =
+    <ModelStoreErrorCode, String>{
+      ModelStoreErrorCode.badModel:
+          'The speech model file or configuration is invalid.',
+      ModelStoreErrorCode.duplicateModel:
+          'A speech model with that ID is already registered.',
+      ModelStoreErrorCode.badUrl:
+          'The model download URL must be a valid HTTPS address.',
+      ModelStoreErrorCode.noModel: "The speech model isn't on this phone yet.",
+    };
+
+/// Structured error from the Android Roar engine, model store, or dictation controller.
 @immutable
 final class RoarVoiceError implements Exception {
-  /// Creates a [RoarVoiceError] with [code] and user-facing [message].
-  const RoarVoiceError(this.code, this.message);
+  /// Creates a [RoarVoiceError] for a core Draft 7 [ErrorKind].
+  factory RoarVoiceError.core(
+    ErrorKind kind,
+    String message, {
+    bool? retryable,
+  }) => RoarVoiceError(
+    kind.wireName,
+    message,
+    kind: kind,
+    retryable: retryable ?? kind.defaultRetryable,
+  );
 
-  /// Stable error code.
-  final RoarVoiceErrorCode code;
+  /// Creates a [RoarVoiceError] for a `RoarModelStore` error code.
+  factory RoarVoiceError.modelStore(
+    ModelStoreErrorCode storeCode,
+    String message,
+  ) => RoarVoiceError(
+    storeCode.wireName,
+    message,
+    modelStoreCode: storeCode,
+    retryable: false,
+  );
+
+  /// Creates a [RoarVoiceError].
+  const RoarVoiceError(
+    this.code,
+    this.message, {
+    this.kind,
+    this.modelStoreCode,
+    this.retryable = false,
+  });
+
+  /// Camel-case wire error code (`ErrorKind.wireName` or `ModelStoreErrorCode.wireName`).
+  final String code;
+
+  /// Draft 7 core [ErrorKind], or `null` for a `RoarModelStore` error.
+  final ErrorKind? kind;
+
+  /// `RoarModelStore` error code, or `null` for a core [ErrorKind] error.
+  final ModelStoreErrorCode? modelStoreCode;
+
+  /// Whether retrying the same call later without changes can succeed.
+  final bool retryable;
 
   /// User-facing error message (never contains transcript text).
   final String message;
 
   static final RegExp _whitespace = RegExp(r'\s+');
-  static final RegExp _wrappedWhy = RegExp(r'Transcription failed \((.+)\)');
 
-  /// Maps any thrown platform or Dart error into a typed [RoarVoiceError],
-  /// matching `toVoiceError` in Roar's `src/errors.ts`.
+  /// Maps any thrown platform or Dart error into a typed [RoarVoiceError].
   factory RoarVoiceError.fromError(
     Object error, {
-    Map<RoarVoiceErrorCode, String>? errorLines,
+    Map<String, String>? errorLines,
   }) {
     if (error is RoarVoiceError) {
       final override = errorLines?[error.code];
       if (override != null && override.isNotEmpty) {
-        return RoarVoiceError(error.code, override);
+        return RoarVoiceError(
+          error.code,
+          override,
+          kind: error.kind,
+          modelStoreCode: error.modelStoreCode,
+          retryable: error.retryable,
+        );
       }
       return error;
     }
 
     if (error is MissingPluginException) {
-      final line =
-          errorLines?[RoarVoiceErrorCode.noContext] ??
-          roarVoiceErrorLines[RoarVoiceErrorCode.noContext]!;
-      return RoarVoiceError(RoarVoiceErrorCode.noContext, line);
+      final code = ErrorKind.invalidUse.wireName;
+      final line = errorLines?[code] ?? roarErrorLines[ErrorKind.invalidUse]!;
+      return RoarVoiceError.core(ErrorKind.invalidUse, line);
     }
 
     String? rawCode;
     String ownMessage = '';
+    bool? retryableFromDetails;
     if (error is PlatformException) {
       rawCode = error.code;
       ownMessage = (error.message ?? '').replaceAll(_whitespace, ' ').trim();
+      final details = error.details;
+      if (details is Map && details['retryable'] is bool) {
+        retryableFromDetails = details['retryable'] as bool;
+      }
     } else {
       ownMessage = error.toString().replaceAll(_whitespace, ' ').trim();
     }
 
-    final parsed = RoarVoiceErrorCode.tryParse(rawCode);
-    final message = ownMessage;
-    if (parsed == null) {
-      final tail = _tail160(message);
-      return RoarVoiceError(
-        RoarVoiceErrorCode.failed,
-        'Transcription failed (${rawCode ?? 'no code'}: '
-        '${tail.isEmpty ? 'no message' : tail}). Try again.',
+    final parsedKind = ErrorKind.tryParse(rawCode);
+    if (parsedKind != null) {
+      final override = errorLines?[parsedKind.wireName];
+      final defaultLine = roarErrorLines[parsedKind]!;
+      final message = (override != null && override.isNotEmpty)
+          ? override
+          : (parsedKind == ErrorKind.internal && ownMessage.isNotEmpty)
+          ? 'Transcription failed (${_tail160(ownMessage)}). Try again.'
+          : defaultLine;
+      return RoarVoiceError.core(
+        parsedKind,
+        message,
+        retryable: retryableFromDetails ?? parsedKind.defaultRetryable,
       );
     }
 
-    final customLine = errorLines?[parsed];
-    final defaultLine = roarVoiceErrorLines[parsed]!;
-
-    if (parsed == RoarVoiceErrorCode.badModel ||
-        parsed == RoarVoiceErrorCode.duplicateModel ||
-        parsed == RoarVoiceErrorCode.badUrl) {
-      if (customLine != null && customLine.isNotEmpty) {
-        return RoarVoiceError(parsed, customLine);
-      }
-      return RoarVoiceError(
-        parsed,
-        ownMessage.isNotEmpty ? ownMessage : defaultLine,
-      );
+    final parsedStore = ModelStoreErrorCode.tryParse(rawCode);
+    if (parsedStore != null) {
+      final override = errorLines?[parsedStore.wireName];
+      final defaultLine = roarModelStoreErrorLines[parsedStore]!;
+      final message = (override != null && override.isNotEmpty)
+          ? override
+          : (ownMessage.isNotEmpty && parsedStore != ModelStoreErrorCode.noModel)
+          ? ownMessage
+          : defaultLine;
+      return RoarVoiceError.modelStore(parsedStore, message);
     }
 
-    if (parsed != RoarVoiceErrorCode.failed &&
-        parsed != RoarVoiceErrorCode.file) {
-      return RoarVoiceError(
-        parsed,
-        (customLine != null && customLine.isNotEmpty)
-            ? customLine
-            : defaultLine,
-      );
-    }
-
-    if (customLine != null && customLine.isNotEmpty) {
-      return RoarVoiceError(parsed, customLine);
-    }
-    final match = _wrappedWhy.firstMatch(message);
-    final why = match?.group(1) ?? _tail160(message);
-    return RoarVoiceError(
-      parsed,
-      why.isNotEmpty ? 'Transcription failed ($why). Try again.' : defaultLine,
+    final tail = _tail160(ownMessage);
+    return RoarVoiceError.core(
+      ErrorKind.internal,
+      'Transcription failed (${rawCode ?? 'no code'}: '
+      '${tail.isEmpty ? 'no message' : tail}). Try again.',
+      retryable: retryableFromDetails ?? false,
     );
   }
 
@@ -181,13 +264,553 @@ final class RoarVoiceError implements Exception {
 
   @override
   bool operator ==(Object other) =>
-      other is RoarVoiceError && other.code == code && other.message == message;
+      other is RoarVoiceError &&
+      other.code == code &&
+      other.kind == kind &&
+      other.modelStoreCode == modelStoreCode &&
+      other.retryable == retryable &&
+      other.message == message;
 
   @override
-  int get hashCode => Object.hash(code, message);
+  int get hashCode =>
+      Object.hash(code, kind, modelStoreCode, retryable, message);
 
   @override
-  String toString() => 'RoarVoiceError(${code.wireName}: $message)';
+  String toString() =>
+      'RoarVoiceError($code, retryable: $retryable: $message)';
+}
+
+/// Hardware route preference or active route (Draft 7 Section 5a: `AUTO 0, NPU 1, GPU 2, CPU 3`).
+enum Route {
+  /// Automatically select the fastest supported route with fallback.
+  auto('AUTO'),
+
+  /// Hexagon NPU route.
+  npu('NPU'),
+
+  /// Vulkan GPU route.
+  gpu('GPU'),
+
+  /// CPU-only route.
+  cpu('CPU');
+
+  const Route(this.wireName);
+
+  /// Uppercase wire name matching Kotlin `Route.name`.
+  final String wireName;
+
+  /// Parses [value] into a [Route] (case-insensitive; defaults to [Route.auto]).
+  static Route fromWireName(String? value) {
+    if (value == null) return Route.auto;
+    final upper = value.trim().toUpperCase();
+    for (final route in values) {
+      if (route.wireName == upper) return route;
+    }
+    return Route.auto;
+  }
+}
+
+/// Hardware state transition event type (Draft 7 Section 4 & 5a).
+enum HardwareEventType {
+  /// Hardware is free after `yieldHardware` (including late completion).
+  yielded('yielded'),
+
+  /// `resumeHardware` took effect.
+  resumed('resumed'),
+
+  /// The NPU is busy and the engine has started to wait.
+  waiting('waiting'),
+
+  /// This job continues on another route.
+  fellBack('fellBack'),
+
+  /// A job returned to the NPU after a fallback.
+  returned('returned'),
+
+  /// BROKEN: the NPU won't be used again until the model is reloaded.
+  npuDropped('npuDropped');
+
+  const HardwareEventType(this.wireName);
+
+  /// Camel-case wire name emitted by Android's `RoarFlutterPlugin`.
+  final String wireName;
+
+  /// Parses [value] into a [HardwareEventType].
+  static HardwareEventType fromWireName(String? value) {
+    for (final type in values) {
+      if (type.wireName == value) return type;
+    }
+    throw ArgumentError('Unknown HardwareEventType: $value');
+  }
+}
+
+/// Reason for a hardware transition or fallback (Draft 7 Section 4 & 5a).
+enum HardwareReason {
+  /// Another program held the NPU.
+  npuBusy('npuBusy'),
+
+  /// NPU initialization or execution failed.
+  npuFailed('npuFailed'),
+
+  /// Device cannot support this route.
+  notSupported('notSupported'),
+
+  /// Requested by the app via `yieldHardware` / `resumeHardware`.
+  appRequest('appRequest');
+
+  const HardwareReason(this.wireName);
+
+  /// Camel-case wire name emitted by Android's `RoarFlutterPlugin`.
+  final String wireName;
+
+  /// Parses [value] into a [HardwareReason], or `null` when absent.
+  static HardwareReason? tryParse(String? value) {
+    if (value == null) return null;
+    for (final reason in values) {
+      if (reason.wireName == value) return reason;
+    }
+    return null;
+  }
+}
+
+/// Ordered hardware transition event emitted on `hardwareEvents`. Never contains speech or audio.
+@immutable
+final class HardwareEvent {
+  /// Creates a [HardwareEvent].
+  const HardwareEvent({
+    required this.type,
+    required this.route,
+    required this.reason,
+    required this.waitedMs,
+    required this.job,
+  });
+
+  /// Event type.
+  final HardwareEventType type;
+
+  /// Affected route (see Draft 7 Section 4 table).
+  final Route route;
+
+  /// Transition reason, or `null` when none applies.
+  final HardwareReason? reason;
+
+  /// Time waited in milliseconds.
+  final double waitedMs;
+
+  /// Job counter (`0` when not tied to a job).
+  final int job;
+
+  /// Decodes an EventChannel map into a [HardwareEvent].
+  factory HardwareEvent.fromMap(Map<Object?, Object?> map) => HardwareEvent(
+    type: HardwareEventType.fromWireName(map['type'] as String?),
+    route: Route.fromWireName(map['route'] as String?),
+    reason: HardwareReason.tryParse(map['reason'] as String?),
+    waitedMs: (map['waitedMs'] as num?)?.toDouble() ?? 0.0,
+    job: (map['job'] as num?)?.toInt() ?? 0,
+  );
+
+  /// Encodes this event to a channel-compatible map.
+  Map<String, Object?> toMap() => <String, Object?>{
+    'type': type.wireName,
+    'route': route.wireName,
+    'reason': reason?.wireName,
+    'waitedMs': waitedMs,
+    'job': job,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is HardwareEvent &&
+      other.type == type &&
+      other.route == route &&
+      other.reason == reason &&
+      other.waitedMs == waitedMs &&
+      other.job == job;
+
+  @override
+  int get hashCode => Object.hash(type, route, reason, waitedMs, job);
+
+  @override
+  String toString() =>
+      'HardwareEvent(type: ${type.wireName}, route: ${route.wireName}, '
+      'reason: ${reason?.wireName}, waitedMs: $waitedMs, job: $job)';
+}
+
+/// Metadata describing a loaded model (Draft 7 Section 1).
+@immutable
+final class ModelInfo {
+  /// Creates a [ModelInfo].
+  const ModelInfo({
+    required this.id,
+    required this.name,
+    required this.family,
+    required this.license,
+    this.memoryBytes = 0,
+    this.fileName = '',
+    this.size = 0,
+    this.sha256 = '',
+    this.url = '',
+    this.gpu = true,
+    this.hints = true,
+    this.strict = false,
+    this.npu = true,
+  });
+
+  /// Catalog ID, or file stem for files outside the catalog.
+  final String id;
+
+  /// Human-readable model name.
+  final String name;
+
+  /// Model architecture family (`"whisper"`, `"cohere"`, `"parakeet"`).
+  final String family;
+
+  /// License string (empty for files outside the catalog).
+  final String license;
+
+  /// Approximate RAM used while loaded (`0` if unknown).
+  final int memoryBytes;
+
+  /// Model file name.
+  final String fileName;
+
+  /// Expected file size in bytes.
+  final int size;
+
+  /// Expected SHA-256 digest hex string.
+  final String sha256;
+
+  /// Download URL.
+  final String url;
+
+  /// Whether GPU acceleration is supported for this model.
+  final bool gpu;
+
+  /// Whether vocabulary hints are supported.
+  final bool hints;
+
+  /// Whether strict silence gating is enabled by default.
+  final bool strict;
+
+  /// Whether NPU acceleration is supported for this model.
+  final bool npu;
+
+  /// Decodes a MethodChannel map into a [ModelInfo].
+  factory ModelInfo.fromMap(Map<Object?, Object?> map) => ModelInfo(
+    id: map['id'] as String? ?? '',
+    name: map['name'] as String? ?? '',
+    family: map['family'] as String? ?? '',
+    license: map['license'] as String? ?? '',
+    memoryBytes: (map['memoryBytes'] as num?)?.toInt() ?? 0,
+    fileName: map['fileName'] as String? ?? '',
+    size: (map['size'] as num?)?.toInt() ?? 0,
+    sha256: map['sha256'] as String? ?? '',
+    url: map['url'] as String? ?? '',
+    gpu: map['gpu'] as bool? ?? true,
+    hints: map['hints'] as bool? ?? true,
+    strict: map['strict'] as bool? ?? false,
+    npu: map['npu'] as bool? ?? true,
+  );
+
+  /// Encodes this metadata to a channel-compatible map.
+  Map<String, Object?> toMap() => <String, Object?>{
+    'id': id,
+    'name': name,
+    'family': family,
+    'license': license,
+    'memoryBytes': memoryBytes,
+    'fileName': fileName,
+    'size': size,
+    'sha256': sha256,
+    'url': url,
+    'gpu': gpu,
+    'hints': hints,
+    'strict': strict,
+    'npu': npu,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ModelInfo &&
+      other.id == id &&
+      other.name == name &&
+      other.family == family &&
+      other.license == license &&
+      other.memoryBytes == memoryBytes &&
+      other.fileName == fileName &&
+      other.size == size &&
+      other.sha256 == sha256 &&
+      other.url == url &&
+      other.gpu == gpu &&
+      other.hints == hints &&
+      other.strict == strict &&
+      other.npu == npu;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    name,
+    family,
+    license,
+    memoryBytes,
+    fileName,
+    size,
+    sha256,
+    url,
+    gpu,
+    hints,
+    strict,
+    npu,
+  );
+
+  @override
+  String toString() =>
+      'ModelInfo(id: $id, family: $family, memoryBytes: $memoryBytes)';
+}
+
+/// Shared options passed to `load` (Draft 7 Section 1).
+@immutable
+final class RoarOptions {
+  /// Creates [RoarOptions].
+  const RoarOptions({
+    this.route = Route.auto,
+    this.threads = 0,
+    this.lowPriority = true,
+    this.npuWaitMs = 250,
+    this.strict,
+  });
+
+  /// Preferred execution route.
+  final Route route;
+
+  /// Worker thread count (`0` lets the engine pick).
+  final int threads;
+
+  /// Best-effort lower GPU/compute priority so UI rendering stays smooth.
+  final bool lowPriority;
+
+  /// Maximum time in milliseconds to wait for a busy NPU (Roar default: `250`).
+  final int npuWaitMs;
+
+  /// Optional override for strict silence gating.
+  final bool? strict;
+
+  /// Encodes these options to a channel-compatible map.
+  Map<String, Object?> toMap() => <String, Object?>{
+    'route': route.wireName,
+    'threads': threads,
+    'lowPriority': lowPriority,
+    'npuWaitMs': npuWaitMs,
+    if (strict != null) 'strict': strict,
+  };
+
+  /// Decodes a map into [RoarOptions].
+  factory RoarOptions.fromMap(Map<Object?, Object?> map) => RoarOptions(
+    route: Route.fromWireName(map['route'] as String?),
+    threads: (map['threads'] as num?)?.toInt() ?? 0,
+    lowPriority: map['lowPriority'] as bool? ?? true,
+    npuWaitMs: (map['npuWaitMs'] as num?)?.toInt() ?? 250,
+    strict: map['strict'] as bool?,
+  );
+}
+
+/// Options passed to `transcribe` (Draft 7 Section 1).
+@immutable
+final class TranscribeOptions {
+  /// Creates [TranscribeOptions].
+  const TranscribeOptions({
+    this.job,
+    this.hints,
+    this.language,
+    this.strict,
+  });
+
+  /// Optional caller-supplied job ID (`< 2^53`). When `null`, native assigns `nextJob()`.
+  final int? job;
+
+  /// Optional comma-separated vocabulary hints (most important last).
+  final String? hints;
+
+  /// Optional ISO language code hint.
+  final String? language;
+
+  /// Optional override for strict silence gating.
+  final bool? strict;
+
+  /// Encodes these options to a channel-compatible map.
+  Map<String, Object?> toMap() => <String, Object?>{
+    if (job != null) 'job': job,
+    if (hints != null) 'hints': hints,
+    if (language != null) 'language': language,
+    if (strict != null) 'strict': strict,
+  };
+
+  /// Decodes a map into [TranscribeOptions].
+  factory TranscribeOptions.fromMap(Map<Object?, Object?> map) =>
+      TranscribeOptions(
+        job: (map['job'] as num?)?.toInt(),
+        hints: map['hints'] as String?,
+        language: map['language'] as String?,
+        strict: map['strict'] as bool?,
+      );
+}
+
+/// Outcome of a single transcription job (Draft 7 Section 1).
+///
+/// For privacy, [toString] intentionally omits [text].
+@immutable
+final class TranscribeResult {
+  /// Creates a [TranscribeResult].
+  const TranscribeResult({
+    required this.job,
+    required this.route,
+    required this.fellBack,
+    required this.fallbackReason,
+    required this.hardwareWaitMs,
+    required this.firstOutputMs,
+    required this.totalMs,
+    required this.stopped,
+    required this.text,
+    this.routeDetail = '',
+    this.language,
+    this.audioMs = 0,
+    this.melMs = 0.0,
+    this.encodeMs = 0.0,
+    this.decodeMs = 0.0,
+  });
+
+  /// Job counter assigned to this transcription.
+  final int job;
+
+  /// Route used for execution.
+  final Route route;
+
+  /// Whether the job fell back from a preferred route.
+  final bool fellBack;
+
+  /// Fallback reason, or `null` when [fellBack] is `false`.
+  final HardwareReason? fallbackReason;
+
+  /// Milliseconds spent waiting for hardware.
+  final double hardwareWaitMs;
+
+  /// Milliseconds until the first output callback (equals [totalMs] when emitted once).
+  final double firstOutputMs;
+
+  /// Total execution time in milliseconds.
+  final double totalMs;
+
+  /// True when stopped early by the listener returning `false`.
+  final bool stopped;
+
+  /// Transcribed text (never log this field).
+  final String text;
+
+  /// Finer route description (e.g. `"NPU+Vulkan"`, `"GPU+Vulkan"`, `"CPU"`).
+  final String routeDetail;
+
+  /// Detected or requested language code, or `null`.
+  final String? language;
+
+  /// Audio duration in milliseconds.
+  final int audioMs;
+
+  /// Mel spectrogram extraction time in milliseconds.
+  final double melMs;
+
+  /// Encoder runtime in milliseconds.
+  final double encodeMs;
+
+  /// Decoder runtime in milliseconds.
+  final double decodeMs;
+
+  /// Decodes a MethodChannel map into a [TranscribeResult].
+  factory TranscribeResult.fromMap(Map<Object?, Object?> map) {
+    final route = Route.fromWireName(map['route'] as String?);
+    return TranscribeResult(
+      job: (map['job'] as num?)?.toInt() ?? 0,
+      route: route,
+      fellBack: map['fellBack'] as bool? ?? false,
+      fallbackReason: HardwareReason.tryParse(map['fallbackReason'] as String?),
+      hardwareWaitMs: (map['hardwareWaitMs'] as num?)?.toDouble() ?? 0.0,
+      firstOutputMs: (map['firstOutputMs'] as num?)?.toDouble() ?? 0.0,
+      totalMs: (map['totalMs'] as num?)?.toDouble() ?? 0.0,
+      stopped: map['stopped'] as bool? ?? false,
+      text: map['text'] as String? ?? '',
+      routeDetail: map['routeDetail'] as String? ?? route.wireName,
+      language: map['language'] as String?,
+      audioMs: (map['audioMs'] as num?)?.toInt() ?? 0,
+      melMs: (map['melMs'] as num?)?.toDouble() ?? 0.0,
+      encodeMs: (map['encodeMs'] as num?)?.toDouble() ?? 0.0,
+      decodeMs: (map['decodeMs'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+
+  /// Encodes this result to a channel-compatible map.
+  Map<String, Object?> toMap() => <String, Object?>{
+    'job': job,
+    'route': route.wireName,
+    'fellBack': fellBack,
+    'fallbackReason': fallbackReason?.wireName,
+    'hardwareWaitMs': hardwareWaitMs,
+    'firstOutputMs': firstOutputMs,
+    'totalMs': totalMs,
+    'stopped': stopped,
+    'text': text,
+    'routeDetail': routeDetail,
+    'language': language,
+    'audioMs': audioMs,
+    'melMs': melMs,
+    'encodeMs': encodeMs,
+    'decodeMs': decodeMs,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is TranscribeResult &&
+      other.job == job &&
+      other.route == route &&
+      other.fellBack == fellBack &&
+      other.fallbackReason == fallbackReason &&
+      other.hardwareWaitMs == hardwareWaitMs &&
+      other.firstOutputMs == firstOutputMs &&
+      other.totalMs == totalMs &&
+      other.stopped == stopped &&
+      other.text == text &&
+      other.routeDetail == routeDetail &&
+      other.language == language &&
+      other.audioMs == audioMs &&
+      other.melMs == melMs &&
+      other.encodeMs == encodeMs &&
+      other.decodeMs == decodeMs;
+
+  @override
+  int get hashCode => Object.hash(
+    job,
+    route,
+    fellBack,
+    fallbackReason,
+    hardwareWaitMs,
+    firstOutputMs,
+    totalMs,
+    stopped,
+    text,
+    routeDetail,
+    language,
+    audioMs,
+    melMs,
+    encodeMs,
+    decodeMs,
+  );
+
+  @override
+  String toString() =>
+      'TranscribeResult(job: $job, route: ${route.wireName}, '
+      'routeDetail: $routeDetail, fellBack: $fellBack, '
+      'fallbackReason: ${fallbackReason?.wireName}, '
+      'hardwareWaitMs: $hardwareWaitMs, firstOutputMs: $firstOutputMs, '
+      'totalMs: $totalMs, stopped: $stopped, audioMs: $audioMs, '
+      'language: $language)';
 }
 
 /// Outcome of an Android `RECORD_AUDIO` permission request.
@@ -355,218 +978,6 @@ final class RoarModelState {
       'problem: ${problem?.wireName})';
 }
 
-/// Completed transcription result from the Android Roar engine.
-///
-/// For privacy, [toString] intentionally omits [text].
-@immutable
-final class RoarHeard {
-  /// Creates a [RoarHeard].
-  const RoarHeard({
-    required this.text,
-    required this.model,
-    required this.audioMs,
-    required this.ms,
-    required this.waitMs,
-    required this.fellBack,
-    required this.processor,
-    this.loadMs = 0,
-    String? route,
-    this.fallbackReason,
-  }) : route = route ?? processor;
-
-  /// Transcribed text (never log this field).
-  final String text;
-
-  /// Model ID that produced the transcript.
-  final String model;
-
-  /// Speech duration in milliseconds.
-  final int audioMs;
-
-  /// Transcription time after stop (or after load for file transcription), in ms.
-  final int ms;
-
-  /// Milliseconds spent waiting for the model to load before transcribing.
-  final int waitMs;
-
-  /// True when an NPU route was tried first and execution fell back to GPU or CPU.
-  final bool fellBack;
-
-  /// Processor that ran the model (`"NPU"`, `"GPU"`, or `"CPU"`).
-  final String processor;
-
-  /// Duration in milliseconds of the engine's most recent model load.
-  final int loadMs;
-
-  /// Detailed route (e.g. `"NPU+Vulkan"`, `"GPU+Vulkan"`, `"CPU"`).
-  final String route;
-
-  /// Fallback reason (`"load"`, `"transcribe"`), or `null`.
-  final String? fallbackReason;
-
-  /// Decodes a MethodChannel map into a [RoarHeard].
-  factory RoarHeard.fromMap(Map<Object?, Object?> map) {
-    final processor = map['processor'] as String? ?? 'CPU';
-    return RoarHeard(
-      text: map['text'] as String? ?? '',
-      model: map['model'] as String? ?? '',
-      audioMs: (map['audioMs'] as num?)?.toInt() ?? 0,
-      ms: (map['ms'] as num?)?.toInt() ?? 0,
-      waitMs: (map['waitMs'] as num?)?.toInt() ?? 0,
-      fellBack: map['fellBack'] as bool? ?? false,
-      processor: processor,
-      loadMs: (map['loadMs'] as num?)?.toInt() ?? 0,
-      route: map['route'] as String? ?? processor,
-      fallbackReason: map['fallbackReason'] as String?,
-    );
-  }
-
-  /// Encodes this result to a channel-compatible map.
-  Map<String, Object?> toMap() => <String, Object?>{
-    'text': text,
-    'model': model,
-    'audioMs': audioMs,
-    'ms': ms,
-    'waitMs': waitMs,
-    'fellBack': fellBack,
-    'processor': processor,
-    'loadMs': loadMs,
-    'route': route,
-    'fallbackReason': fallbackReason,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      other is RoarHeard &&
-      other.text == text &&
-      other.model == model &&
-      other.audioMs == audioMs &&
-      other.ms == ms &&
-      other.waitMs == waitMs &&
-      other.fellBack == fellBack &&
-      other.processor == processor &&
-      other.loadMs == loadMs &&
-      other.route == route &&
-      other.fallbackReason == fallbackReason;
-
-  @override
-  int get hashCode => Object.hash(
-    text,
-    model,
-    audioMs,
-    ms,
-    waitMs,
-    fellBack,
-    processor,
-    loadMs,
-    route,
-    fallbackReason,
-  );
-
-  @override
-  String toString() =>
-      'RoarHeard(model: $model, audioMs: $audioMs, ms: $ms, waitMs: $waitMs, '
-      'loadMs: $loadMs, processor: $processor, route: $route, '
-      'fellBack: $fellBack, fallbackReason: $fallbackReason)';
-}
-
-/// Outcome of an explicit model preload (`RoarAndroid.load`).
-@immutable
-final class RoarLoadResult {
-  /// Creates a [RoarLoadResult].
-  const RoarLoadResult({
-    required this.model,
-    required this.loadMs,
-    required this.warmUpMs,
-    required this.alreadyLoaded,
-    required this.processor,
-    required this.route,
-    required this.fellBack,
-    this.fallbackReason,
-  });
-
-  /// Requested model ID.
-  final String model;
-
-  /// Model load duration in milliseconds.
-  final int loadMs;
-
-  /// Warm-up duration in milliseconds (`0` if skipped).
-  final int warmUpMs;
-
-  /// True when the model was already loaded on a reusable route.
-  final bool alreadyLoaded;
-
-  /// Processor holding the loaded model (`"NPU"`, `"GPU"`, or `"CPU"`).
-  final String processor;
-
-  /// Detailed route holding the loaded model.
-  final String route;
-
-  /// True when an NPU route was first and the loaded model landed on GPU or CPU.
-  final bool fellBack;
-
-  /// Fallback reason (`"load"`, `"transcribe"`), or `null`.
-  final String? fallbackReason;
-
-  /// Decodes a MethodChannel map into a [RoarLoadResult].
-  factory RoarLoadResult.fromMap(Map<Object?, Object?> map) {
-    final processor = map['processor'] as String? ?? 'CPU';
-    return RoarLoadResult(
-      model: map['model'] as String? ?? '',
-      loadMs: (map['loadMs'] as num?)?.toInt() ?? 0,
-      warmUpMs: (map['warmUpMs'] as num?)?.toInt() ?? 0,
-      alreadyLoaded: map['alreadyLoaded'] as bool? ?? false,
-      processor: processor,
-      route: map['route'] as String? ?? processor,
-      fellBack: map['fellBack'] as bool? ?? false,
-      fallbackReason: map['fallbackReason'] as String?,
-    );
-  }
-
-  /// Encodes this result to a channel-compatible map.
-  Map<String, Object?> toMap() => <String, Object?>{
-    'model': model,
-    'loadMs': loadMs,
-    'warmUpMs': warmUpMs,
-    'alreadyLoaded': alreadyLoaded,
-    'processor': processor,
-    'route': route,
-    'fellBack': fellBack,
-    'fallbackReason': fallbackReason,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      other is RoarLoadResult &&
-      other.model == model &&
-      other.loadMs == loadMs &&
-      other.warmUpMs == warmUpMs &&
-      other.alreadyLoaded == alreadyLoaded &&
-      other.processor == processor &&
-      other.route == route &&
-      other.fellBack == fellBack &&
-      other.fallbackReason == fallbackReason;
-
-  @override
-  int get hashCode => Object.hash(
-    model,
-    loadMs,
-    warmUpMs,
-    alreadyLoaded,
-    processor,
-    route,
-    fellBack,
-    fallbackReason,
-  );
-
-  @override
-  String toString() =>
-      'RoarLoadResult(model: $model, loadMs: $loadMs, warmUpMs: $warmUpMs, '
-      'alreadyLoaded: $alreadyLoaded, processor: $processor, route: $route, '
-      'fellBack: $fellBack, fallbackReason: $fallbackReason)';
-}
-
 /// Live microphone level event emitted ~20 times per second during recording.
 @immutable
 final class RoarLevelEvent {
@@ -601,12 +1012,7 @@ final class RoarLevelEvent {
   String toString() => 'RoarLevelEvent(level: $level, ms: $ms)';
 }
 
-/// Live `{committed, partial}` transcript update emitted while speaking when
-/// `live: true`.
-///
-/// [committed] only ever grows during a dictation. [partial] is a guess that
-/// may change, shrink, or become empty, and brings its own leading space when
-/// one belongs between the two. [text] is `committed + partial`, joined as-is.
+/// Live `{committed, partial}` transcript update emitted while speaking when `live: true`.
 ///
 /// For privacy, [toString] intentionally omits spoken text.
 @immutable
@@ -674,9 +1080,6 @@ enum RoarAndroidGpuBackend {
   /// Vulkan GPU backend.
   vulkan('vulkan'),
 
-  /// Deprecated alias for [vulkan]; OpenCL was removed from Roar, so this runs on Vulkan.
-  opencl('opencl'),
-
   /// Disable GPU backends (CPU or NPU only).
   none('none');
 
@@ -690,8 +1093,6 @@ enum RoarAndroidGpuBackend {
 @immutable
 final class RoarAndroidCustomModel {
   /// Creates a custom model backed by a caller-owned local GGUF file.
-  ///
-  /// Roar never deletes local `path` files when unregistering or deleting.
   const RoarAndroidCustomModel.localPath({
     required this.id,
     required this.family,
@@ -745,7 +1146,7 @@ final class RoarAndroidCustomModel {
   /// Whether prompt or vocabulary hints are passed to this model.
   final bool hints;
 
-  /// Whether strict silence gating is enabled (defaults to `true` for Cohere, `false` for Whisper).
+  /// Whether strict silence gating is enabled (defaults to `true` for Cohere, `false` otherwise).
   final bool strict;
 
   /// Whether Hexagon NPU encoding may be used when supported.

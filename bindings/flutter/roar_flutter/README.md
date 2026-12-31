@@ -1,6 +1,6 @@
 # roar_flutter
 
-On-device speech-to-text plugin for Flutter: plug-and-play Android dictation over `dev.azaeldrm.roar:roar-android`, plus direct C-ABI FFI primitives re-exported from `roar_dart`.
+On-device speech-to-text plugin for Flutter implementing the shared Draft 7 engine contract over `dev.azaeldrm.roar:roar-android`, plus direct C-ABI FFI primitives re-exported from `roar_dart`.
 
 ## Quick start
 
@@ -101,10 +101,10 @@ RoarDictationController createController(String Function() getContextHints) {
   return RoarDictationController(
     model: 'whisperSmall',
     hintsBuilder: getContextHints,
-    onHeard: (heard) {
-      // Metadata only (heard.ms, heard.audioMs, heard.route); never log heard.text.
+    onResult: (result) {
+      // Metadata only (result.totalMs, result.audioMs, result.routeDetail); never log result.text.
     },
-    postProcess: (text, hints, heard) => text.replaceAll('roar flutter', 'roar_flutter'),
+    postProcess: (text, hints, result) => text.replaceAll('roar flutter', 'roar_flutter'),
   );
 }
 ```
@@ -157,7 +157,9 @@ Future<void> manageAndroidModels() async {
 }
 ```
 
-`RoarAndroid` also exposes `models()`, `registeredModels()`, `npuSupported()`, `gpuSupported()`, `vulkanSupported()`, `modelState(id)`, `allModelStates()`, `setMobileDataDownloads(allow)`, `deleteModel(id)`, `unregisterModel(id)`, `checkMicrophonePermission()`, `requestMicrophonePermission()`, `start()`, `stop()`, `cancel()`, `transcribeFile()`, `load()`, `unload()`, `onLevel`, `onTranscript`, and `onModelState`.
+`RoarAndroid` exposes the Draft 7 core contract (`isSupported(route)`, `verifyModel(path)`, `load(model:/path:, options:)`, `unload()`, `transcribe(samples, options:)`, `cancel(job:)`, `yieldHardware(timeoutMs:)`, `resumeHardware()`, `isHardwareYielded()`, `currentRoute()`, `modelInfo()`, and `hardwareEvents`) alongside model-store and dictation extras (`models()`, `registeredModels()`, `modelState(id)`, `allModelStates()`, `setMobileDataDownloads(allow)`, `deleteModel(id)`, `unregisterModel(id)`, `checkMicrophonePermission()`, `requestMicrophonePermission()`, `start()`, `stop()`, `transcribeFile()`, `onLevel`, `onTranscript`, and `onModelState`).
+
+Core engine errors use Draft 7 camel-case `ErrorKind` wire codes (`invalidUse`, `outOfMemory`, `modelInvalid`, `hardwareFailed`, `npuBusy`, `engineBusy`, `cancelled`, `timeout`, `input`, `inputTooLong`, `permission`, `internal`) with `retryable` metadata; `RoarModelStore` keeps its separate extra codes (`badModel`, `duplicateModel`, `badUrl`, `noModel`).
 
 ### Desktop model store and hints (`roar_dart`)
 
@@ -175,13 +177,14 @@ Future<String> transcribeClip(String modelPath, Float32List samples) async {
   final engine = await RoarFlutter.loadEngine(
     RoarEngineOptions(
       modelPath: modelPath,
-      backend: RoarBackend.auto,
+      route: Route.auto,
       threads: 4,
     ),
+    route: Route.auto,
   );
   try {
-    final transcript = await engine.transcribeLong(samples);
-    return transcript.text;
+    final result = await engine.transcribe(samples);
+    return result.text;
   } finally {
     await engine.dispose();
   }
@@ -194,19 +197,18 @@ Future<String> transcribeClip(String modelPath, Float32List samples) async {
 
 | Primitive | Purpose |
 |---|---|
-| `RoarFlutter.openLibrary({backend, androidLibrary, path})` | Opens the native library (on Android opens the unified `libroar.so`). |
-| `RoarFlutter.loadEngine(options, {androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
-| `library.abiVersion`, `library.models`, `library.findModel(id)` | ABI version (`2`) and catalog entries (`RoarModelInfo`: `id`, `name`, `fileName`, `size`, `sha256`, `url`, `gpu`, `hints`, `strict`, `npu`, `npuDecoder`, `gpuBackend`). |
-| `RoarEngineOptions` & `RoarBackend` | `cpu`, `gpu`, `hexagon`, `opencl` (deprecated; removed — use `vulkan`), `vulkan`, `auto`; `threads` (`1..8`; `0` is raised to `1`), `decoderBackend`, `dspLibDir`, `pipelineCacheDir`, `lowPriority`. |
-| `engine.transcribe(samples, {hints, language, cancelToken})` | Single-piece transcription (<= 30 s; audio longer than 30 s silently loses speech). `hints` are `", "`-separated with most important last. |
-| `engine.transcribeLong(samples, {strict, hints, language, cancelToken})` | Splits and transcribes audio of any length. `strict` enables stricter speech detection for models that hallucinate on silence — match the model's catalog `strict` flag. |
-| `Transcript` & `RoarTimings` | `text`, `language` (detected language, or the explicit `language` you passed when the model used it; `null` when neither), `detail`, `timings` (`melMs`, `encodeMs`, `decodeMs`, `totalMs`). |
+| `RoarFlutter.openLibrary({route, androidLibrary, path})` | Opens the native library (on Android opens the unified `libroar.so`). |
+| `RoarFlutter.loadEngine(options, {route, androidLibrary, libraryPath})` | Prepares Android DSP/Vulkan paths (on Android) and loads an async worker-isolate `RoarEngine`. |
+| `library.abiVersion`, `library.models`, `library.findModel(id)` | Draft 7 ABI version (`1`) and catalog entries (`ModelInfo`: `id`, `name`, `family`, `license`, `memoryBytes`, `fileName`, `size`, `sha256`, `url`, `gpu`, `hints`, `strict`, `npu`). |
+| `RoarOptions` & `Route` | `auto`, `npu`, `gpu`, `cpu`; `threads` (`0`: engine picks), `lowPriority`, `npuWaitMs` (`250` default), `dspLibDir`, `pipelineCacheDir`. |
+| `engine.transcribe(samples, {options})` | Transcribes audio with optional listener returning `bool` and `engine.cancel(job)`. `hints` are `", "`-separated with most important last. |
+| `TranscribeResult` | `job`, `route`, `fellBack`, `fallbackReason`, `hardwareWaitMs`, `firstOutputMs`, `totalMs`, `stopped`, `text`, `routeDetail`, `language`, `audioMs`, `melMs`, `encodeMs`, `decodeMs`. |
 | `library.split(samples, {strict})` | Offline splitter returning `RoarPieces` (`length`, `pieceAt(i)` with `.piece` and `.audio`, `dispose`). |
 | `library.createChunker([params])` | Live 50 ms chunker: `capture(pcm16)` (returns `RoarBlock` with `rms`, `level`, `muted`, `piece`), `finish(strict: ...)`, `pieceAudio(piece)`, `speechSpan`, `describe`, `dispose`. |
 | `library.mergeTexts(prev, next, {hasOverlap, hints})` & `library.threadsFor(...)` | Joins consecutive piece transcripts and picks optimal CPU thread count (2..6). |
 | `library.readWav`, `writeWavPcm16`, `wavSampleCount`, `wavSizePcm16` | 16 kHz mono WAV decode (PCM16 or float32) and PCM16 WAV encode. |
-| `RoarCancelToken` | `final token = RoarCancelToken(); token.cancel();` cancels queued or active runs without blocking the UI isolate. |
-| `RoarException` / `RoarStatus` | `ok`, `invalidArg`, `oom`, `load`, `backend`, `cancelled`, `failed`, `format`; plus `RoarCancelledException` and Android's `RoarVoiceError` / `RoarVoiceErrorCode`. |
+| `engine.cancel(job)` | Cancels `job` (or the current job when `job == 0`) without blocking the UI isolate. |
+| `RoarException` / `ErrorKind` | Draft 7 camel-case `invalidUse`, `outOfMemory`, `modelInvalid`, `hardwareFailed`, `npuBusy`, `engineBusy`, `cancelled`, `timeout`, `input`, `inputTooLong`, `permission`, `internal`; Android `RoarVoiceError` adds `retryable` and `ModelStoreErrorCode` (`badModel`, `duplicateModel`, `badUrl`, `noModel`). |
 | `library.setLogCallback((RoarLogLevel level, String line) { ... })` | Receives native status/timing log lines (pass `null` to clear); safe across Flutter hot restarts. |
 
 ```dart
@@ -225,15 +227,16 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
   final threads = lib.threadsFor(cores: 4);
 
   final engine = await RoarFlutter.loadEngine(
-    RoarEngineOptions(modelPath: modelPath, threads: threads),
+    RoarEngineOptions(modelPath: modelPath, route: Route.auto, threads: threads),
+    route: Route.auto,
   );
-  final token = RoarCancelToken();
   try {
-    final res = await engine.transcribeLong(
+    final res = await engine.transcribe(
       samples,
-      strict: info.strict,
-      hints: 'Kubernetes, PostgreSQL',
-      cancelToken: token,
+      options: TranscribeOptions(
+        strict: info.strict,
+        hints: 'Kubernetes, PostgreSQL',
+      ),
     );
     // Use res.text in UI or write to a user-chosen file (never log it).
     final _ = (res.text.length, roundTripWav.length);
@@ -251,7 +254,7 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
 - **Flutter >= 3.38.0** and **Dart >= 3.10.0** (stable Dart build hooks used by `roar_dart`).
 - **Android toolchain:** AGP 9+, Kotlin 2.4+, Java 17, `compileSdk 36`, `minSdk 31`, ABIs `arm64-v8a` and `x86_64`.
 - Resolves `dev.azaeldrm.roar:roar-android` from the unzipped Maven repository listed in your app's `android/build.gradle.kts` (see Quick start). The plugin alone also reads `ROAR_MAVEN_REPO` or `-ProarMavenRepo=<dir>`.
-- **Direct FFI on Android:** Android ships a single unified `libroar.so` supporting CPU, Vulkan GPU, and Hexagon NPU execution (with `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` extracted automatically). OpenCL was removed from Roar, so requesting `RoarBackend.opencl` via direct FFI throws `UnsupportedError` (use `RoarBackend.vulkan` instead).
+- **Direct FFI on Android:** Android ships a single unified `libroar.so` supporting CPU, Vulkan GPU, and Hexagon NPU execution (with `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` extracted automatically). Select routes via Draft 7 `Route` (`auto`, `npu`, `gpu`, `cpu`).
 
 ### Linux, Windows, and macOS
 
@@ -278,11 +281,13 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
     );
     @override Future<RoarMicrophonePermission> requestMicrophonePermission() async =>
         RoarMicrophonePermission.granted;
-    @override Future<void> start(String model, {String? hints, bool live = false}) async {}
-    @override Future<RoarHeard?> stop({String? hints}) async => const RoarHeard(
-      text: 'synthetic', model: 'whisperSmall', audioMs: 500, ms: 20, waitMs: 0, fellBack: false, processor: 'CPU',
+    @override Future<void> start(String model, {String? hints, bool live = false, String? language, RoarOptions? options}) async {}
+    @override Future<TranscribeResult?> stop({String? hints}) async => const TranscribeResult(
+      job: 1, route: Route.cpu, fellBack: false, fallbackReason: null,
+      hardwareWaitMs: 0.0, firstOutputMs: 20.0, totalMs: 20.0, stopped: false,
+      text: 'synthetic', routeDetail: 'CPU', audioMs: 500,
     );
-    @override Future<void> cancel() async {}
+    @override Future<void> cancel({int job = 0}) async {}
     @override dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
   }
 
@@ -314,7 +319,7 @@ Future<void> runPrimitivesExample(String modelPath, Uint8List wavBytes) async {
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and omit the rest while still returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 - **glibc servers:** Long-running Linux processes that reload engines repeatedly may set `MALLOC_ARENA_MAX=1` to keep glibc per-thread heap arenas flat.
 - **Standalone Dart CLI binaries:** Use `dart build cli` rather than `dart compile exe` (which does not support Dart build hooks).
-- **Privacy:** Never log spoken text or print it by default; `RoarHeard.toString()` and `Transcript.toString()` hide transcript text.
+- **Privacy:** Never log spoken text or print it by default; `TranscribeResult.toString()`, `RoarTranscriptEvent.toString()`, and `HardwareEvent` omit transcript text.
 
 ## License
 

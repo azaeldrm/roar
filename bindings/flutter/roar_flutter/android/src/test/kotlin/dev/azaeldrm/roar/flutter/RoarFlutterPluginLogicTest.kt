@@ -1,6 +1,15 @@
 package dev.azaeldrm.roar.flutter
 
+import dev.azaeldrm.roar.ErrorKind
+import dev.azaeldrm.roar.HardwareEvent
+import dev.azaeldrm.roar.HardwareEventType
+import dev.azaeldrm.roar.HardwareReason
+import dev.azaeldrm.roar.ModelInfo
+import dev.azaeldrm.roar.ModelState
+import dev.azaeldrm.roar.ModelStoreException
 import dev.azaeldrm.roar.RoarException
+import dev.azaeldrm.roar.Route
+import dev.azaeldrm.roar.TranscribeResult
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -26,7 +35,9 @@ private fun checkFalse(condition: Boolean, label: String = "") {
     }
 }
 
-private class RecordingSink : ResultSink {
+private class RecordingSink(
+    private val onReply: (() -> Unit)? = null,
+) : ResultSink {
     val successValues = ArrayList<Any?>()
     val errors = ArrayList<Triple<String, String?, Any?>>()
     var notImplementedCount = 0
@@ -36,14 +47,17 @@ private class RecordingSink : ResultSink {
 
     override fun success(value: Any?) {
         synchronized(this) { successValues.add(value) }
+        onReply?.invoke()
     }
 
     override fun error(code: String, message: String?, details: Any?) {
         synchronized(this) { errors.add(Triple(code, message, details)) }
+        onReply?.invoke()
     }
 
     override fun notImplemented() {
         synchronized(this) { notImplementedCount++ }
+        onReply?.invoke()
     }
 }
 
@@ -80,7 +94,7 @@ private fun testOnceResultAnswersExactlyOnceAcrossConcurrentCallers() {
                 if (idx % 2 == 0) {
                     once.success("ok-$idx")
                 } else {
-                    once.error("failed", "err-$idx")
+                    once.error(RoarContract.ErrorCodes.INTERNAL, "err-$idx")
                 }
                 done.countDown()
             }
@@ -114,7 +128,7 @@ private fun testPendingTrackerAnswersAllPendingOnceOnDetachAndRejectsNewCalls() 
     checkEq(listOf<Any?>("done"), s1.successValues)
     checkEq(0, s1.errors.size)
     checkEq(1, s2.errors.size)
-    checkEq(RoarContract.ErrorCodes.NO_CONTEXT, s2.errors[0].first)
+    checkEq(RoarContract.ErrorCodes.INVALID_USE, s2.errors[0].first)
 
     checkFalse(r2.success("late"))
     checkEq(1, s2.totalReplies)
@@ -122,7 +136,7 @@ private fun testPendingTrackerAnswersAllPendingOnceOnDetachAndRejectsNewCalls() 
     val r3 = tracker.track(s3)
     checkTrue(r3.isAnswered)
     checkEq(1, s3.errors.size)
-    checkEq(RoarContract.ErrorCodes.NO_CONTEXT, s3.errors[0].first)
+    checkEq(RoarContract.ErrorCodes.INVALID_USE, s3.errors[0].first)
 }
 
 private fun testPermissionAlreadyGrantedReturnsGrantedWithoutActivity() {
@@ -155,7 +169,6 @@ private fun testPermissionGrantedDeniedAndPermanentlyDenied() {
     val host = FakePermissionHost(rationale = true)
     coordinator.attachHost(host)
 
-    // First denial: rationale == true -> denied.
     val deniedSink = RecordingSink()
     coordinator.request(tracker.track(deniedSink))
     checkEq(listOf(coordinator.requestCode), host.requestedCodes)
@@ -168,7 +181,6 @@ private fun testPermissionGrantedDeniedAndPermanentlyDenied() {
     )
     checkEq(listOf<Any?>(RoarContract.PermissionStatus.DENIED), deniedSink.successValues)
 
-    // Second denial: rationale == false -> permanentlyDenied.
     host.rationale = false
     val permDeniedSink = RecordingSink()
     coordinator.request(tracker.track(permDeniedSink))
@@ -184,7 +196,6 @@ private fun testPermissionGrantedDeniedAndPermanentlyDenied() {
         permDeniedSink.successValues,
     )
 
-    // Cancelled / empty grantResults -> denied (not permanentlyDenied).
     val cancelledSink = RecordingSink()
     coordinator.request(tracker.track(cancelledSink))
     checkTrue(
@@ -196,7 +207,6 @@ private fun testPermissionGrantedDeniedAndPermanentlyDenied() {
     )
     checkEq(listOf<Any?>(RoarContract.PermissionStatus.DENIED), cancelledSink.successValues)
 
-    // Grant -> granted.
     val grantedSink = RecordingSink()
     coordinator.request(tracker.track(grantedSink))
     granted = true
@@ -223,7 +233,6 @@ private fun testPermissionSurvivesActivityRecreationAndCoalescesConcurrentReques
     coordinator.request(tracker.track(sink2))
     checkEq(1, oldHost.requestedCodes.size, "single OS dialog")
 
-    // Activity recreated for config changes: pending requests stay alive.
     coordinator.detachHostForConfigChanges()
     checkEq(0, sink1.totalReplies)
     checkEq(0, sink2.totalReplies)
@@ -231,7 +240,6 @@ private fun testPermissionSurvivesActivityRecreationAndCoalescesConcurrentReques
     coordinator.reattachHostForConfigChanges(newHost)
     checkEq(0, sink1.totalReplies)
 
-    // Unrelated request code ignored.
     checkFalse(
         coordinator.onRequestPermissionsResult(
             coordinator.requestCode + 1,
@@ -241,7 +249,6 @@ private fun testPermissionSurvivesActivityRecreationAndCoalescesConcurrentReques
     )
     checkEq(0, sink1.totalReplies)
 
-    // Result arrives on recreated Activity (rationale == false -> permanentlyDenied).
     checkTrue(
         coordinator.onRequestPermissionsResult(
             coordinator.requestCode,
@@ -286,7 +293,7 @@ private fun testEngineDetachAnswersPendingPermissionExactlyOnce() {
 
     checkEq(1, sink.totalReplies)
     checkEq(1, sink.errors.size)
-    checkEq(RoarContract.ErrorCodes.NO_CONTEXT, sink.errors[0].first)
+    checkEq(RoarContract.ErrorCodes.INVALID_USE, sink.errors[0].first)
 }
 
 private fun testCustomModelParserValidatesFields() {
@@ -326,7 +333,7 @@ private fun testCustomModelParserValidatesFields() {
     var threwMissingId = false
     try {
         CustomModelParser.fromMap(mapOf("family" to "whisper"))
-    } catch (e: RoarException) {
+    } catch (e: ModelStoreException) {
         threwMissingId = e.code == RoarContract.ErrorCodes.BAD_MODEL
     }
     checkTrue(threwMissingId, "missing id throws badModel")
@@ -336,80 +343,231 @@ private fun testCustomModelParserValidatesFields() {
         CustomModelParser.fromMap(
             mapOf("id" to "bad-size", "family" to "whisper", "size" to -5),
         )
-    } catch (e: RoarException) {
+    } catch (e: ModelStoreException) {
         threwBadSize = e.code == RoarContract.ErrorCodes.BAD_MODEL
     }
     checkTrue(threwBadSize, "non-positive size throws badModel")
 }
 
-private fun testOrderedDictationExecutorPreservesCallOrderWithoutBlockingCancel() {
+private fun testDraft7ErrorMappingAndRetryableFlag() {
+    for (kind in ErrorKind.entries) {
+        val ex = RoarException.of(kind, "detail-${kind.name}")
+        val payload = RoarContract.mapError(ex)
+        checkEq(kind.camelCase, payload.code, "code for $kind")
+        checkEq("detail-${kind.name}", payload.message, "message for $kind")
+        val expectedRetryable = kind == ErrorKind.NPU_BUSY || kind == ErrorKind.ENGINE_BUSY
+        checkEq(mapOf("retryable" to expectedRetryable), payload.details, "retryable for $kind")
+    }
+
+    val emptyDetail = RoarContract.mapError(RoarException(ErrorKind.NPU_BUSY, retryable = true))
+    checkEq("npuBusy", emptyDetail.code)
+    checkEq("NPU_BUSY", emptyDetail.message)
+    checkEq(mapOf("retryable" to true), emptyDetail.details)
+
+    val storeErr = RoarContract.mapModelStoreError(ModelStoreException("badUrl", "bad https url"))
+    checkEq("badUrl", storeErr.code)
+    checkEq("bad https url", storeErr.message)
+    checkEq(null, storeErr.details)
+}
+
+private fun testHardwareEventAndResultAndModelInfoEncoding() {
+    checkEq(Route.AUTO, RoarContract.parseRoute(null))
+    checkEq(Route.NPU, RoarContract.parseRoute("npu"))
+    checkEq(Route.GPU, RoarContract.parseRoute("GPU"))
+    checkEq(Route.CPU, RoarContract.parseRoute("cpu"))
+
+    var threwBadRoute = false
+    try {
+        RoarContract.parseRoute("OPENCL")
+    } catch (e: RoarException) {
+        threwBadRoute = e.kind == ErrorKind.INVALID_USE
+    }
+    checkTrue(threwBadRoute, "invalid route throws INVALID_USE")
+
+    val hw = RoarContract.encodeHardwareEvent(
+        HardwareEvent(
+            type = HardwareEventType.FELL_BACK,
+            route = Route.GPU,
+            reason = HardwareReason.NPU_BUSY,
+            waitedMs = 251.5,
+            job = 42L,
+        ),
+    )
+    checkEq(
+        mapOf(
+            "type" to "fellBack",
+            "route" to "GPU",
+            "reason" to "npuBusy",
+            "waitedMs" to 251.5,
+            "job" to 42L,
+        ),
+        hw,
+    )
+
+    val hwNullReason = RoarContract.encodeHardwareEvent(
+        HardwareEvent(
+            type = HardwareEventType.RETURNED,
+            route = Route.NPU,
+            reason = null,
+            waitedMs = 0.0,
+            job = 42L,
+        ),
+    )
+    checkEq("returned", hwNullReason["type"])
+    checkEq(null, hwNullReason["reason"])
+
+    val res = RoarContract.encodeTranscribeResult(
+        TranscribeResult(
+            job = 7L,
+            route = Route.NPU,
+            fellBack = false,
+            fallbackReason = null,
+            hardwareWaitMs = 1.2,
+            firstOutputMs = 120.5,
+            totalMs = 240.0,
+            stopped = true,
+            text = "hello",
+            routeDetail = "NPU+Vulkan",
+            language = "en",
+            audioMs = 1500L,
+            melMs = 10.0,
+            encodeMs = 100.0,
+            decodeMs = 130.0,
+        ),
+    )
+    checkEq(7L, res["job"])
+    checkEq("NPU", res["route"])
+    checkEq(false, res["fellBack"])
+    checkEq(null, res["fallbackReason"])
+    checkEq(1.2, res["hardwareWaitMs"])
+    checkEq(120.5, res["firstOutputMs"])
+    checkEq(240.0, res["totalMs"])
+    checkEq(true, res["stopped"])
+    checkEq("hello", res["text"])
+    checkEq("NPU+Vulkan", res["routeDetail"])
+    checkEq("en", res["language"])
+    checkEq(1500L, res["audioMs"])
+
+    val info = RoarContract.encodeModelInfo(
+        ModelInfo(
+            id = "whisperSmall",
+            name = "Whisper Small",
+            family = "whisper",
+            license = "MIT",
+            memoryBytes = 512_000_000L,
+        ),
+    )
+    checkEq("whisperSmall", info["id"])
+    checkEq("Whisper Small", info["name"])
+    checkEq("whisper", info["family"])
+    checkEq("MIT", info["license"])
+    checkEq(512_000_000L, info["memoryBytes"])
+
+    val state = RoarContract.encodeModelState(
+        ModelState(
+            model = "whisperSmall",
+            status = "ready",
+            percent = 100,
+            problem = null,
+            bytes = 1234L,
+            size = 1234L,
+        ),
+    )
+    checkEq("ready", state["status"])
+    checkEq(100, state["percent"])
+}
+
+private fun testOptionAndSamplesParsing() {
+    val roarOpts = RoarContract.parseRoarOptions(
+        mapOf(
+            "route" to "NPU",
+            "threads" to 4,
+            "lowPriority" to false,
+            "npuWaitMs" to 500,
+            "strict" to true,
+        ),
+    )
+    checkEq(Route.NPU, roarOpts.route)
+    checkEq(4, roarOpts.threads)
+    checkFalse(roarOpts.lowPriority)
+    checkEq(500, roarOpts.npuWaitMs)
+    checkEq(true, roarOpts.strict)
+
+    val txOpts = RoarContract.parseTranscribeOptions(
+        mapOf("job" to 9L, "hints" to "Roar", "language" to "en", "strict" to false),
+        defaultJob = { 99L },
+    )
+    checkEq(9L, txOpts.job)
+    checkEq("Roar", txOpts.hints)
+    checkEq("en", txOpts.language)
+    checkEq(false, txOpts.strict)
+
+    val txDefaults = RoarContract.parseTranscribeOptions(null, defaultJob = { 99L })
+    checkEq(99L, txDefaults.job)
+
+    val fromFloat = RoarContract.parseSamples(floatArrayOf(0.5f, -0.5f))
+    checkEq(2, fromFloat.size)
+    checkEq(0.5f, fromFloat[0])
+
+    val fromDouble = RoarContract.parseSamples(doubleArrayOf(0.25, -0.25))
+    checkEq(2, fromDouble.size)
+    checkEq(0.25f, fromDouble[0])
+
+    val fromList = RoarContract.parseSamples(listOf(0.1, 0.2))
+    checkEq(2, fromList.size)
+}
+
+private fun testOrderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors() {
     val tracker = PendingResultTracker(postMain = { it() })
     val dictation = OrderedDictationExecutor()
     try {
         val events = java.util.Collections.synchronizedList(ArrayList<String>())
         val startEntered = CountDownLatch(1)
         val releaseStart = CountDownLatch(1)
-        val allDone = CountDownLatch(4)
+        val allDone = CountDownLatch(3)
 
-        val startSink = RecordingSink()
-        val cancelSink = RecordingSink()
-        val stopSink = RecordingSink()
-        val secondStartSink = RecordingSink()
+        val startSink = RecordingSink { allDone.countDown() }
+        val failSink = RecordingSink { allDone.countDown() }
+        val secondStartSink = RecordingSink { allDone.countDown() }
 
-        // 1. Slow start() blocks on releaseStart.
         dictation.execute(tracker.track(startSink)) {
             events.add("start1:begin")
             startEntered.countDown()
             checkTrue(releaseStart.await(5, TimeUnit.SECONDS), "releaseStart")
             events.add("start1:end")
             startSink.success(null)
-            allDone.countDown()
         }
 
         checkTrue(startEntered.await(5, TimeUnit.SECONDS), "start1 entered")
 
-        // 2. cancel() queued immediately after start1 must NOT overtake start1.
-        dictation.execute(tracker.track(cancelSink)) {
-            events.add("cancel1")
-            cancelSink.success(null)
-            allDone.countDown()
+        dictation.execute(tracker.track(failSink)) {
+            events.add("fail")
+            throw RoarException.of(ErrorKind.ENGINE_BUSY, "already running")
         }
 
-        // 3. stop() only registers an async callback and returns immediately without blocking later ops.
-        val pendingCallback = AtomicInteger(0)
-        dictation.execute(tracker.track(stopSink)) {
-            events.add("stop1:queued")
-            pendingCallback.incrementAndGet()
-            // Do not settle stopSink here (simulating Roar.stop queuing onto StopQueue).
-            allDone.countDown()
-        }
-
-        // 4. Subsequent command runs right after stop1:queued even while stop1's callback is still pending.
         dictation.execute(tracker.track(secondStartSink)) {
             events.add("start2")
             secondStartSink.success(null)
-            allDone.countDown()
         }
 
-        // While start1 is still blocked, nothing after it has run.
         checkEq(listOf("start1:begin"), events.toList())
 
         releaseStart.countDown()
         checkTrue(allDone.await(5, TimeUnit.SECONDS), "all ordered ops completed")
-        checkEq(
-            listOf("start1:begin", "start1:end", "cancel1", "stop1:queued", "start2"),
-            events.toList(),
-        )
-        checkEq(1, pendingCallback.get())
 
-        // Shutting down rejects subsequent commands with noContext.
+        checkEq(listOf("start1:begin", "start1:end", "fail", "start2"), events.toList())
+        checkEq(1, failSink.errors.size)
+        checkEq(RoarContract.ErrorCodes.ENGINE_BUSY, failSink.errors[0].first)
+        checkEq("already running", failSink.errors[0].second)
+        checkEq(mapOf("retryable" to true), failSink.errors[0].third)
+
         dictation.shutdown()
         val afterShutdown = RecordingSink()
         dictation.execute(tracker.track(afterShutdown)) {
             events.add("shouldNotRun")
         }
         checkEq(1, afterShutdown.errors.size)
-        checkEq(RoarContract.ErrorCodes.NO_CONTEXT, afterShutdown.errors[0].first)
+        checkEq(RoarContract.ErrorCodes.INVALID_USE, afterShutdown.errors[0].first)
     } finally {
         dictation.shutdown()
     }
@@ -426,7 +584,10 @@ fun main() {
         "permanentActivityDetachAnswersPendingWithNoActivity" to ::testPermanentActivityDetachAnswersPendingWithNoActivity,
         "engineDetachAnswersPendingPermissionExactlyOnce" to ::testEngineDetachAnswersPendingPermissionExactlyOnce,
         "customModelParserValidatesFields" to ::testCustomModelParserValidatesFields,
-        "orderedDictationExecutorPreservesCallOrderWithoutBlockingCancel" to ::testOrderedDictationExecutorPreservesCallOrderWithoutBlockingCancel,
+        "draft7ErrorMappingAndRetryableFlag" to ::testDraft7ErrorMappingAndRetryableFlag,
+        "hardwareEventAndResultAndModelInfoEncoding" to ::testHardwareEventAndResultAndModelInfoEncoding,
+        "optionAndSamplesParsing" to ::testOptionAndSamplesParsing,
+        "orderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors" to ::testOrderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors,
     )
     for ((name, fn) in tests) {
         fn()
