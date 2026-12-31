@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use roar::engine::{
-    engine_load_with_factory, engine_load_with_factory_and_cooldown, roar_cancel,
+    engine_load_with_factory, engine_load_with_factory_and_cooldown,
+    engine_load_with_factory_full, roar_cancel,
     roar_active_route, roar_hardware_listener_set, roar_is_hardware_yielded, roar_load,
     roar_options_init, roar_resume, roar_result_free, roar_result_init, roar_transcribe,
     roar_transcribe_params_init, roar_unload, roar_verify_model, roar_yield, ModelFactory,
@@ -104,6 +105,7 @@ enum TakeOutcome {
     AllFreeBusy,
     HmxLockFailed,
     PowerVoteFailed,
+    HardwareFailed,
     Hung(Duration),
 }
 
@@ -120,6 +122,8 @@ struct SimNpuState {
     cpu_runs: AtomicUsize,
     piece_delay_ms: AtomicUsize,
     busy_at_load: AtomicBool,
+    npu_unavailable: AtomicBool,
+    gpu_unavailable: AtomicBool,
     watchdog: Duration,
     piece_started_tx: Mutex<Option<mpsc::Sender<()>>>,
     piece_gate_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -149,6 +153,8 @@ impl SimNpuState {
             cpu_runs: AtomicUsize::new(0),
             piece_delay_ms: AtomicUsize::new(0),
             busy_at_load: AtomicBool::new(false),
+            npu_unavailable: AtomicBool::new(false),
+            gpu_unavailable: AtomicBool::new(false),
             watchdog: Duration::from_millis(80),
             piece_started_tx: Mutex::new(None),
             piece_gate_rx: Mutex::new(None),
@@ -285,6 +291,13 @@ impl SpeechModel for SimModel {
                             token_ids: Vec::new(),
                         });
                     }
+                    TakeOutcome::HardwareFailed => {
+                        if let Some(ls) = opts.lease_stats.as_deref_mut() {
+                            ls.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                            ls.npu_dropped = true;
+                        }
+                        return Err(RoarError::hardware_failed("simulated NPU fatal failure"));
+                    }
                     TakeOutcome::Hung(dur) => {
                         let (tx, rx) = mpsc::channel();
                         thread::spawn(move || {
@@ -385,9 +398,15 @@ impl ModelFactory for SimFactory {
                 if self.state.busy_at_load.swap(false, Ordering::AcqRel) {
                     return Err(RoarError::npu_busy("simulated NPU busy at load"));
                 }
+                if self.state.npu_unavailable.load(Ordering::Acquire) {
+                    return Err(RoarError::not_supported("simulated NPU unavailable"));
+                }
             }
             Route::Gpu => {
                 self.state.gpu_loads.fetch_add(1, Ordering::AcqRel);
+                if self.state.gpu_unavailable.load(Ordering::Acquire) {
+                    return Err(RoarError::not_supported("simulated GPU unavailable"));
+                }
             }
             Route::Cpu => {
                 self.state.cpu_loads.fetch_add(1, Ordering::AcqRel);
@@ -1951,4 +1970,521 @@ fn rule7_cost_based_npu_return_s24_scenarios() {
         !est_fast.should_return,
         "Fast model 1-piece should stay (est={est_fast:?})"
     );
+}
+
+#[test]
+fn draft14_skip_routes_auto_skip_gpu_busy_returns_next_and_midjob() {
+    let skip_gpu = 1 << ROAR_ROUTE_GPU;
+
+    // 1a. Short job: busy NPU -> straight to CPU (FELL_BACK(CPU)), GPU loads == 0, next job returns to NPU.
+    let state = SimNpuState::new();
+    state.push_outcomes([
+        TakeOutcome::PartialLowVtcm,
+        TakeOutcome::PartialLowVtcm,
+        TakeOutcome::PartialLowVtcm,
+        TakeOutcome::PartialLowVtcm,
+    ]);
+    let eng = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state),
+            }),
+            Path::new("/tmp/sim-skip-gpu.gguf"),
+            Route::Auto,
+            2,
+            25,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_gpu,
+        )
+        .expect("load sim engine with skip_gpu"),
+    );
+    let rec = EventRecorder::new();
+    rec.install(eng);
+
+    let (st1, mut res1) = run_clip(eng, &speech(1600));
+    assert_eq!(st1, ROAR_OK);
+    assert_eq!(res1.route, ROAR_ROUTE_CPU);
+    assert_eq!(res1.fell_back, 1);
+    assert_eq!(res1.fallback_reason, ROAR_REASON_NPU_BUSY);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state.cpu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state.peak_live_models.load(Ordering::Acquire), 1);
+
+    state.outcomes.lock().unwrap().clear();
+    let (st2, mut res2) = run_clip(eng, &speech(1600));
+    assert_eq!(st2, ROAR_OK);
+    assert_eq!(res2.route, ROAR_ROUTE_NPU);
+    assert_eq!(res2.fell_back, 0);
+    assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+
+    let evs = rec.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_RETURNED),
+        Duration::from_millis(300),
+    );
+    let fb = evs.iter().find(|e| e.event_type == ROAR_EVENT_FELL_BACK).unwrap();
+    assert_eq!(fb.route, ROAR_ROUTE_CPU);
+    assert_eq!(fb.reason, ROAR_REASON_NPU_BUSY);
+    let ret = evs.iter().find(|e| e.event_type == ROAR_EVENT_RETURNED).unwrap();
+    assert_eq!(ret.route, ROAR_ROUTE_NPU);
+    assert_eq!(ret.reason, ROAR_REASON_NONE);
+    unsafe {
+        roar_result_free(&mut res1);
+        roar_result_free(&mut res2);
+        roar_unload(eng);
+    }
+
+    // 1b. Long multi-piece job: busy NPU -> straight to CPU, then mid-job RETURNED(NPU) after cooldown;
+    //     GPU loads == 0 throughout.
+    let mut long_pcm = speech(75 * 16000);
+    for s in &mut long_pcm[20 * 16000..20 * 16000 + 9600] {
+        *s = 0.0;
+    }
+    for s in &mut long_pcm[45 * 16000..45 * 16000 + 9600] {
+        *s = 0.0;
+    }
+    let state_l = SimNpuState::new();
+    state_l.load_delay_ms.store(5, Ordering::Release);
+    state_l.gpu_piece_encode_ms.store(3000, Ordering::Release);
+    for _ in 0..10 {
+        state_l.push_outcomes([TakeOutcome::PartialLowVtcm]);
+    }
+    state_l.piece_texts.lock().unwrap().extend([
+        "one".to_string(),
+        "two".to_string(),
+        "three".to_string(),
+    ]);
+    let eng_l = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_l),
+            }),
+            Path::new("/tmp/sim-skip-gpu-long.gguf"),
+            Route::Auto,
+            2,
+            20,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_gpu,
+        )
+        .expect("load sim engine long skip_gpu"),
+    );
+    let rec_l = EventRecorder::new();
+    rec_l.install(eng_l);
+
+    struct ClearCtx {
+        state: Arc<SimNpuState>,
+        calls: AtomicUsize,
+    }
+    unsafe extern "C" fn clear_after_first(
+        _committed: *const c_char,
+        _partial: *const c_char,
+        user: *mut c_void,
+    ) -> i32 {
+        let ctx = unsafe { &*(user as *const ClearCtx) };
+        if ctx.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            thread::sleep(Duration::from_millis(35));
+            ctx.state.outcomes.lock().unwrap().clear();
+        }
+        1
+    }
+    let clear_ctx = Arc::new(ClearCtx {
+        state: Arc::clone(&state_l),
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut tp = RoarTranscribeParams::default();
+    let mut res_l = RoarResult::default();
+    let st_l = unsafe {
+        roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+        roar_result_init(&mut res_l, size_of::<RoarResult>());
+        tp.samples = long_pcm.as_ptr();
+        tp.sample_count = long_pcm.len();
+        tp.listener = Some(clear_after_first);
+        tp.listener_user = Arc::as_ptr(&clear_ctx) as *mut c_void;
+        roar_transcribe(eng_l, &tp, &mut res_l)
+    };
+    assert_eq!(st_l, ROAR_OK);
+    assert_eq!(cstr_owned(res_l.text), "one two three");
+    assert_eq!(res_l.fell_back, 1);
+    assert_eq!(res_l.fallback_reason, ROAR_REASON_NPU_BUSY);
+    assert_eq!(res_l.route, ROAR_ROUTE_NPU);
+    assert_eq!(state_l.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_l.cpu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state_l.npu_runs.load(Ordering::Acquire), 2);
+    assert_eq!(state_l.probe_calls.load(Ordering::Acquire), 1);
+    let evs_l = rec_l.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_RETURNED),
+        Duration::from_millis(300),
+    );
+    let types_l: Vec<i32> = evs_l.iter().map(|e| e.event_type).collect();
+    assert_eq!(
+        types_l,
+        vec![ROAR_EVENT_WAITING, ROAR_EVENT_FELL_BACK, ROAR_EVENT_RETURNED]
+    );
+    assert_eq!(evs_l[1].route, ROAR_ROUTE_CPU);
+    assert_eq!(evs_l[2].route, ROAR_ROUTE_NPU);
+    unsafe {
+        roar_result_free(&mut res_l);
+        roar_unload(eng_l);
+    }
+}
+
+#[test]
+fn draft14_skip_routes_auto_skip_gpu_npu_dropped_goes_to_cpu() {
+    let skip_gpu = 1 << ROAR_ROUTE_GPU;
+    let state = SimNpuState::new();
+    state.push_outcomes([TakeOutcome::HardwareFailed]);
+    let eng = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state),
+            }),
+            Path::new("/tmp/sim-skip-gpu-drop.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_gpu,
+        )
+        .expect("load sim engine"),
+    );
+    let rec = EventRecorder::new();
+    rec.install(eng);
+
+    let (st, mut res) = run_clip(eng, &speech(1600));
+    assert_eq!(st, ROAR_OK);
+    assert_eq!(res.route, ROAR_ROUTE_CPU);
+    assert_eq!(res.fell_back, 1);
+    assert_eq!(res.fallback_reason, ROAR_REASON_NPU_FAILED);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_CPU);
+    assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state.cpu_loads.load(Ordering::Acquire), 1);
+
+    let evs = rec.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
+        Duration::from_millis(300),
+    );
+    let dropped = evs.iter().find(|e| e.event_type == ROAR_EVENT_NPU_DROPPED).unwrap();
+    assert_eq!(dropped.route, ROAR_ROUTE_CPU);
+    assert_eq!(dropped.reason, ROAR_REASON_NPU_FAILED);
+    unsafe {
+        roar_result_free(&mut res);
+        roar_unload(eng);
+    }
+}
+
+#[test]
+fn draft14_skip_routes_auto_skip_gpu_and_cpu_busy_and_dropped() {
+    let skip_gpu_cpu = (1 << ROAR_ROUTE_GPU) | (1 << ROAR_ROUTE_CPU);
+
+    // Busy NPU fails with ROAR_ERR_NPU_BUSY (no fallback).
+    let state_b = SimNpuState::new();
+    for _ in 0..10 {
+        state_b.push_outcomes([TakeOutcome::PartialLowVtcm]);
+    }
+    let eng_b = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_b),
+            }),
+            Path::new("/tmp/sim-skip-gc-busy.gguf"),
+            Route::Auto,
+            2,
+            20,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_gpu_cpu,
+        )
+        .expect("load sim engine"),
+    );
+    let (stb, mut resb) = run_clip(eng_b, &speech(1600));
+    assert_eq!(stb, ROAR_ERR_NPU_BUSY);
+    assert_eq!(state_b.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_b.cpu_loads.load(Ordering::Acquire), 0);
+    // Model was NOT dropped on busy; next job runs on NPU.
+    state_b.outcomes.lock().unwrap().clear();
+    let (stb2, mut resb2) = run_clip(eng_b, &speech(1600));
+    assert_eq!(stb2, ROAR_OK);
+    assert_eq!(resb2.route, ROAR_ROUTE_NPU);
+    assert_eq!(state_b.npu_loads.load(Ordering::Acquire), 1);
+    unsafe {
+        roar_result_free(&mut resb);
+        roar_result_free(&mut resb2);
+        roar_unload(eng_b);
+    }
+
+    // NPU_DROPPED emits NPU_DROPPED(NPU) and fails with ROAR_ERR_HARDWARE_FAILED;
+    // subsequent job also fails fast with ROAR_ERR_HARDWARE_FAILED.
+    let state_d = SimNpuState::new();
+    state_d.push_outcomes([TakeOutcome::HardwareFailed]);
+    let eng_d = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_d),
+            }),
+            Path::new("/tmp/sim-skip-gc-drop.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_gpu_cpu,
+        )
+        .expect("load sim engine"),
+    );
+    let rec_d = EventRecorder::new();
+    rec_d.install(eng_d);
+
+    let (std1, mut resd1) = run_clip(eng_d, &speech(1600));
+    assert_eq!(std1, ROAR_ERR_HARDWARE_FAILED);
+    assert_eq!(state_d.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_d.cpu_loads.load(Ordering::Acquire), 0);
+    let evs_d = rec_d.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
+        Duration::from_millis(300),
+    );
+    let dp = evs_d.iter().find(|e| e.event_type == ROAR_EVENT_NPU_DROPPED).unwrap();
+    assert_eq!(dp.route, ROAR_ROUTE_NPU);
+    assert_eq!(dp.reason, ROAR_REASON_NPU_FAILED);
+
+    let (std2, mut resd2) = run_clip(eng_d, &speech(1600));
+    assert_eq!(std2, ROAR_ERR_HARDWARE_FAILED);
+    assert_eq!(state_d.npu_runs.load(Ordering::Acquire), 0);
+    assert_eq!(state_d.gpu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_d.cpu_loads.load(Ordering::Acquire), 0);
+    unsafe {
+        roar_result_free(&mut resd1);
+        roar_result_free(&mut resd2);
+        roar_unload(eng_d);
+    }
+}
+
+#[test]
+fn draft14_skip_routes_auto_skip_npu_loads_gpu_or_cpu_no_probe() {
+    let skip_npu = 1 << ROAR_ROUTE_NPU;
+
+    // GPU available -> loads GPU, zero NPU loads and zero probe_calls.
+    let state_g = SimNpuState::new();
+    let eng_g = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_g),
+            }),
+            Path::new("/tmp/sim-skip-npu-gpu.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_npu,
+        )
+        .expect("load sim engine"),
+    );
+    assert_eq!(unsafe { roar_active_route(eng_g) }, ROAR_ROUTE_GPU);
+    let (stg, mut resg) = run_clip(eng_g, &speech(1600));
+    assert_eq!(stg, ROAR_OK);
+    assert_eq!(resg.route, ROAR_ROUTE_GPU);
+    assert_eq!(resg.fell_back, 0);
+    assert_eq!(state_g.npu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_g.probe_calls.load(Ordering::Acquire), 0);
+    assert_eq!(state_g.gpu_loads.load(Ordering::Acquire), 1);
+    unsafe {
+        roar_result_free(&mut resg);
+        roar_unload(eng_g);
+    }
+
+    // GPU unavailable -> loads CPU, zero NPU loads and zero probe_calls.
+    let state_c = SimNpuState::new();
+    state_c.gpu_unavailable.store(true, Ordering::Release);
+    let eng_c = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_c),
+            }),
+            Path::new("/tmp/sim-skip-npu-cpu.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            skip_npu,
+        )
+        .expect("load sim engine"),
+    );
+    assert_eq!(unsafe { roar_active_route(eng_c) }, ROAR_ROUTE_CPU);
+    let (stc, mut resc) = run_clip(eng_c, &speech(1600));
+    assert_eq!(stc, ROAR_OK);
+    assert_eq!(resc.route, ROAR_ROUTE_CPU);
+    assert_eq!(resc.fell_back, 0);
+    assert_eq!(state_c.npu_loads.load(Ordering::Acquire), 0);
+    assert_eq!(state_c.probe_calls.load(Ordering::Acquire), 0);
+    assert_eq!(state_c.gpu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state_c.cpu_loads.load(Ordering::Acquire), 1);
+    unsafe {
+        roar_result_free(&mut resc);
+        roar_unload(eng_c);
+    }
+}
+
+#[test]
+fn draft14_skip_routes_fixed_npu_ignores_skip_routes() {
+    for &mask in &[1 << ROAR_ROUTE_GPU, 1 << ROAR_ROUTE_NPU] {
+        let state = SimNpuState::new();
+        for _ in 0..10 {
+            state.push_outcomes([TakeOutcome::PartialLowVtcm]);
+        }
+        let eng = Box::into_raw(
+            engine_load_with_factory_full(
+                Arc::new(SimFactory {
+                    state: Arc::clone(&state),
+                }),
+                Path::new("/tmp/sim-fixed-npu-skip.gguf"),
+                Route::Npu,
+                2,
+                20,
+                Duration::from_millis(20),
+                -1,
+                None,
+                mask,
+            )
+            .expect("fixed NPU must ignore skip_routes"),
+        );
+        assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
+        let (st1, mut res1) = run_clip(eng, &speech(1600));
+        assert_eq!(st1, ROAR_ERR_NPU_BUSY);
+        assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+        assert_eq!(state.cpu_loads.load(Ordering::Acquire), 0);
+
+        state.outcomes.lock().unwrap().clear();
+        let (st2, mut res2) = run_clip(eng, &speech(1600));
+        assert_eq!(st2, ROAR_OK);
+        assert_eq!(res2.route, ROAR_ROUTE_NPU);
+        assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+        assert_eq!(state.cpu_loads.load(Ordering::Acquire), 0);
+        unsafe {
+            roar_result_free(&mut res1);
+            roar_result_free(&mut res2);
+            roar_unload(eng);
+        }
+    }
+}
+
+#[test]
+fn draft14_skip_routes_validation_rejects_invalid_masks() {
+    let invalid_cases = [
+        (Route::Auto, 1 << ROAR_ROUTE_AUTO),
+        (Route::Auto, 1 << 4),
+        (Route::Auto, -1),
+        (
+            Route::Auto,
+            (1 << ROAR_ROUTE_NPU) | (1 << ROAR_ROUTE_GPU) | (1 << ROAR_ROUTE_CPU),
+        ),
+        (Route::Npu, 1 << ROAR_ROUTE_AUTO),
+        (Route::Npu, 1 << 4),
+        (Route::Npu, -1),
+    ];
+    for (route, mask) in invalid_cases {
+        let state = SimNpuState::new();
+        let err = engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state),
+            }),
+            Path::new("/tmp/sim-invalid-skip.gguf"),
+            route,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            mask,
+        )
+        .err()
+        .expect("invalid skip_routes must fail at load");
+        assert_eq!(err.detail, DetailCode::InvalidUse, "route={route:?} mask=0x{mask:x}");
+        assert_eq!(state.npu_loads.load(Ordering::Acquire), 0);
+        assert_eq!(state.gpu_loads.load(Ordering::Acquire), 0);
+        assert_eq!(state.cpu_loads.load(Ordering::Acquire), 0);
+    }
+
+    // Also verify C ABI roar_load rejects invalid skip_routes with ROAR_ERR_INVALID_USE.
+    unsafe {
+        let path = std::ffi::CString::new("/tmp/nonexistent.gguf").unwrap();
+        let mut opts = RoarOptions::default();
+        roar_options_init(&mut opts, size_of::<RoarOptions>());
+        assert_eq!(opts.skip_routes, 0);
+        opts.model_path = path.as_ptr();
+        opts.route = ROAR_ROUTE_AUTO;
+        opts.skip_routes = ROAR_SKIP_ROUTES_VALID_MASK;
+        let mut out_eng: *mut RoarEngine = ptr::null_mut();
+        assert_eq!(roar_load(&opts, &mut out_eng), ROAR_ERR_INVALID_USE);
+        assert!(out_eng.is_null());
+    }
+}
+
+#[test]
+fn draft14_skip_routes_default_zero_preserves_npu_gpu_cpu_order() {
+    // When NPU is unavailable and skip_routes == 0, AUTO tries NPU -> GPU first.
+    let state_g = SimNpuState::new();
+    state_g.npu_unavailable.store(true, Ordering::Release);
+    let eng_g = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_g),
+            }),
+            Path::new("/tmp/sim-default-gpu.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            0,
+        )
+        .expect("load sim engine"),
+    );
+    assert_eq!(unsafe { roar_active_route(eng_g) }, ROAR_ROUTE_GPU);
+    assert_eq!(state_g.npu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state_g.gpu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state_g.cpu_loads.load(Ordering::Acquire), 0);
+    unsafe {
+        roar_unload(eng_g);
+    }
+
+    // When both NPU and GPU are unavailable and skip_routes == 0, AUTO tries NPU -> GPU -> CPU.
+    let state_c = SimNpuState::new();
+    state_c.npu_unavailable.store(true, Ordering::Release);
+    state_c.gpu_unavailable.store(true, Ordering::Release);
+    let eng_c = Box::into_raw(
+        engine_load_with_factory_full(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_c),
+            }),
+            Path::new("/tmp/sim-default-cpu.gguf"),
+            Route::Auto,
+            2,
+            100,
+            Duration::from_millis(20),
+            -1,
+            None,
+            0,
+        )
+        .expect("load sim engine"),
+    );
+    assert_eq!(unsafe { roar_active_route(eng_c) }, ROAR_ROUTE_CPU);
+    assert_eq!(state_c.npu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state_c.gpu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state_c.cpu_loads.load(Ordering::Acquire), 1);
+    unsafe {
+        roar_unload(eng_c);
+    }
 }

@@ -41,6 +41,13 @@ pub const ROAR_ROUTE_NPU: roar_route = 1;
 pub const ROAR_ROUTE_GPU: roar_route = 2;
 pub const ROAR_ROUTE_CPU: roar_route = 3;
 
+/// Bitmask flags for `roar_options.skip_routes` (`1 << roar_route`).
+pub const ROAR_SKIP_ROUTE_NPU: i32 = 1 << ROAR_ROUTE_NPU;
+pub const ROAR_SKIP_ROUTE_GPU: i32 = 1 << ROAR_ROUTE_GPU;
+pub const ROAR_SKIP_ROUTE_CPU: i32 = 1 << ROAR_ROUTE_CPU;
+pub const ROAR_SKIP_ROUTES_VALID_MASK: i32 =
+    ROAR_SKIP_ROUTE_NPU | ROAR_SKIP_ROUTE_GPU | ROAR_SKIP_ROUTE_CPU;
+
 /// Log severity level (`enum roar_log_level`).
 pub type roar_log_level = i32;
 pub const ROAR_LOG_INFO: roar_log_level = 0;
@@ -163,6 +170,7 @@ pub struct roar_options {
     pub pipeline_cache_dir: *const c_char,
     pub strict: i32,
     pub disable_vulkan: i32,
+    pub skip_routes: i32,
 }
 
 /// Per-call parameters for [`roar_transcribe`] (`struct roar_transcribe_params`).

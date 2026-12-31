@@ -766,6 +766,7 @@ pub fn Engine.load(config: EngineConfig) -> Engine needs { Native } fails { Erro
         }
         opts.strict = config.strict
         opts.disable_vulkan = if config.disable_vulkan { 1i32 } else { 0i32 }
+        opts.skip_routes = config.skip_routes
         Native.load(opts, mut raw_out)
     }
     if rc != STATUS_OK {

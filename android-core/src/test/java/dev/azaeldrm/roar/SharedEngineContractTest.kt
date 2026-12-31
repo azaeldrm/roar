@@ -115,6 +115,7 @@ class SharedEngineContractTest {
     assertEquals(0, opts.threads)
     assertTrue(opts.lowPriority)
     assertEquals(250, opts.npuWaitMs)
+    assertEquals(emptySet<Route>(), opts.skipRoutes)
 
     val j1 = nextJob()
     val j2 = nextJob()
@@ -287,6 +288,7 @@ class SharedEngineContractTest {
       "ROAR_API int32_t roar_is_hardware_yielded(const roar_engine *engine);",
       "int64_t memory_bytes;",
       "double swap_ms;",
+      "int32_t skip_routes;",
     )
     for (sig in signatures) {
       assertTrue("core/include/roar.h missing exact signature: $sig", header.contains(sig))

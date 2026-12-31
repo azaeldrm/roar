@@ -118,6 +118,7 @@ int main(void) {{
     CHECK_OFF(roar_options, pipeline_cache_dir, {op_pipeline_cache_dir});
     CHECK_OFF(roar_options, strict, {op_strict});
     CHECK_OFF(roar_options, disable_vulkan, {op_disable_vulkan});
+    CHECK_OFF(roar_options, skip_routes, {op_skip_routes});
 
     CHECK_SIZE(roar_transcribe_params, {tp_sz});
     CHECK_OFF(roar_transcribe_params, struct_size, {tp_struct_size});
@@ -221,9 +222,12 @@ int main(void) {{
     {{
         roar_model_info mi_check;
         int64_t *mem_ptr = &mi_check.memory_bytes;
+        roar_options op_check;
+        int32_t *sr_ptr = &op_check.skip_routes;
         roar_result r_check;
         double *swap_ptr = &r_check.swap_ms;
         (void)mem_ptr;
+        (void)sr_ptr;
         (void)swap_ptr;
         (void)sizeof(0 ? roar_active_route : (roar_route (*)(const roar_engine *))0);
         (void)sizeof(0 ? roar_is_hardware_yielded : (int32_t (*)(const roar_engine *))0);
@@ -265,6 +269,7 @@ int main(void) {{
         op_pipeline_cache_dir = offset_of!(RoarOptions, pipeline_cache_dir),
         op_strict = offset_of!(RoarOptions, strict),
         op_disable_vulkan = offset_of!(RoarOptions, disable_vulkan),
+        op_skip_routes = offset_of!(RoarOptions, skip_routes),
         tp_sz = size_of::<RoarTranscribeParams>(),
         tp_struct_size = offset_of!(RoarTranscribeParams, struct_size),
         tp_samples = offset_of!(RoarTranscribeParams, samples),

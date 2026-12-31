@@ -298,6 +298,8 @@ type Options struct {
 	Strict *bool
 	// DisableVulkan disables Vulkan GPU acceleration (crash guard).
 	DisableVulkan bool
+	// SkipRoutes lists concrete routes to skip when Route is RouteAuto (ignored for fixed routes).
+	SkipRoutes []Route
 }
 
 // TranscribeOptions configures a single transcription call.

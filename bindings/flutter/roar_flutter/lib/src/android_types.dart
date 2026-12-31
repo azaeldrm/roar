@@ -578,6 +578,7 @@ final class RoarOptions {
     this.lowPriority = true,
     this.npuWaitMs = 250,
     this.strict,
+    this.skipRoutes = const <Route>{},
   });
 
   /// Preferred execution route.
@@ -595,6 +596,9 @@ final class RoarOptions {
   /// Optional override for strict silence gating.
   final bool? strict;
 
+  /// Routes to skip when [route] is [Route.auto] (ignored for fixed routes).
+  final Set<Route> skipRoutes;
+
   /// Encodes these options to a channel-compatible map.
   Map<String, Object?> toMap() => <String, Object?>{
     'route': route.wireName,
@@ -602,6 +606,8 @@ final class RoarOptions {
     'lowPriority': lowPriority,
     'npuWaitMs': npuWaitMs,
     if (strict != null) 'strict': strict,
+    if (skipRoutes.isNotEmpty)
+      'skipRoutes': skipRoutes.map((r) => r.wireName).toList(growable: false),
   };
 
   /// Decodes a map into [RoarOptions].
@@ -611,7 +617,68 @@ final class RoarOptions {
     lowPriority: map['lowPriority'] as bool? ?? true,
     npuWaitMs: (map['npuWaitMs'] as num?)?.toInt() ?? 250,
     strict: map['strict'] as bool?,
+    skipRoutes: _parseSkipRoutes(map['skipRoutes']),
   );
+
+  static Set<Route> _parseSkipRoutes(Object? raw) {
+    if (raw == null) return const <Route>{};
+    if (raw is! List) {
+      throw ArgumentError('options.skipRoutes must be a list of route names');
+    }
+    final out = <Route>{};
+    for (final item in raw) {
+      if (item is! String) {
+        throw ArgumentError('options.skipRoutes entries must be strings');
+      }
+      final upper = item.trim().toUpperCase();
+      Route? matched;
+      for (final r in Route.values) {
+        if (r.wireName == upper) {
+          matched = r;
+          break;
+        }
+      }
+      if (matched == null) {
+        throw ArgumentError('Unknown route in skipRoutes: $item');
+      }
+      out.add(matched);
+    }
+    return Set<Route>.unmodifiable(out);
+  }
+
+  static bool _sameRouteSet(Set<Route> a, Set<Route> b) {
+    if (a.length != b.length) return false;
+    for (final item in a) {
+      if (!b.contains(item)) return false;
+    }
+    return true;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoarOptions &&
+      other.route == route &&
+      other.threads == threads &&
+      other.lowPriority == lowPriority &&
+      other.npuWaitMs == npuWaitMs &&
+      other.strict == strict &&
+      _sameRouteSet(other.skipRoutes, skipRoutes);
+
+  @override
+  int get hashCode => Object.hash(
+    route,
+    threads,
+    lowPriority,
+    npuWaitMs,
+    strict,
+    Object.hashAllUnordered(skipRoutes),
+  );
+
+  @override
+  String toString() =>
+      'RoarOptions(route: ${route.wireName}, threads: $threads, '
+      'lowPriority: $lowPriority, npuWaitMs: $npuWaitMs, strict: $strict, '
+      'skipRoutes: ${skipRoutes.map((r) => r.wireName).toList(growable: false)})';
 }
 
 /// Options passed to `transcribe` (Draft 7 Section 1).

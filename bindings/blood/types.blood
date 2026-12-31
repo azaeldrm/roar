@@ -440,6 +440,7 @@ pub struct EngineConfig {
     pub pipeline_cache_dir: Option<str> = .None,
     pub strict: i32 = -1i32,
     pub disable_vulkan: bool = false,
+    pub skip_routes: i32 = 0i32,
 }
 
 /// Per-call transcription options (`roar_transcribe_params`).
@@ -557,6 +558,7 @@ pub struct TranscribeFileOptions {
     pub dsp_lib_dir: Option<str> = .None,
     pub pipeline_cache_dir: Option<str> = .None,
     pub disable_vulkan: bool = false,
+    pub skip_routes: i32 = 0i32,
     pub strict: bool = false,
     pub accepts_hints: bool = true,
     pub hints: Option<str> = .None,
@@ -567,7 +569,7 @@ impl std.Show for TranscribeFileOptions {
     fn show(o: Self, mut s: str) {
         let has_hints = if o.hints is .Some(_) { "true" } else { "false" }
         let has_lang = if o.language is .Some(_) { "true" } else { "false" }
-        s.push("TranscribeFileOptions { route: ${o.route}, threads: ${o.threads}, low_priority: ${o.low_priority}, npu_wait_ms: ${o.npu_wait_ms}, disable_vulkan: ${o.disable_vulkan}, strict: ${o.strict}, accepts_hints: ${o.accepts_hints}, has_hints: $has_hints, has_language: $has_lang }")
+        s.push("TranscribeFileOptions { route: ${o.route}, threads: ${o.threads}, low_priority: ${o.low_priority}, npu_wait_ms: ${o.npu_wait_ms}, disable_vulkan: ${o.disable_vulkan}, skip_routes: ${o.skip_routes}, strict: ${o.strict}, accepts_hints: ${o.accepts_hints}, has_hints: $has_hints, has_language: $has_lang }")
     }
 }
 

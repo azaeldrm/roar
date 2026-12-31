@@ -427,6 +427,7 @@ final class RoarOptions {
     this.pipelineCacheDir,
     this.strict,
     this.disableVulkan = false,
+    this.skipRoutes = const <Route>{},
   });
 
   factory RoarOptions.forModel(
@@ -438,6 +439,7 @@ final class RoarOptions {
     String? dspLibDir,
     String? pipelineCacheDir,
     bool disableVulkan = false,
+    Set<Route> skipRoutes = const <Route>{},
   }) => RoarOptions(
     modelPath: model.path,
     route: route,
@@ -448,6 +450,7 @@ final class RoarOptions {
     pipelineCacheDir: pipelineCacheDir,
     strict: model.strict,
     disableVulkan: disableVulkan,
+    skipRoutes: skipRoutes,
   );
 
   final String modelPath;
@@ -459,6 +462,7 @@ final class RoarOptions {
   final String? pipelineCacheDir;
   final bool? strict;
   final bool disableVulkan;
+  final Set<Route> skipRoutes;
 }
 
 /// Timing breakdown in milliseconds.

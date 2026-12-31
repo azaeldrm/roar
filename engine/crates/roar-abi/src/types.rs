@@ -29,6 +29,9 @@ pub const ROAR_ROUTE_NPU: i32 = Route::Npu as i32;
 pub const ROAR_ROUTE_GPU: i32 = Route::Gpu as i32;
 pub const ROAR_ROUTE_CPU: i32 = Route::Cpu as i32;
 
+pub const ROAR_SKIP_ROUTES_VALID_MASK: i32 =
+    (1 << ROAR_ROUTE_NPU) | (1 << ROAR_ROUTE_GPU) | (1 << ROAR_ROUTE_CPU);
+
 pub const ROAR_LOG_INFO: i32 = 0;
 pub const ROAR_LOG_WARN: i32 = 1;
 
@@ -136,6 +139,7 @@ pub struct RoarOptions {
     pub pipeline_cache_dir: *const c_char,
     pub strict: i32,
     pub disable_vulkan: i32,
+    pub skip_routes: i32,
 }
 
 impl Default for RoarOptions {
@@ -151,6 +155,7 @@ impl Default for RoarOptions {
             pipeline_cache_dir: ptr::null(),
             strict: -1,
             disable_vulkan: 0,
+            skip_routes: 0,
         }
     }
 }

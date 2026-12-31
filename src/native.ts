@@ -58,6 +58,7 @@ export type LoadOptions = {
   lowPriority?: boolean;
   npuWaitMs?: number;
   strict?: boolean | null;
+  skipRoutes?: Route[];
 };
 
 /** Metadata returned by `RoarVoice.load(model, options)`. */

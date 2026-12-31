@@ -462,6 +462,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineLoad(
     pipeline_cache_dir: jstring,
     strict: jint,
     disable_vulkan: jboolean,
+    skip_routes: jint,
     out_status: jintArray,
     out_error: jobjectArray,
 ) -> jlong {
@@ -512,6 +513,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineLoad(
                 .map_or(ptr::null(), UtfCharsGuard::as_ptr);
             opts.strict = strict;
             opts.disable_vulkan = i32::from(disable_vulkan != JNI_FALSE);
+            opts.skip_routes = skip_routes;
 
             let mut engine: *mut RoarEngine = ptr::null_mut();
             let st = roar_load(&opts, &mut engine);

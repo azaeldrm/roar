@@ -44,7 +44,7 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 
 | Files | Hold |
 | --- | --- |
-| `Contract.kt` | Pure-Kotlin shared Draft 7 engine contract types: `Route`, `ErrorKind`, `RoarException`, `HardwareEvent`, `HardwareListener`, `TranscribeListener`, `LogListener`, `ModelInfo`, `RoarOptions`, `TranscribeOptions`, `TranscribeResult`, `ModelStoreException`, `ModelState` |
+| `Contract.kt` | Pure-Kotlin shared Draft 7 engine contract types: `Route`, `ErrorKind`, `RoarException`, `HardwareEvent`, `HardwareListener`, `TranscribeListener`, `LogListener`, `ModelInfo`, `RoarOptions` (incl. `skipRoutes`), `TranscribeOptions`, `TranscribeResult`, `ModelStoreException`, `ModelState` |
 | `Roar.kt` | Core Android API implementing the shared Draft 7 contract (`load`, `verifyModel`, `isSupported`, `setLogger`, `transcribe`, `cancel`, `yieldHardware`, `resumeHardware`, `isHardwareYielded`, `hardwareListener`, `close`) |
 | `RoarEngine.kt`, `Core.kt`, `Speech.kt` | Pure-Kotlin engine handle wrapper and unified `Core` JNI (44 methods + `JNI_OnLoad`) into `libroar.so` |
 | `RoarModelStore.kt`, `ModelPin.kt`, `ModelStore.kt`, `ModelDownload.kt` | Layered extra for model downloads, mirrors, and SHA-256 verification |

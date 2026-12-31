@@ -32,7 +32,7 @@ use crate::types::{
     ROAR_EVENT_RETURNED, ROAR_EVENT_WAITING, ROAR_EVENT_YIELDED, ROAR_MAX_PIECE_SAMPLES, ROAR_OK,
     ROAR_REASON_APP_REQUEST, ROAR_REASON_NONE, ROAR_REASON_NOT_SUPPORTED, ROAR_REASON_NPU_BUSY,
     ROAR_REASON_NPU_FAILED, ROAR_ROUTE_AUTO, ROAR_ROUTE_CPU, ROAR_ROUTE_GPU, ROAR_ROUTE_NPU,
-    ROAR_SAMPLE_RATE,
+    ROAR_SAMPLE_RATE, ROAR_SKIP_ROUTES_VALID_MASK,
 };
 use crate::{clear_last_error, roar_next_job, sanitize_cstring, set_last_error};
 
@@ -491,6 +491,7 @@ pub fn estimate_npu_return(
 pub struct RoarEngine {
     factory: Arc<dyn ModelFactory>,
     requested_route: Route,
+    skip_routes: i32,
     threads: usize,
     npu_wait_ms: u32,
     npu_retry_cooldown: Duration,
@@ -665,18 +666,57 @@ fn default_threads() -> (usize, &'static str) {
     }
 }
 
-fn load_fallback_chain(
-    factory: &dyn ModelFactory,
-    from: Route,
-    threads: usize,
-) -> RoarResult<(Route, Box<dyn SpeechModel>)> {
-    let candidates: &[Route] = match from {
+fn validate_skip_routes(requested_route: Route, skip_routes: i32) -> RoarResult<i32> {
+    if (skip_routes & !ROAR_SKIP_ROUTES_VALID_MASK) != 0 {
+        return Err(RoarError::invalid_use(
+            "skip_routes contains AUTO or unknown route bits",
+        ));
+    }
+    if requested_route == Route::Auto {
+        if skip_routes == ROAR_SKIP_ROUTES_VALID_MASK {
+            return Err(RoarError::invalid_use(
+                "skip_routes cannot skip all routes under AUTO",
+            ));
+        }
+        Ok(skip_routes)
+    } else {
+        Ok(0)
+    }
+}
+
+fn is_route_skipped(skip_routes: i32, r: Route) -> bool {
+    let bit = 1_i32 << (r as i32);
+    (skip_routes & bit) != 0
+}
+
+fn auto_candidates(skip_routes: i32) -> Vec<Route> {
+    [Route::Npu, Route::Gpu, Route::Cpu]
+        .into_iter()
+        .filter(|&r| !is_route_skipped(skip_routes, r))
+        .collect()
+}
+
+fn fallback_candidates(from: Route, skip_routes: i32) -> Vec<Route> {
+    let base: &[Route] = match from {
         Route::Npu => &[Route::Gpu, Route::Cpu],
         Route::Gpu => &[Route::Cpu],
         Route::Cpu | Route::Auto => &[],
     };
+    base.iter()
+        .copied()
+        .filter(|&r| !is_route_skipped(skip_routes, r))
+        .collect()
+}
+
+fn load_fallback_chain(
+    factory: &dyn ModelFactory,
+    from: Route,
+    threads: usize,
+    skip_routes: i32,
+) -> RoarResult<(Route, Box<dyn SpeechModel>)> {
+    let candidates = fallback_candidates(from, skip_routes);
     let mut last_err = RoarError::hardware_failed("no usable fallback route available");
-    for &r in candidates {
+    for r in candidates {
         match factory.load(r, threads) {
             Ok(m) => return Ok((r, m)),
             Err(e) => {
@@ -722,6 +762,32 @@ pub fn engine_load_with_factory_and_cooldown(
     strict_opt: i32,
     summary: Option<GgufSummary>,
 ) -> RoarResult<Box<RoarEngine>> {
+    engine_load_with_factory_full(
+        factory,
+        model_path,
+        requested_route,
+        threads,
+        npu_wait_ms,
+        npu_retry_cooldown,
+        strict_opt,
+        summary,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_load_with_factory_full(
+    factory: Arc<dyn ModelFactory>,
+    model_path: &Path,
+    requested_route: Route,
+    threads: usize,
+    npu_wait_ms: u32,
+    npu_retry_cooldown: Duration,
+    strict_opt: i32,
+    summary: Option<GgufSummary>,
+    skip_routes: i32,
+) -> RoarResult<Box<RoarEngine>> {
+    let effective_skip = validate_skip_routes(requested_route, skip_routes)?;
     let t0 = Instant::now();
     let (threads, thread_source) = if threads == 0 {
         default_threads()
@@ -732,37 +798,77 @@ pub fn engine_load_with_factory_and_cooldown(
     let (current_route, loaded_route, loaded_model, npu_dropped, was_fell_back, initial_npu_load_ms) =
         match requested_route {
             Route::Auto => {
-                let t_npu = Instant::now();
-                match factory.load(Route::Npu, threads) {
-                    Ok(m) => (
-                        Route::Npu,
-                        Route::Npu,
-                        m,
-                        false,
-                        false,
-                        Some(elapsed_ms(t_npu)),
-                    ),
-                    Err(err) => {
-                        let is_busy = err.detail == DetailCode::NpuBusy;
-                        let npu_dropped = !is_busy;
-                        log_info(&format!(
-                            "AUTO load: NPU unavailable ({:?}: {}); trying GPU/CPU",
-                            err.detail, err.message
-                        ));
-                        let (fb_route, fb_model) = match factory.load(Route::Gpu, threads) {
-                            Ok(m) => (Route::Gpu, m),
-                            Err(gpu_err) => {
-                                log_info(&format!(
-                                    "AUTO load: GPU unavailable ({}); trying CPU",
-                                    gpu_err.message
-                                ));
-                                let m = factory.load(Route::Cpu, threads)?;
-                                (Route::Cpu, m)
+                let candidates = auto_candidates(effective_skip);
+                debug_assert!(!candidates.is_empty());
+                if candidates[0] == Route::Npu {
+                    let t_npu = Instant::now();
+                    match factory.load(Route::Npu, threads) {
+                        Ok(m) => (
+                            Route::Npu,
+                            Route::Npu,
+                            m,
+                            false,
+                            false,
+                            Some(elapsed_ms(t_npu)),
+                        ),
+                        Err(err) => {
+                            let rest = &candidates[1..];
+                            if rest.is_empty() {
+                                return Err(err);
                             }
-                        };
-                        let cur = if is_busy { Route::Npu } else { fb_route };
-                        (cur, fb_route, fb_model, npu_dropped, is_busy, None)
+                            let is_busy = err.detail == DetailCode::NpuBusy;
+                            let npu_dropped = !is_busy;
+                            log_info(&format!(
+                                "AUTO load: NPU unavailable ({:?}: {}); trying {:?}",
+                                err.detail, err.message, rest
+                            ));
+                            let mut loaded = None;
+                            let mut last_err = err;
+                            for &r in rest {
+                                match factory.load(r, threads) {
+                                    Ok(m) => {
+                                        loaded = Some((r, m));
+                                        break;
+                                    }
+                                    Err(fb_err) => {
+                                        log_info(&format!(
+                                            "AUTO load: {:?} unavailable ({}); trying next",
+                                            r, fb_err.message
+                                        ));
+                                        last_err = fb_err;
+                                    }
+                                }
+                            }
+                            let Some((fb_route, fb_model)) = loaded else {
+                                return Err(last_err);
+                            };
+                            let cur = if is_busy { Route::Npu } else { fb_route };
+                            (cur, fb_route, fb_model, npu_dropped, is_busy, None)
+                        }
                     }
+                } else {
+                    let mut loaded = None;
+                    let mut last_err =
+                        RoarError::hardware_failed("no usable route available under AUTO");
+                    for &r in &candidates {
+                        match factory.load(r, threads) {
+                            Ok(m) => {
+                                loaded = Some((r, m));
+                                break;
+                            }
+                            Err(fb_err) => {
+                                log_info(&format!(
+                                    "AUTO load: {:?} unavailable ({}); trying next",
+                                    r, fb_err.message
+                                ));
+                                last_err = fb_err;
+                            }
+                        }
+                    }
+                    let Some((fb_route, fb_model)) = loaded else {
+                        return Err(last_err);
+                    };
+                    (fb_route, fb_route, fb_model, false, false, None)
                 }
             }
             Route::Npu => {
@@ -810,7 +916,7 @@ pub fn engine_load_with_factory_and_cooldown(
 
     let cpu_simd = roar_cpu::active_simd_name();
     log_info(&format!(
-        "engine load: load_ms={:.1} model={} family={} requested={:?} route={:?} loaded={:?} detail={} threads={} topology={} cpu_simd={} npu_dropped={} vocab={}",
+        "engine load: load_ms={:.1} model={} family={} requested={:?} route={:?} loaded={:?} detail={} threads={} topology={} cpu_simd={} npu_dropped={} vocab={} skip_routes=0x{:x}",
         elapsed_ms(t0),
         model_info.id.to_str().unwrap_or(""),
         model_info.family.to_str().unwrap_or(""),
@@ -822,7 +928,8 @@ pub fn engine_load_with_factory_and_cooldown(
         thread_source,
         cpu_simd,
         npu_dropped,
-        i32::from(use_vocab)
+        i32::from(use_vocab),
+        effective_skip
     ));
 
     let events = EventDispatcher::new()?;
@@ -830,6 +937,7 @@ pub fn engine_load_with_factory_and_cooldown(
     Ok(Box::new(RoarEngine {
         factory,
         requested_route,
+        skip_routes: effective_skip,
         threads,
         npu_wait_ms,
         npu_retry_cooldown,
@@ -1036,7 +1144,10 @@ impl RoarEngine {
                 return (ROAR_ERR_ENGINE_BUSY, out);
             }
             st.active_job = job;
-            let dropped = st.npu_dropped && self.requested_route == Route::Npu;
+            let dropped = st.npu_dropped
+                && (self.requested_route == Route::Npu
+                    || (self.requested_route == Route::Auto
+                        && fallback_candidates(Route::Npu, self.skip_routes).is_empty()));
             (st.current_route, dropped)
         };
         let _job_guard = ActiveJobGuard { engine: self };
@@ -1229,7 +1340,11 @@ impl RoarEngine {
                     let t_swap = Instant::now();
                     // Drop the old copy FIRST so two copies never coexist in RAM.
                     *model_guard = None;
-                    if want_route == Route::Npu && npu_dropped && self.requested_route == Route::Npu
+                    if want_route == Route::Npu
+                        && npu_dropped
+                        && (self.requested_route == Route::Npu
+                            || (self.requested_route == Route::Auto
+                                && fallback_candidates(Route::Npu, self.skip_routes).is_empty()))
                     {
                         set_last_error("NPU was dropped after a fatal error; reload the engine");
                         out.total_ms = elapsed_ms(t0);
@@ -1276,10 +1391,41 @@ impl RoarEngine {
                             {
                                 let is_busy = load_err.detail == DetailCode::NpuBusy;
                                 let is_not_sup = load_err.detail == DetailCode::NotSupported;
+                                if fallback_candidates(Route::Npu, self.skip_routes).is_empty() {
+                                    swap_ms += elapsed_ms(t_swap);
+                                    if !is_busy {
+                                        let reason = if is_not_sup {
+                                            ROAR_REASON_NOT_SUPPORTED
+                                        } else {
+                                            ROAR_REASON_NPU_FAILED
+                                        };
+                                        let mut st =
+                                            self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                        st.npu_dropped = true;
+                                        self.events.emit(
+                                            ROAR_EVENT_NPU_DROPPED,
+                                            Route::Npu,
+                                            reason,
+                                            job,
+                                            0.0,
+                                        );
+                                    }
+                                    set_last_error(&load_err.message);
+                                    out.total_ms = elapsed_ms(t0);
+                                    out.hardware_wait_ms = total_wait_ms;
+                                    out.swap_ms = swap_ms;
+                                    let status = match load_err.detail {
+                                        DetailCode::NpuBusy => ROAR_ERR_NPU_BUSY,
+                                        DetailCode::Timeout => ROAR_ERR_TIMEOUT,
+                                        _ => ROAR_ERR_HARDWARE_FAILED,
+                                    };
+                                    return (status, out);
+                                }
                                 let (fb_route, fb_model) = match load_fallback_chain(
                                     &*self.factory,
                                     Route::Npu,
                                     self.threads,
+                                    self.skip_routes,
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
@@ -1586,13 +1732,16 @@ impl RoarEngine {
                             } else {
                                 ROAR_REASON_NPU_FAILED
                             };
-                            if self.requested_route == Route::Auto {
+                            let can_fallback = self.requested_route == Route::Auto
+                                && !fallback_candidates(Route::Npu, self.skip_routes).is_empty();
+                            if can_fallback {
                                 let t_swap = Instant::now();
                                 *model_guard = None; // drop NPU copy first
                                 let (fb_route, fb_model) = match load_fallback_chain(
                                     &*self.factory,
                                     Route::Npu,
                                     self.threads,
+                                    self.skip_routes,
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
@@ -1681,13 +1830,16 @@ impl RoarEngine {
 
                         // NPU BUSY (wait limit exhausted).
                         if run_route == Route::Npu && err.detail == DetailCode::NpuBusy {
-                            if self.requested_route == Route::Auto {
+                            let can_fallback = self.requested_route == Route::Auto
+                                && !fallback_candidates(Route::Npu, self.skip_routes).is_empty();
+                            if can_fallback {
                                 let t_swap = Instant::now();
                                 *model_guard = None; // drop NPU copy first
                                 let (fb_route, fb_model) = match load_fallback_chain(
                                     &*self.factory,
                                     Route::Npu,
                                     self.threads,
+                                    self.skip_routes,
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
@@ -2097,6 +2249,12 @@ fn unpack_options(src: *const RoarOptions) -> Option<RoarOptions> {
             offset_of!(RoarOptions, disable_vulkan),
             &mut dst.disable_vulkan,
         );
+        copy_field_if_present(
+            base,
+            caller_size,
+            offset_of!(RoarOptions, skip_routes),
+            &mut dst.skip_routes,
+        );
     }
     dst.struct_size = size_of::<RoarOptions>();
     Some(dst)
@@ -2299,6 +2457,13 @@ pub unsafe extern "C" fn roar_load(
             set_last_error("strict must be -1, 0, or 1");
             return ROAR_ERR_INVALID_USE;
         }
+        let effective_skip = match validate_skip_routes(route, opts.skip_routes) {
+            Ok(v) => v,
+            Err(err) => {
+                set_last_error(&err.message);
+                return err.status() as i32;
+            }
+        };
         if opts.model_path.is_null() {
             set_last_error("model_path is NULL");
             return ROAR_ERR_INVALID_USE;
@@ -2322,9 +2487,19 @@ pub unsafe extern "C" fn roar_load(
             }
         };
 
-        let dsp_lib_dir = unsafe { opt_cstr_to_pathbuf(opts.dsp_lib_dir) };
+        let skip_gpu = route == Route::Auto && is_route_skipped(effective_skip, Route::Gpu);
+        let skip_npu = route == Route::Auto && is_route_skipped(effective_skip, Route::Npu);
+        let dsp_lib_dir = if skip_npu {
+            None
+        } else {
+            unsafe { opt_cstr_to_pathbuf(opts.dsp_lib_dir) }
+        };
         #[cfg(feature = "vulkan")]
-        let pipeline_cache_dir = unsafe { opt_cstr_to_pathbuf(opts.pipeline_cache_dir) };
+        let pipeline_cache_dir = if skip_gpu {
+            None
+        } else {
+            unsafe { opt_cstr_to_pathbuf(opts.pipeline_cache_dir) }
+        };
         #[cfg(not(feature = "vulkan"))]
         let _ = unsafe { opt_cstr_to_pathbuf(opts.pipeline_cache_dir) };
 
@@ -2335,19 +2510,21 @@ pub unsafe extern "C" fn roar_load(
             pipeline_cache_dir,
             #[cfg(feature = "vulkan")]
             low_priority: opts.low_priority != 0,
-            disable_vulkan: opts.disable_vulkan != 0,
+            disable_vulkan: opts.disable_vulkan != 0 || skip_gpu,
         });
 
         let wait_ms = opts.npu_wait_ms as u32;
 
-        match engine_load_with_factory(
+        match engine_load_with_factory_full(
             factory,
             &model_path,
             route,
             opts.threads.max(0) as usize,
             wait_ms,
+            DEFAULT_NPU_RETRY_COOLDOWN,
             opts.strict,
             Some(summary),
+            effective_skip,
         ) {
             Ok(eng) => {
                 clear_last_error();

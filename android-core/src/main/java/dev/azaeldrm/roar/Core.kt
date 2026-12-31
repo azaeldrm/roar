@@ -43,6 +43,7 @@ internal object Core {
     pipelineCacheDir: String?,
     strict: Int,
     disableVulkan: Boolean,
+    skipRoutes: Int,
     outStatus: IntArray,
     outError: Array<String?>,
   ): Long

@@ -68,6 +68,7 @@ priv struct RawOptions {
     pipeline_cache_dir: std.ffi.CSize,
     strict: i32,
     disable_vulkan: i32,
+    skip_routes: i32,
 }
 
 @repr(C) @derive(Copy)
@@ -458,6 +459,7 @@ priv fn raw_options_zero() -> RawOptions {
         pipeline_cache_dir: z,
         strict: -1i32,
         disable_vulkan: 0i32,
+        skip_routes: 0i32,
     }
 }
 

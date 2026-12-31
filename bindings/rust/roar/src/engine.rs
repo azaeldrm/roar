@@ -140,6 +140,7 @@ pub struct RoarOptions {
     pipeline_cache_dir: Option<PathBuf>,
     strict: Option<bool>,
     disable_vulkan: bool,
+    skip_routes: Vec<Route>,
 }
 
 impl RoarOptions {
@@ -156,6 +157,7 @@ impl RoarOptions {
             pipeline_cache_dir: None,
             strict: None,
             disable_vulkan: false,
+            skip_routes: Vec::new(),
         }
     }
 
@@ -204,6 +206,18 @@ impl RoarOptions {
     /// Disables Vulkan GPU acceleration (crash guard).
     pub fn disable_vulkan(mut self, disable_vulkan: bool) -> Self {
         self.disable_vulkan = disable_vulkan;
+        self
+    }
+
+    /// Adds a concrete route to skip when `route` is [`Route::Auto`].
+    pub fn skip_route(mut self, route: Route) -> Self {
+        self.skip_routes.push(route);
+        self
+    }
+
+    /// Replaces the routes skipped when `route` is [`Route::Auto`] (ignored for fixed routes).
+    pub fn skip_routes(mut self, routes: impl IntoIterator<Item = Route>) -> Self {
+        self.skip_routes = routes.into_iter().collect();
         self
     }
 
@@ -537,6 +551,25 @@ impl Engine {
             .map(path_to_cstring)
             .transpose()?;
 
+        let mut skip_routes_mask = 0i32;
+        for r in &options.skip_routes {
+            if *r == Route::Auto {
+                return Err(Error::new(
+                    crate::error::ErrorKind::InvalidUse,
+                    Some("skip_routes must not contain Route::Auto".to_owned()),
+                ));
+            }
+            skip_routes_mask |= 1 << r.to_raw();
+        }
+        if options.route != Route::Auto {
+            skip_routes_mask = 0;
+        } else if skip_routes_mask == roar_sys::ROAR_SKIP_ROUTES_VALID_MASK {
+            return Err(Error::new(
+                crate::error::ErrorKind::InvalidUse,
+                Some("skip_routes cannot skip all routes under Route::Auto".to_owned()),
+            ));
+        }
+
         let mut raw_params = MaybeUninit::<roar_sys::roar_options>::uninit();
         // SAFETY: `roar_options_init` initializes the full `roar_options` struct and sets `struct_size`.
         let mut raw_params = unsafe {
@@ -553,6 +586,7 @@ impl Engine {
         raw_params.pipeline_cache_dir = c_cache_dir.as_ref().map_or(ptr::null(), |c| c.as_ptr());
         raw_params.strict = options.strict.map_or(-1, i32::from);
         raw_params.disable_vulkan = i32::from(options.disable_vulkan);
+        raw_params.skip_routes = skip_routes_mask;
 
         let mut engine_ptr: *mut roar_sys::roar_engine = ptr::null_mut();
         // SAFETY: All string pointers in `raw_params` outlive `roar_load`.

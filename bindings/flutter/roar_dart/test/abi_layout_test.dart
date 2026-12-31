@@ -190,6 +190,8 @@ void main() {
       'strict': (p) => p.cast<RoarOptionsNative>().ref.strict = _nonZeroInt32,
       'disable_vulkan': (p) =>
           p.cast<RoarOptionsNative>().ref.disableVulkan = _nonZeroInt32,
+      'skip_routes': (p) =>
+          p.cast<RoarOptionsNative>().ref.skipRoutes = _nonZeroInt32,
     });
 
     checkStruct('roar_transcribe_params', sizeOf<RoarTranscribeParamsNative>(), {

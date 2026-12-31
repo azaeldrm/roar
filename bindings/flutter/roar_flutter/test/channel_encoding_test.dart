@@ -168,8 +168,42 @@ void main() {
           threads: 4,
           lowPriority: false,
           npuWaitMs: 500,
+          skipRoutes: <Route>{Route.gpu, Route.cpu},
         ),
       );
+      final loadCall = calls.firstWhere(
+        (c) => c.method == RoarChannelContract.methodLoad,
+      );
+      final loadOpts =
+          (loadCall.arguments as Map<Object?, Object?>)['options']
+              as Map<Object?, Object?>;
+      expect(loadOpts['skipRoutes'], equals(<String>['GPU', 'CPU']));
+      final decodedOpts = RoarOptions.fromMap(loadOpts);
+      expect(
+        decodedOpts,
+        equals(
+          const RoarOptions(
+            route: Route.npu,
+            threads: 4,
+            lowPriority: false,
+            npuWaitMs: 500,
+            skipRoutes: <Route>{Route.cpu, Route.gpu},
+          ),
+        ),
+      );
+      expect(
+        decodedOpts.hashCode,
+        equals(
+          const RoarOptions(
+            route: Route.npu,
+            threads: 4,
+            lowPriority: false,
+            npuWaitMs: 500,
+            skipRoutes: <Route>{Route.cpu, Route.gpu},
+          ).hashCode,
+        ),
+      );
+      expect(decodedOpts.toString(), contains('skipRoutes:'));
       expect(loaded?.id, equals('whisperSmall'));
       expect(loaded?.family, equals('whisper'));
       expect(loaded?.license, equals('MIT'));

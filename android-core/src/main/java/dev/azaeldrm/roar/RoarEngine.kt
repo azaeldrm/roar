@@ -8,6 +8,44 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
 /**
+ * Pure-Kotlin probe plan computed after validating [RoarOptions.skipRoutes].
+ * Guarantees skipped routes under [Route.AUTO] (and unused routes under fixed selection)
+ * never invoke NPU asset extraction or GPU/Vulkan probing closures.
+ */
+internal data class RouteProbePlan(
+  val skipRoutesMask: Int,
+  val allowNpu: Boolean,
+  val allowGpu: Boolean,
+) {
+  companion object {
+    fun of(options: RoarOptions): RouteProbePlan {
+      val mask = encodeSkipRoutes(options.route, options.skipRoutes)
+      val effectiveSkip = if (options.route == Route.AUTO) options.skipRoutes else emptySet()
+      val allowNpu = options.route == Route.NPU ||
+        (options.route == Route.AUTO && Route.NPU !in effectiveSkip)
+      val allowGpu = options.route == Route.GPU ||
+        (options.route == Route.AUTO && Route.GPU !in effectiveSkip)
+      return RouteProbePlan(
+        skipRoutesMask = mask,
+        allowNpu = allowNpu,
+        allowGpu = allowGpu,
+      )
+    }
+
+    inline fun <N, G> resolve(
+      options: RoarOptions,
+      probeNpu: () -> N,
+      probeGpu: () -> G,
+    ): Pair<N?, G?> {
+      val plan = of(options)
+      val npu = if (plan.allowNpu) probeNpu() else null
+      val gpu = if (plan.allowGpu) probeGpu() else null
+      return npu to gpu
+    }
+  }
+}
+
+/**
  * Pure-Kotlin wrapper around a single native `roar_engine` handle in `libroar.so`.
  * Has zero `android.*` dependencies so it can be tested directly on the JVM.
  */
@@ -247,8 +285,9 @@ internal class RoarEngine private constructor(
       if (options.npuWaitMs < 0) {
         throw RoarException.of(ErrorKind.INVALID_USE, "npuWaitMs must be >= 0")
       }
-      val disableVulkan = disableVulkanOverride || (crashGuard?.isDisabled() == true)
-      val tryVulkan = !disableVulkan && options.route != Route.CPU
+      val plan = RouteProbePlan.of(options)
+      val disableVulkan = disableVulkanOverride || !plan.allowGpu || (crashGuard?.isDisabled() == true)
+      val tryVulkan = !disableVulkan
       if (tryVulkan && crashGuard != null && !crashGuard.beforeVulkanTry()) {
         // Race with disable: keep going with Vulkan disabled.
         return load(
@@ -279,6 +318,7 @@ internal class RoarEngine private constructor(
         pipelineCacheDir = pipelineCacheDir?.absolutePath,
         strict = strictFlag,
         disableVulkan = disableVulkan,
+        skipRoutes = plan.skipRoutesMask,
         outStatus = outStatus,
         outError = outError,
       )

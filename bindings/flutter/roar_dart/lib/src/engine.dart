@@ -53,6 +53,7 @@ final class RoarEngine {
     String? dspLibDir,
     String? pipelineCacheDir,
     bool disableVulkan = false,
+    Set<Route> skipRoutes = const <Route>{},
   }) {
     return _loadInternal(
       RoarOptions.forModel(
@@ -64,6 +65,7 @@ final class RoarEngine {
         dspLibDir: dspLibDir,
         pipelineCacheDir: pipelineCacheDir,
         disableVulkan: disableVulkan,
+        skipRoutes: skipRoutes,
       ),
       library: library,
       storedModel: model,
@@ -105,6 +107,24 @@ final class RoarEngine {
     }
     if (options.pipelineCacheDir != null) {
       assertNoInteriorNul(options.pipelineCacheDir!, 'pipelineCacheDir');
+    }
+    var skipRoutesMask = 0;
+    for (final r in options.skipRoutes) {
+      if (r == Route.auto) {
+        throw RoarException(
+          ErrorKind.invalidUse,
+          'skipRoutes must not contain Route.auto',
+        );
+      }
+      skipRoutesMask |= 1 << r.code;
+    }
+    if (options.route != Route.auto) {
+      skipRoutesMask = 0;
+    } else if (skipRoutesMask == ((1 << Route.npu.code) | (1 << Route.gpu.code) | (1 << Route.cpu.code))) {
+      throw RoarException(
+        ErrorKind.invalidUse,
+        'skipRoutes cannot skip all routes under Route.auto',
+      );
     }
 
     final lib = library ?? RoarLibrary.open();
@@ -163,6 +183,7 @@ final class RoarEngine {
           pipelineCacheDir: options.pipelineCacheDir,
           strict: options.strict,
           disableVulkan: options.disableVulkan,
+          skipRoutesMask: skipRoutesMask,
           replyPort: responsePort.sendPort,
         ),
         onExit: exitPort.sendPort,

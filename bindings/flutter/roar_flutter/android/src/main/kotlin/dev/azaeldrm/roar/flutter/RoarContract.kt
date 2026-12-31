@@ -226,12 +226,21 @@ object RoarContract {
             is Boolean -> v
             else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.strict must be a boolean")
         }
+        val skipRoutes = when (val v = map["skipRoutes"]) {
+            null -> emptySet()
+            is List<*> -> v.mapTo(linkedSetOf()) { item ->
+                if (item is String) parseRoute(item)
+                else throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes entries must be strings")
+            }
+            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes must be a list of route names")
+        }
         return RoarOptions(
             route = route,
             threads = threads,
             lowPriority = lowPriority,
             npuWaitMs = npuWaitMs,
             strict = strict,
+            skipRoutes = skipRoutes,
         )
     }
 

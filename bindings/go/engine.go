@@ -262,6 +262,23 @@ func Load(opts Options) (*Engine, error) {
 	if opts.DisableVulkan {
 		params.disable_vulkan = 1
 	}
+	var skipRoutesMask int32
+	for _, r := range opts.SkipRoutes {
+		switch r {
+		case RouteNPU, RouteGPU, RouteCPU:
+			skipRoutesMask |= 1 << int32(r)
+		case RouteAuto:
+			return nil, newError(ErrorInvalidUse, "load", "skip_routes must not contain RouteAuto", nil)
+		default:
+			return nil, newError(ErrorInvalidUse, "load", "unknown route in skip_routes", nil)
+		}
+	}
+	if opts.Route != RouteAuto {
+		skipRoutesMask = 0
+	} else if skipRoutesMask == ((1 << int32(RouteNPU)) | (1 << int32(RouteGPU)) | (1 << int32(RouteCPU))) {
+		return nil, newError(ErrorInvalidUse, "load", "skip_routes cannot skip all routes under RouteAuto", nil)
+	}
+	params.skip_routes = C.int32_t(skipRoutesMask)
 
 	var rawEng *C.roar_engine
 	if err := callWithLastError("load", func() C.roar_status {

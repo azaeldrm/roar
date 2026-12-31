@@ -149,6 +149,7 @@ typedef struct roar_options {
     const char *pipeline_cache_dir; /* optional, NULL uses env */
     int32_t strict;                 /* -1: auto from model/catalog, 0: false, 1: true */
     int32_t disable_vulkan;         /* 0: allow Vulkan, 1: disable Vulkan (crash guard) */
+    int32_t skip_routes;            /* bitmask of (1 << roar_route) for AUTO to skip (NPU=2, GPU=4, CPU=8); 0 default */
 } roar_options;
 
 typedef struct roar_transcribe_params {

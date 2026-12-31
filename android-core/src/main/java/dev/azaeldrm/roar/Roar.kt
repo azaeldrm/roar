@@ -37,24 +37,32 @@ class Roar internal constructor(
       if (isAndroidMainThread()) {
         throw RoarException.of(ErrorKind.INVALID_USE, "Roar.load must not be called on the main thread")
       }
+      // Validate skipRoutes before touching logging or any hardware probe.
+      RouteProbePlan.of(options)
       ensureDefaultLogger()
       val app = context.applicationContext
-      val dspSource = AndroidDspSource(app)
-      val npuCapable = npuHardwareSupported() && DspAssets.isPackaged(dspSource)
-      val dspLibDir = if (npuCapable && (options.route == Route.AUTO || options.route == Route.NPU)) {
-        DspAssets.ensureExtracted(File(app.filesDir, "roar-dsp"), appVersionTag(app), dspSource)
-      } else {
-        null
-      }
-      val pipelineCacheDir = File(app.cacheDir, "vulkan-pipelines")
-      val crashGuard = app.noBackupFilesDir?.let { dir ->
-        VulkanCrashGuard(File(dir, "vulkan-guard"), appVersionTag(app))
-      }
-      val disableVulkan = if (options.route == Route.CPU) {
-        true
-      } else {
-        (crashGuard?.isDisabled() == true) || !vulkanTierUsable(app)
-      }
+      val (dspLibDir, gpuEnv) = RouteProbePlan.resolve(
+        options = options,
+        probeNpu = {
+          val dspSource = AndroidDspSource(app)
+          if (npuHardwareSupported() && DspAssets.isPackaged(dspSource)) {
+            DspAssets.ensureExtracted(File(app.filesDir, "roar-dsp"), appVersionTag(app), dspSource)
+          } else {
+            null
+          }
+        },
+        probeGpu = {
+          val cacheDir = File(app.cacheDir, "vulkan-pipelines")
+          val guard = app.noBackupFilesDir?.let { dir ->
+            VulkanCrashGuard(File(dir, "vulkan-guard"), appVersionTag(app))
+          }
+          val disabled = (guard?.isDisabled() == true) || !vulkanTierUsable(app)
+          Triple(cacheDir, guard, disabled)
+        },
+      )
+      val pipelineCacheDir = gpuEnv?.first
+      val crashGuard = gpuEnv?.second
+      val disableVulkan = gpuEnv?.third ?: true
       val resolvedThreads = if (options.threads == 0) {
         val cores = Runtime.getRuntime().availableProcessors()
         Core.threadsFor(readCpuMaxFreqs(cores), cores)

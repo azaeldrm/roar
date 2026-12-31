@@ -262,6 +262,37 @@ export const heard = <M extends AnyModelId = ModelId>(
 export const RoarVoice = {
   isSupported: createSpy((route: Route): boolean => route !== "NPU"),
   load: createSpy(async (model: AnyModelId, options?: LoadOptions | null): Promise<ModelInfo> => {
+    const route = options?.route ?? "AUTO";
+    const skip = options?.skipRoutes;
+    if (skip !== undefined) {
+      if (!Array.isArray(skip)) {
+        throw codedError("invalidUse", "options.skipRoutes must be an array of route names");
+      }
+      const normalized = new Set<Route>();
+      for (const entry of skip) {
+        if (entry !== "AUTO" && entry !== "NPU" && entry !== "GPU" && entry !== "CPU") {
+          throw codedError("invalidUse", `Unknown route in skipRoutes: ${String(entry)}`);
+        }
+        if (entry === "AUTO") {
+          throw codedError("invalidUse", "skipRoutes must not contain AUTO");
+        }
+        normalized.add(entry);
+      }
+      if (route === "AUTO" && normalized.has("NPU") && normalized.has("GPU") && normalized.has("CPU")) {
+        throw codedError("invalidUse", "skipRoutes cannot skip all routes under AUTO");
+      }
+      mockRoute = route === "CPU"
+        ? "CPU"
+        : route === "NPU"
+          ? "NPU"
+          : route === "GPU"
+            ? "GPU"
+            : normalized.has("GPU")
+              ? "CPU"
+              : "GPU";
+    } else {
+      mockRoute = route === "CPU" ? "CPU" : route === "NPU" ? "NPU" : "GPU";
+    }
     const custom = mockRegistered.get(model);
     const info: ModelInfo = {
       id: model,
@@ -279,7 +310,6 @@ export const RoarVoice = {
       npu: custom?.npu ?? true,
     };
     mockLoadedModel = info;
-    mockRoute = options?.route === "CPU" ? "CPU" : options?.route === "NPU" ? "NPU" : "GPU";
     return info;
   }),
   unload: createSpy(async (): Promise<void> => {

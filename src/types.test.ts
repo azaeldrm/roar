@@ -9,6 +9,7 @@ import type {
   DownloadOptions,
   Heard,
   LastDictation,
+  LoadOptions,
   ModelFamily,
   ModelId,
   ModelState,
@@ -35,6 +36,7 @@ import {
   useRoarDictation,
   useVoiceEngine,
 } from "./index";
+import { installRoarMock, uninstallRoarMock } from "./testing/mock";
 
 type AssertEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -268,5 +270,36 @@ describe("type-level compatibility checks", () => {
   it("compiled all v0.1 backward-compatibility and v0.2 generic/custom-model assertions cleanly", () => {
     expect(typeof registerModel).toBe("function");
     expect(typeof useRoarDictation).toBe("function");
+  });
+
+  it("validates skipRoutes on mock load options and forwards accepted values", async () => {
+    const mock = installRoarMock();
+    try {
+      const opts: LoadOptions = { route: "AUTO", skipRoutes: ["GPU"] };
+      await mock.load("whisper", opts);
+      expect(mock.currentRoute()).toBe("CPU");
+      expect(mock.load.mock.calls.at(-1)?.[1]).toEqual(opts);
+
+      // Fixed route ignores skipRoutes (including all three concrete routes).
+      await mock.load("whisper", { route: "CPU", skipRoutes: ["NPU", "GPU", "CPU"] });
+      expect(mock.currentRoute()).toBe("CPU");
+
+      // AUTO in skipRoutes is rejected with invalidUse.
+      await expect(
+        mock.load("whisper", { route: "AUTO", skipRoutes: ["AUTO"] }),
+      ).rejects.toMatchObject({ code: "invalidUse" });
+
+      // All three concrete routes skipped under AUTO is rejected with invalidUse.
+      await expect(
+        mock.load("whisper", { route: "AUTO", skipRoutes: ["NPU", "GPU", "CPU"] }),
+      ).rejects.toMatchObject({ code: "invalidUse" });
+
+      // Unknown route name is rejected with invalidUse.
+      await expect(
+        mock.load("whisper", { route: "AUTO", skipRoutes: ["OPENCL" as unknown as "GPU"] }),
+      ).rejects.toMatchObject({ code: "invalidUse" });
+    } finally {
+      uninstallRoarMock();
+    }
   });
 });

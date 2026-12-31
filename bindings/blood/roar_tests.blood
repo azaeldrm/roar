@@ -219,6 +219,7 @@ test "all 13 C struct sizes, alignments, and field offsets match layout-lp64.jso
         op.pipeline_cache_dir = s64; assert_field_layout(f_op, "pipeline_cache_dir", op0, dump_options(op))?; op.pipeline_cache_dir = z64
         op.strict = i32_all; assert_field_layout(f_op, "strict", op0, dump_options(op))?; op.strict = 0i32
         op.disable_vulkan = i32_all; assert_field_layout(f_op, "disable_vulkan", op0, dump_options(op))?; op.disable_vulkan = 0i32
+        op.skip_routes = i32_all; assert_field_layout(f_op, "skip_routes", op0, dump_options(op))?; op.skip_routes = 0i32
 
         // 4. roar_transcribe_params
         let f_tp = check_struct_header<RawTranscribeParams>(structs, "roar_transcribe_params")?

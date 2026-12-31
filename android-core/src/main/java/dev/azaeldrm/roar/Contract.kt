@@ -206,6 +206,7 @@ data class RoarOptions @JvmOverloads constructor(
   val lowPriority: Boolean = true,
   val npuWaitMs: Int = 250,
   val strict: Boolean? = null,
+  val skipRoutes: Set<Route> = emptySet(),
 )
 
 /** Options passed to [Roar.transcribe]. */
@@ -265,3 +266,31 @@ data class ModelState(
 /** Normalizes a language tag (trimmed, lowercase, or null if blank). */
 internal fun normalizeLanguage(language: String?): String? =
   language?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
+private val ALL_CONCRETE_ROUTES = listOf(Route.NPU, Route.GPU, Route.CPU)
+
+/** Returns the `roar_options.skip_routes` bit for this [Route] (`1 << ordinal`). */
+internal fun Route.skipBit(): Int = 1 shl ordinal
+
+/**
+ * Validates and encodes [skipRoutes] into the `roar_options.skip_routes` bitmask.
+ * - Throws [RoarException] ([ErrorKind.INVALID_USE]) if [Route.AUTO] is in [skipRoutes].
+ * - For fixed (non-[Route.AUTO]) [route], ignores [skipRoutes] and returns `0`.
+ * - Under [Route.AUTO], throws [ErrorKind.INVALID_USE] if all three concrete routes are skipped.
+ */
+internal fun encodeSkipRoutes(route: Route, skipRoutes: Set<Route>): Int {
+  if (Route.AUTO in skipRoutes) {
+    throw RoarException.of(ErrorKind.INVALID_USE, "skipRoutes must not contain Route.AUTO")
+  }
+  if (route != Route.AUTO) {
+    return 0
+  }
+  if (skipRoutes.containsAll(ALL_CONCRETE_ROUTES)) {
+    throw RoarException.of(ErrorKind.INVALID_USE, "skipRoutes cannot skip all routes under Route.AUTO")
+  }
+  var mask = 0
+  for (r in skipRoutes) {
+    mask = mask or r.skipBit()
+  }
+  return mask
+}

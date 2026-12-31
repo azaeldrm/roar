@@ -67,6 +67,89 @@ class RoarEngineJniTest {
       RoarEngine.load(missing, RoarOptions(npuWaitMs = -5))
     }
     assertEquals(ErrorKind.INVALID_USE, badWait.kind)
+
+    val badAutoSkip = assertThrows(RoarException::class.java) {
+      RoarEngine.load(missing, RoarOptions(route = Route.AUTO, skipRoutes = setOf(Route.AUTO)))
+    }
+    assertEquals(ErrorKind.INVALID_USE, badAutoSkip.kind)
+
+    val badAllSkip = assertThrows(RoarException::class.java) {
+      RoarEngine.load(
+        missing,
+        RoarOptions(route = Route.AUTO, skipRoutes = setOf(Route.NPU, Route.GPU, Route.CPU)),
+      )
+    }
+    assertEquals(ErrorKind.INVALID_USE, badAllSkip.kind)
+  }
+
+  @Test fun skipRoutesEncodingAndZeroProbePlanWork() {
+    assertEquals(2, Route.NPU.skipBit())
+    assertEquals(4, Route.GPU.skipBit())
+    assertEquals(8, Route.CPU.skipBit())
+    assertEquals(0, encodeSkipRoutes(Route.AUTO, emptySet()))
+    assertEquals(2, encodeSkipRoutes(Route.AUTO, setOf(Route.NPU)))
+    assertEquals(4, encodeSkipRoutes(Route.AUTO, setOf(Route.GPU)))
+    assertEquals(8, encodeSkipRoutes(Route.AUTO, setOf(Route.CPU)))
+    assertEquals(6, encodeSkipRoutes(Route.AUTO, setOf(Route.NPU, Route.GPU)))
+    assertEquals(12, encodeSkipRoutes(Route.AUTO, setOf(Route.GPU, Route.CPU)))
+
+    // Fixed routes ignore skipRoutes (even all three concrete routes).
+    assertEquals(0, encodeSkipRoutes(Route.CPU, setOf(Route.NPU, Route.GPU, Route.CPU)))
+    assertEquals(0, encodeSkipRoutes(Route.NPU, setOf(Route.NPU)))
+    assertEquals(0, encodeSkipRoutes(Route.GPU, setOf(Route.GPU)))
+
+    // Route.AUTO is always rejected inside skipRoutes.
+    val autoErr = assertThrows(RoarException::class.java) {
+      encodeSkipRoutes(Route.AUTO, setOf(Route.AUTO))
+    }
+    assertEquals(ErrorKind.INVALID_USE, autoErr.kind)
+    val autoFixedErr = assertThrows(RoarException::class.java) {
+      encodeSkipRoutes(Route.CPU, setOf(Route.AUTO))
+    }
+    assertEquals(ErrorKind.INVALID_USE, autoFixedErr.kind)
+
+    // Skipping all three routes under AUTO is rejected.
+    val allErr = assertThrows(RoarException::class.java) {
+      encodeSkipRoutes(Route.AUTO, setOf(Route.NPU, Route.GPU, Route.CPU))
+    }
+    assertEquals(ErrorKind.INVALID_USE, allErr.kind)
+
+    // Zero-probe checks: skipped routes must invoke probe closures 0 times.
+    var npuProbes = 0
+    var gpuProbes = 0
+    val (npu1, gpu1) = RouteProbePlan.resolve(
+      RoarOptions(route = Route.AUTO, skipRoutes = setOf(Route.GPU)),
+      probeNpu = { npuProbes++; "npu" },
+      probeGpu = { gpuProbes++; "gpu" },
+    )
+    assertEquals("npu", npu1)
+    assertEquals(null, gpu1)
+    assertEquals(1, npuProbes)
+    assertEquals(0, gpuProbes)
+
+    npuProbes = 0
+    gpuProbes = 0
+    val (npu2, gpu2) = RouteProbePlan.resolve(
+      RoarOptions(route = Route.AUTO, skipRoutes = setOf(Route.NPU)),
+      probeNpu = { npuProbes++; "npu" },
+      probeGpu = { gpuProbes++; "gpu" },
+    )
+    assertEquals(null, npu2)
+    assertEquals("gpu", gpu2)
+    assertEquals(0, npuProbes)
+    assertEquals(1, gpuProbes)
+
+    npuProbes = 0
+    gpuProbes = 0
+    assertThrows(RoarException::class.java) {
+      RouteProbePlan.resolve(
+        RoarOptions(route = Route.AUTO, skipRoutes = setOf(Route.NPU, Route.GPU, Route.CPU)),
+        probeNpu = { npuProbes++; "npu" },
+        probeGpu = { gpuProbes++; "gpu" },
+      )
+    }
+    assertEquals(0, npuProbes)
+    assertEquals(0, gpuProbes)
   }
 
   @Test fun setLoggerSetsAndClearsWithoutCrashing() {

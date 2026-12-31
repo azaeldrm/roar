@@ -84,6 +84,7 @@ final class _WorkerInit {
     required this.pipelineCacheDir,
     required this.strict,
     required this.disableVulkan,
+    required this.skipRoutesMask,
     required this.replyPort,
   });
 
@@ -97,6 +98,7 @@ final class _WorkerInit {
   final String? pipelineCacheDir;
   final bool? strict;
   final bool disableVulkan;
+  final int skipRoutesMask;
   final SendPort replyPort;
 }
 
@@ -271,6 +273,7 @@ void _workerMain(_WorkerInit init) {
     ref.pipelineCacheDir = pipelineCacheDirPtr;
     ref.strict = init.strict == null ? -1 : (init.strict! ? 1 : 0);
     ref.disableVulkan = init.disableVulkan ? 1 : 0;
+    ref.skipRoutes = init.skipRoutesMask;
 
     final status = bindings.load(paramsPtr, engineOut);
     if (status != 0 || engineOut.value == nullptr) {

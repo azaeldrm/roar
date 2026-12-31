@@ -179,6 +179,7 @@ pub fn transcribe_file(
         pipeline_cache_dir: options.pipeline_cache_dir.clone(),
         strict: if strict { 1i32 } else { 0i32 },
         disable_vulkan: options.disable_vulkan,
+        skip_routes: options.skip_routes,
     })?
     defer engine.close()
 

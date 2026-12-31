@@ -258,7 +258,27 @@ abstract final class RoarFlutter {
     String? libraryPath,
   }) async {
     final route = options.route;
+    if (options.skipRoutes.contains(Route.auto)) {
+      throw RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        'skipRoutes must not contain Route.auto',
+      );
+    }
+    final effectiveSkip =
+        route == Route.auto ? options.skipRoutes : const <Route>{};
+    if (route == Route.auto &&
+        effectiveSkip.contains(Route.npu) &&
+        effectiveSkip.contains(Route.gpu) &&
+        effectiveSkip.contains(Route.cpu)) {
+      throw RoarVoiceError.core(
+        ErrorKind.invalidUse,
+        'skipRoutes cannot skip all routes under Route.auto',
+      );
+    }
     final ffiRoute = dart_ffi.Route.values[route.index];
+    final ffiSkipRoutes = options.skipRoutes
+        .map((r) => dart_ffi.Route.values[r.index])
+        .toSet();
     if (!_isAndroid) {
       final lib = openLibrary(path: libraryPath);
       final inner = await dart_ffi.RoarEngine.load(
@@ -271,6 +291,7 @@ abstract final class RoarFlutter {
           dspLibDir: dspLibDir,
           pipelineCacheDir: pipelineCacheDir,
           strict: options.strict,
+          skipRoutes: ffiSkipRoutes,
         ),
         library: lib,
       );
@@ -284,7 +305,8 @@ abstract final class RoarFlutter {
 
     final needsDsp =
         desired == RoarAndroidLibrary.hexagon &&
-        (route == Route.npu || route == Route.auto);
+        (route == Route.npu ||
+            (route == Route.auto && !effectiveSkip.contains(Route.npu)));
     final effectiveDspDir = dspLibDir ?? (needsDsp ? env.dspLibDir : null);
 
     if (route == Route.npu &&
@@ -298,8 +320,10 @@ abstract final class RoarFlutter {
     }
 
     final needsVulkanCache =
-        desired == RoarAndroidLibrary.vulkan ||
-        desired == RoarAndroidLibrary.hexagon;
+        (desired == RoarAndroidLibrary.vulkan ||
+            desired == RoarAndroidLibrary.hexagon) &&
+        (route == Route.gpu ||
+            (route == Route.auto && !effectiveSkip.contains(Route.gpu)));
 
     final effectiveOptions = dart_ffi.RoarOptions(
       modelPath: modelPath,
@@ -311,6 +335,7 @@ abstract final class RoarFlutter {
       pipelineCacheDir:
           pipelineCacheDir ?? (needsVulkanCache ? env.vulkanCacheDir : null),
       strict: options.strict,
+      skipRoutes: ffiSkipRoutes,
     );
 
     final lib = openLibrary(

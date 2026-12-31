@@ -487,6 +487,7 @@ private fun testOptionAndSamplesParsing() {
             "lowPriority" to false,
             "npuWaitMs" to 500,
             "strict" to true,
+            "skipRoutes" to listOf("gpu", "CPU"),
         ),
     )
     checkEq(Route.NPU, roarOpts.route)
@@ -494,6 +495,31 @@ private fun testOptionAndSamplesParsing() {
     checkFalse(roarOpts.lowPriority)
     checkEq(500, roarOpts.npuWaitMs)
     checkEq(true, roarOpts.strict)
+    checkEq(setOf(Route.GPU, Route.CPU), roarOpts.skipRoutes)
+
+    var threwBadSkipType = false
+    try {
+        RoarContract.parseRoarOptions(mapOf("skipRoutes" to "GPU"))
+    } catch (e: RoarException) {
+        threwBadSkipType = e.kind == ErrorKind.INVALID_USE
+    }
+    checkTrue(threwBadSkipType, "non-list skipRoutes throws INVALID_USE")
+
+    var threwBadSkipEntry = false
+    try {
+        RoarContract.parseRoarOptions(mapOf("skipRoutes" to listOf(123)))
+    } catch (e: RoarException) {
+        threwBadSkipEntry = e.kind == ErrorKind.INVALID_USE
+    }
+    checkTrue(threwBadSkipEntry, "non-string skipRoutes entry throws INVALID_USE")
+
+    var threwUnknownSkip = false
+    try {
+        RoarContract.parseRoarOptions(mapOf("skipRoutes" to listOf("OPENCL")))
+    } catch (e: RoarException) {
+        threwUnknownSkip = e.kind == ErrorKind.INVALID_USE
+    }
+    checkTrue(threwUnknownSkip, "unknown route in skipRoutes throws INVALID_USE")
 
     val txOpts = RoarContract.parseTranscribeOptions(
         mapOf("job" to 9L, "hints" to "Roar", "language" to "en", "strict" to false),

@@ -495,6 +495,7 @@ roar_options opts;
 roar_options_init(&opts, sizeof(opts));
 opts.model_path = "cohere-transcribe-2.0-nano-Q8_0.gguf";
 opts.route = ROAR_ROUTE_AUTO; /* or ROAR_ROUTE_NPU / ROAR_ROUTE_GPU / ROAR_ROUTE_CPU */
+opts.skip_routes = 0; /* bitmask of (1 << roar_route) for AUTO to skip: NPU=2, GPU=4, CPU=8 */
 opts.pipeline_cache_dir = "/path/to/app/cache/vulkan-pipelines";
 opts.dsp_lib_dir = "/path/to/app/files/dsp"; /* only needed for ROAR_ROUTE_NPU */
 

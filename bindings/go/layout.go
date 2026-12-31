@@ -82,6 +82,7 @@ func cStructLayouts() map[string]cStructLayout {
 				"pipeline_cache_dir": {unsafe.Offsetof(op.pipeline_cache_dir), unsafe.Sizeof(op.pipeline_cache_dir)},
 				"strict":             {unsafe.Offsetof(op.strict), unsafe.Sizeof(op.strict)},
 				"disable_vulkan":     {unsafe.Offsetof(op.disable_vulkan), unsafe.Sizeof(op.disable_vulkan)},
+				"skip_routes":        {unsafe.Offsetof(op.skip_routes), unsafe.Sizeof(op.skip_routes)},
 			},
 		},
 		"roar_transcribe_params": {

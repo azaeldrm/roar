@@ -117,6 +117,9 @@ final class RoarOptionsNative extends Struct {
 
   @Int32()
   external int disableVulkan;
+
+  @Int32()
+  external int skipRoutes;
 }
 
 /// Native C struct layout for `roar_transcribe_params`.

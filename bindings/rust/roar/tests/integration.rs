@@ -357,6 +357,38 @@ fn interior_nul_strings_are_rejected() {
 }
 
 #[test]
+fn skip_routes_validation_rejects_auto_and_all_routes() {
+    assert_eq!(
+        RoarOptions::new("nonexistent-model-file-for-test.gguf")
+            .route(Route::Auto)
+            .skip_route(Route::Auto)
+            .load()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidUse
+    );
+    assert_eq!(
+        RoarOptions::new("nonexistent-model-file-for-test.gguf")
+            .route(Route::Auto)
+            .skip_routes([Route::Npu, Route::Gpu, Route::Cpu])
+            .load()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidUse
+    );
+    // Fixed route ignores skip_routes, so load proceeds to model file check (ModelInvalid).
+    assert_eq!(
+        RoarOptions::new("nonexistent-model-file-for-test.gguf")
+            .route(Route::Cpu)
+            .skip_routes([Route::Npu, Route::Gpu, Route::Cpu])
+            .load()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ModelInvalid
+    );
+}
+
+#[test]
 fn transcribe_result_debug_hides_spoken_words() {
     let sentinel = "PRIVATE_SENTINEL_SPOKEN_WORDS";
     let r = TranscribeResult {

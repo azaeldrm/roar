@@ -376,6 +376,11 @@ fn struct_layouts_match_lp64_json() {
                 offset_of!(roar_options, disable_vulkan),
                 size_of::<i32>(),
             ),
+            (
+                "skip_routes",
+                offset_of!(roar_options, skip_routes),
+                size_of::<i32>(),
+            ),
         ],
     );
 
