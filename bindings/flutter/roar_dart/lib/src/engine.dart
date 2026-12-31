@@ -243,7 +243,7 @@ final class RoarEngine {
       return Route.cpu;
     }
     return Route.fromCode(
-      _library.bindings.engineRoute(
+      _library.bindings.activeRoute(
         Pointer<RoarEngineOpaque>.fromAddress(addr),
       ),
     );

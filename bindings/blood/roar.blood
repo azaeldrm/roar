@@ -778,9 +778,9 @@ pub fn Engine.load(config: EngineConfig) -> Engine needs { Native } fails { Erro
     Engine { guard: HandleGuard.open(), raw }
 }
 
-/// Active route loaded for the engine (`roar_engine_route`).
+/// Active route loaded for the engine (`roar_active_route`).
 pub fn Engine.route(e: Engine) -> Route needs { Native } {
-    Route.from_i32(Native.engine_route(e.raw))
+    Route.from_i32(Native.active_route(e.raw))
 }
 
 /// Model metadata for the loaded engine (`roar_get_model_info`).

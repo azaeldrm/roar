@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use roar::engine::{
     engine_load_with_factory, engine_load_with_factory_and_cooldown, roar_cancel,
-    roar_engine_route, roar_hardware_listener_set, roar_is_hardware_yielded, roar_load,
+    roar_active_route, roar_hardware_listener_set, roar_is_hardware_yielded, roar_load,
     roar_options_init, roar_resume, roar_result_free, roar_result_init, roar_transcribe,
     roar_transcribe_params_init, roar_unload, roar_verify_model, roar_yield, ModelFactory,
     RoarEngine,
@@ -538,7 +538,7 @@ fn checklist_d_busy_past_wait_falls_back_then_next_job_returns_to_npu_without_re
     assert_eq!(res1.route, ROAR_ROUTE_GPU);
     assert_eq!(res1.fell_back, 1);
     assert_eq!(res1.fallback_reason, ROAR_REASON_NPU_BUSY);
-    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
     assert_eq!(state.peak_live_models.load(Ordering::Acquire), 1);
 
     // Next job finds NPU free and returns automatically without app reloading.
@@ -547,7 +547,7 @@ fn checklist_d_busy_past_wait_falls_back_then_next_job_returns_to_npu_without_re
     assert_eq!(st2, ROAR_OK);
     assert_eq!(res2.route, ROAR_ROUTE_NPU);
     assert_eq!(res2.fell_back, 0);
-    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
     assert_eq!(state.peak_live_models.load(Ordering::Acquire), 1);
 
     let evs = rec.wait_for(
@@ -580,7 +580,7 @@ fn checklist_d_busy_past_wait_falls_back_then_next_job_returns_to_npu_without_re
     let eng_p = load_sim_engine(state_p.clone(), Route::Npu, 20);
     let (stp1, mut resp1) = run_clip(eng_p, &speech(1600));
     assert_eq!(stp1, ROAR_ERR_NPU_BUSY);
-    assert_eq!(unsafe { roar_engine_route(eng_p) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng_p) }, ROAR_ROUTE_NPU);
     state_p.outcomes.lock().unwrap().clear();
     let (stp2, mut resp2) = run_clip(eng_p, &speech(1600));
     assert_eq!(stp2, ROAR_OK);
@@ -594,7 +594,7 @@ fn checklist_d_busy_past_wait_falls_back_then_next_job_returns_to_npu_without_re
 
 #[test]
 fn checklist_e_hang_over_watchdog_drops_npu_auto_and_pinned() {
-    // AUTO: emits NPU_DROPPED with new route GPU, updates roar_engine_route, finishes job on GPU.
+    // AUTO: emits NPU_DROPPED with new route GPU, updates roar_active_route, finishes job on GPU.
     let state = SimNpuState::new();
     state.push_outcomes([TakeOutcome::Hung(Duration::from_millis(400))]);
     let eng = load_sim_engine(state.clone(), Route::Auto, 250);
@@ -606,7 +606,7 @@ fn checklist_e_hang_over_watchdog_drops_npu_auto_and_pinned() {
     assert_eq!(res.route, ROAR_ROUTE_GPU);
     assert_eq!(res.fell_back, 1);
     assert_eq!(res.fallback_reason, ROAR_REASON_NPU_FAILED);
-    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_GPU);
 
     let evs = rec.wait_for(
         |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
@@ -629,7 +629,7 @@ fn checklist_e_hang_over_watchdog_drops_npu_auto_and_pinned() {
 
     let (stp1, mut resp1) = run_clip(eng_p, &speech(1600));
     assert_eq!(stp1, ROAR_ERR_TIMEOUT);
-    assert_eq!(unsafe { roar_engine_route(eng_p) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng_p) }, ROAR_ROUTE_NPU);
     let evs_p = rec_p.wait_for(
         |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
         Duration::from_millis(300),
@@ -654,7 +654,7 @@ fn checklist_f_busy_at_load_succeeds_holds_nothing_and_first_job_uses_npu() {
     let state = SimNpuState::new();
     state.busy_at_load.store(true, Ordering::Release);
     let eng = load_sim_engine(state.clone(), Route::Auto, 200);
-    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
     assert_eq!(state.npu_loads.load(Ordering::Acquire), 1);
     assert_eq!(state.gpu_loads.load(Ordering::Acquire), 1);
     assert_eq!(state.active_holds.load(Ordering::Acquire), 0);
@@ -1324,7 +1324,7 @@ fn regression_p1_2_rule8_per_job_across_auto_swaps() {
     let (st_s, mut res_s) = run_clip(eng_single, &long_pcm);
     assert_eq!(st_s, ROAR_OK);
     assert_eq!(res_s.route, ROAR_ROUTE_GPU);
-    assert_eq!(unsafe { roar_engine_route(eng_single) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng_single) }, ROAR_ROUTE_NPU);
     assert!(
         state_single.npu_loads.load(Ordering::Acquire) >= 2,
         "expected mid-job retry to hit NPU again within the single job"
@@ -1356,12 +1356,12 @@ fn regression_p1_2_rule8_per_job_across_auto_swaps() {
     let (st1, mut res1) = run_clip(eng_auto, &speech(1600));
     assert_eq!(st1, ROAR_OK);
     assert_eq!(res1.route, ROAR_ROUTE_GPU);
-    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng_auto) }, ROAR_ROUTE_NPU);
     // Job 2: swaps back to NPU, all-free busy -> falls back to GPU (count = 2), NOT dropped.
     let (st2, mut res2) = run_clip(eng_auto, &speech(1600));
     assert_eq!(st2, ROAR_OK);
     assert_eq!(res2.route, ROAR_ROUTE_GPU);
-    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng_auto) }, ROAR_ROUTE_NPU);
     thread::sleep(Duration::from_millis(20));
     assert!(
         !rec_auto
@@ -1374,7 +1374,7 @@ fn regression_p1_2_rule8_per_job_across_auto_swaps() {
     let (st3, mut res3) = run_clip(eng_auto, &speech(1600));
     assert_eq!(st3, ROAR_OK);
     assert_eq!(res3.route, ROAR_ROUTE_GPU);
-    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_active_route(eng_auto) }, ROAR_ROUTE_GPU);
     let evs = rec_auto.wait_for(
         |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
         Duration::from_millis(300),
@@ -1536,7 +1536,7 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     assert_eq!(res.fell_back, 1);
     assert_eq!(res.fallback_reason, ROAR_REASON_NPU_BUSY);
     assert_eq!(res.route, ROAR_ROUTE_NPU);
-    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
     assert_eq!(state.gpu_runs.load(Ordering::Acquire), 2);
     assert_eq!(state.npu_runs.load(Ordering::Acquire), 1);
     assert_eq!(state.probe_calls.load(Ordering::Acquire), 1);

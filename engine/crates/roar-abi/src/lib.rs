@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 pub use engine::{
-    roar_cancel, roar_engine_route, roar_get_model_info, roar_hardware_listener_set,
+    roar_active_route, roar_cancel, roar_get_model_info, roar_hardware_listener_set,
     roar_is_hardware_yielded, roar_is_supported, roar_load, roar_options_init, roar_result_free,
     roar_result_init, roar_resume, roar_transcribe, roar_transcribe_params_init, roar_unload,
     roar_verify_model, roar_yield, RoarEngine,

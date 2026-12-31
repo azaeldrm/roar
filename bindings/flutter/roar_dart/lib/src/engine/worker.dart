@@ -529,7 +529,7 @@ _LiveStepReply _executeLiveStep(
           final textPtr = txStatus == 0 ? rRef.text : nullptr;
           final langPtr = txStatus == 0 ? rRef.language : nullptr;
           final routeCode =
-              txStatus == 0 ? rRef.route : bindings.engineRoute(engine);
+              txStatus == 0 ? rRef.route : bindings.activeRoute(engine);
           final accepted = bindings.liveAccept(
             live,
             textPtr,

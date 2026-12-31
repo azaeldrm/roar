@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{
-    roar_cancel, roar_engine_route, roar_is_hardware_yielded, roar_is_supported, roar_load,
+    roar_active_route, roar_cancel, roar_is_hardware_yielded, roar_is_supported, roar_load,
     roar_options_init, roar_result_free, roar_result_init, roar_resume, roar_transcribe,
     roar_transcribe_params_init, roar_unload, roar_verify_model, roar_yield, RoarEngine,
 };
@@ -565,7 +565,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineRoute(
             if handle == 0 {
                 return 0;
             }
-            roar_engine_route(handle as usize as *const RoarEngine)
+            roar_active_route(handle as usize as *const RoarEngine)
         })
     }
 }

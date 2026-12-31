@@ -242,7 +242,7 @@ pub struct ModelInfo {
     pub name: str,
     pub family: str,
     pub license: str,
-    pub memory_bytes: u64,
+    pub memory_bytes: i64,
     pub file_name: str,
     pub size: u64,
     pub sha256: str,

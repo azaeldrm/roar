@@ -16,7 +16,7 @@ pub struct ModelInfo {
     /// SPDX license identifier (empty for unknown non-catalog files).
     pub license: String,
     /// Rough RAM footprint in bytes while loaded (`0` if unknown).
-    pub memory_bytes: u64,
+    pub memory_bytes: i64,
     /// Installed GGUF file name.
     pub file_name: String,
     /// File size in bytes.

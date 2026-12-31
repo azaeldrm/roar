@@ -153,11 +153,11 @@ final class RoarBindings {
               Pointer<Void>,
             )
           >('roar_hardware_listener_set'),
-      engineRoute = dylib
+      activeRoute = dylib
           .lookupFunction<
             Int32 Function(Pointer<RoarEngineOpaque>),
             int Function(Pointer<RoarEngineOpaque>)
-          >('roar_engine_route'),
+          >('roar_active_route'),
       isHardwareYielded = dylib
           .lookupFunction<
             Int32 Function(Pointer<RoarEngineOpaque>),
@@ -513,7 +513,7 @@ final class RoarBindings {
     'roar_chunker_free',
     'roar_chunker_params_init',
     'roar_chunker_speech_span',
-    'roar_engine_route',
+    'roar_active_route',
     'roar_finish_init',
     'roar_get_model_info',
     'roar_hardware_listener_set',
@@ -621,7 +621,7 @@ final class RoarBindings {
     Pointer<Void> user,
   )
   hardwareListenerSet;
-  final int Function(Pointer<RoarEngineOpaque> engine) engineRoute;
+  final int Function(Pointer<RoarEngineOpaque> engine) activeRoute;
   final int Function(Pointer<RoarEngineOpaque> engine) isHardwareYielded;
   final int Function(int route, Pointer<Utf8> dspLibDir) isSupported;
   final int Function(

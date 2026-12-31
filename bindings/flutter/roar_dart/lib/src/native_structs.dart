@@ -64,7 +64,7 @@ final class RoarModelInfoNative extends Struct {
 
   external Pointer<Utf8> license;
 
-  @Uint64()
+  @Int64()
   external int memoryBytes;
 
   external Pointer<Utf8> fileName;

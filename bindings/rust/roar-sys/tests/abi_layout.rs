@@ -821,7 +821,7 @@ fn all_62_symbols_link() {
         roar_yield as *const () as usize,
         roar_resume as *const () as usize,
         roar_hardware_listener_set as *const () as usize,
-        roar_engine_route as *const () as usize,
+        roar_active_route as *const () as usize,
         roar_is_hardware_yielded as *const () as usize,
         roar_is_supported as *const () as usize,
         roar_wav_samples as *const () as usize,

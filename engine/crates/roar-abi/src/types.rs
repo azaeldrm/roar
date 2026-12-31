@@ -91,7 +91,7 @@ pub struct RoarModelInfo {
     pub name: *const c_char,
     pub family: *const c_char,
     pub license: *const c_char,
-    pub memory_bytes: u64,
+    pub memory_bytes: i64,
     pub file_name: *const c_char,
     pub size: u64,
     pub sha256: *const c_char,

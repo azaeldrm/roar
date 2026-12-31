@@ -119,7 +119,7 @@ typedef struct roar_model_info {
     const char *name;
     const char *family;
     const char *license;
-    uint64_t memory_bytes;
+    int64_t memory_bytes;
     const char *file_name;
     uint64_t size;
     const char *sha256;
@@ -197,7 +197,7 @@ ROAR_API roar_status roar_yield(roar_engine *engine, int32_t timeout_ms);
 ROAR_API roar_status roar_resume(roar_engine *engine);
 ROAR_API void roar_hardware_listener_set(roar_engine *engine, roar_hardware_fn fn, void *user);
 
-ROAR_API roar_route roar_engine_route(const roar_engine *engine);
+ROAR_API roar_route roar_active_route(const roar_engine *engine);
 ROAR_API int32_t roar_is_hardware_yielded(const roar_engine *engine);
 ROAR_API int32_t roar_is_supported(roar_route route, const char *dsp_lib_dir);
 

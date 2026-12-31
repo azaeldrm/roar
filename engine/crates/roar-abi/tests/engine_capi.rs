@@ -216,7 +216,7 @@ fn null_struct_size_verify_and_model_info() {
         roar_result_free(ptr::null_mut());
         roar_unload(ptr::null_mut());
         roar_cancel(ptr::null_mut(), 1);
-        assert_eq!(roar_engine_route(ptr::null()), ROAR_ROUTE_CPU);
+        assert_eq!(roar_active_route(ptr::null()), ROAR_ROUTE_CPU);
         assert_eq!(roar_is_hardware_yielded(ptr::null()), 0);
         assert_eq!(roar_is_supported(ROAR_ROUTE_CPU, ptr::null()), 1);
         assert_eq!(roar_is_supported(ROAR_ROUTE_AUTO, ptr::null()), 1);

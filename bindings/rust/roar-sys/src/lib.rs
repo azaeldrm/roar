@@ -138,7 +138,7 @@ pub struct roar_model_info {
     pub name: *const c_char,
     pub family: *const c_char,
     pub license: *const c_char,
-    pub memory_bytes: u64,
+    pub memory_bytes: i64,
     pub file_name: *const c_char,
     pub size: u64,
     pub sha256: *const c_char,
@@ -340,7 +340,7 @@ extern "C" {
         user: *mut c_void,
     );
 
-    pub fn roar_engine_route(engine: *const roar_engine) -> roar_route;
+    pub fn roar_active_route(engine: *const roar_engine) -> roar_route;
     pub fn roar_is_hardware_yielded(engine: *const roar_engine) -> i32;
     pub fn roar_is_supported(route: roar_route, dsp_lib_dir: *const c_char) -> i32;
 

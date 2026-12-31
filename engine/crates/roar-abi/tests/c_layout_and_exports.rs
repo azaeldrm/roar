@@ -217,6 +217,14 @@ int main(void) {{
     CHECK_OFF(roar_live_job, hints, {lj_hints});
     CHECK_OFF(roar_live_job, language, {lj_language});
 
+    {{
+        roar_model_info mi_check;
+        int64_t *mem_ptr = &mi_check.memory_bytes;
+        (void)mem_ptr;
+        (void)sizeof(0 ? roar_active_route : (roar_route (*)(const roar_engine *))0);
+        (void)sizeof(0 ? roar_is_hardware_yielded : (int32_t (*)(const roar_engine *))0);
+    }}
+
     return 0;
 }}
 "#,
@@ -434,7 +442,7 @@ fn cdylib_exports_only_expected_roar_symbols() {
         "roar_yield",
         "roar_resume",
         "roar_hardware_listener_set",
-        "roar_engine_route",
+        "roar_active_route",
         "roar_is_hardware_yielded",
         "roar_is_supported",
         "roar_wav_samples",

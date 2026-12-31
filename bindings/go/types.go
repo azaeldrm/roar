@@ -165,7 +165,7 @@ type ModelInfo struct {
 	Name        string
 	Family      string
 	License     string
-	MemoryBytes uint64
+	MemoryBytes int64
 	FileName    string
 	Size        uint64
 	SHA256      string

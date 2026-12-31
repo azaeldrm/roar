@@ -45,7 +45,7 @@ priv struct RawModelInfo {
     name: std.ffi.CSize,
     family: std.ffi.CSize,
     license: std.ffi.CSize,
-    memory_bytes: u64,
+    memory_bytes: i64,
     file_name: std.ffi.CSize,
     size: u64,
     sha256: std.ffi.CSize,
@@ -241,7 +241,7 @@ pub shareable extern service Native {
         cb: Option<std.ffi.CFn<fn(Option<RawAddr>, Option<RawAddr>) -> ()>>,
         user: Option<RawAddr>,
     ) = "roar_hardware_listener_set";
-    priv fn engine_route(engine: RawEngine) -> i32 = "roar_engine_route";
+    priv fn active_route(engine: RawEngine) -> i32 = "roar_active_route";
     priv fn is_hardware_yielded(engine: RawEngine) -> i32 = "roar_is_hardware_yielded";
     priv fn is_supported(route: i32, dsp_lib_dir: Option<std.ffi.CStr>) -> i32 = "roar_is_supported";
 
@@ -432,7 +432,7 @@ priv fn raw_model_info_zero() -> RawModelInfo {
         name: z,
         family: z,
         license: z,
-        memory_bytes: 0u64,
+        memory_bytes: 0i64,
         file_name: z,
         size: 0u64,
         sha256: z,

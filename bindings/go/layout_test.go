@@ -107,7 +107,7 @@ func TestSymbolCoverage(t *testing.T) {
 		"roar_chunker_free",
 		"roar_chunker_params_init",
 		"roar_chunker_speech_span",
-		"roar_engine_route",
+		"roar_active_route",
 		"roar_finish_init",
 		"roar_get_model_info",
 		"roar_hardware_listener_set",

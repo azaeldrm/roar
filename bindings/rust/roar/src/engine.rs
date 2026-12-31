@@ -616,8 +616,8 @@ impl Engine {
     pub fn route(&self) -> Route {
         let guard = self.handle.read().unwrap_or_else(|e| e.into_inner());
         let ptr = guard.map_or(ptr::null(), |p| p.as_ptr().cast_const());
-        // SAFETY: `roar_engine_route` accepts a valid pointer or NULL (returning CPU).
-        Route::from_raw(unsafe { roar_sys::roar_engine_route(ptr) })
+        // SAFETY: `roar_active_route` accepts a valid pointer or NULL (returning CPU).
+        Route::from_raw(unsafe { roar_sys::roar_active_route(ptr) })
     }
 
     /// Returns `true` if [`Engine::close`] has been called.

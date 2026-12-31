@@ -10,7 +10,7 @@ import "unsafe"
 
 func modelInfoFromC(info *C.roar_model_info) ModelInfo {
 	m := ModelInfo{
-		MemoryBytes: uint64(info.memory_bytes),
+		MemoryBytes: int64(info.memory_bytes),
 		Size:        uint64(info.size),
 		GPU:         info.gpu != 0,
 		Hints:       info.hints != 0,

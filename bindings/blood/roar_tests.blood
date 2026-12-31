@@ -195,7 +195,7 @@ test "all 13 C struct sizes, alignments, and field offsets match layout-lp64.jso
         mi.name = s64; assert_field_layout(f_mi, "name", mi0, dump_model_info(mi))?; mi.name = z64
         mi.family = s64; assert_field_layout(f_mi, "family", mi0, dump_model_info(mi))?; mi.family = z64
         mi.license = s64; assert_field_layout(f_mi, "license", mi0, dump_model_info(mi))?; mi.license = z64
-        mi.memory_bytes = u64_all; assert_field_layout(f_mi, "memory_bytes", mi0, dump_model_info(mi))?; mi.memory_bytes = 0u64
+        mi.memory_bytes = i64_all; assert_field_layout(f_mi, "memory_bytes", mi0, dump_model_info(mi))?; mi.memory_bytes = 0i64
         mi.file_name = s64; assert_field_layout(f_mi, "file_name", mi0, dump_model_info(mi))?; mi.file_name = z64
         mi.size = u64_all; assert_field_layout(f_mi, "size", mi0, dump_model_info(mi))?; mi.size = 0u64
         mi.sha256 = s64; assert_field_layout(f_mi, "sha256", mi0, dump_model_info(mi))?; mi.sha256 = z64

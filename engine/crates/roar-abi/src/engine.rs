@@ -286,7 +286,7 @@ struct OwnedModelInfo {
     file_name: CString,
     sha256: CString,
     url: CString,
-    memory_bytes: u64,
+    memory_bytes: i64,
     size: u64,
     gpu: i32,
     hints: i32,
@@ -316,11 +316,12 @@ impl OwnedModelInfo {
             summary.and_then(|s| model_find_by_size(s.file_size))
         });
 
-        let memory_bytes = if model_mem > 0 {
+        let memory_bytes_u64 = if model_mem > 0 {
             model_mem
         } else {
             summary.map_or(0, |s| s.estimated_memory_bytes)
         };
+        let memory_bytes = i64::try_from(memory_bytes_u64).unwrap_or(i64::MAX);
 
         if let Some(entry) = catalog_entry {
             Self {
@@ -1654,7 +1655,7 @@ impl RoarEngine {
         &str,
         &str,
         &str,
-        u64,
+        i64,
         &str,
         u64,
         &str,
@@ -2264,7 +2265,7 @@ pub unsafe extern "C" fn roar_hardware_listener_set(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn roar_engine_route(engine: *const RoarEngine) -> i32 {
+pub unsafe extern "C" fn roar_active_route(engine: *const RoarEngine) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if engine.is_null() {
             ROAR_ROUTE_CPU

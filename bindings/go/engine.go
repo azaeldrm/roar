@@ -347,7 +347,7 @@ func (e *Engine) Route() Route {
 	if e.closed.Load() || e.h.ptr == nil {
 		return RouteCPU
 	}
-	r := Route(C.roar_engine_route(e.h.ptr))
+	r := Route(C.roar_active_route(e.h.ptr))
 	runtime.KeepAlive(e)
 	return r
 }

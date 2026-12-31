@@ -281,6 +281,9 @@ class SharedEngineContractTest {
       "ROAR_API roar_status roar_yield(roar_engine *engine, int32_t timeout_ms);",
       "ROAR_API roar_status roar_resume(roar_engine *engine);",
       "ROAR_API void roar_hardware_listener_set(roar_engine *engine, roar_hardware_fn fn, void *user);",
+      "ROAR_API roar_route roar_active_route(const roar_engine *engine);",
+      "ROAR_API int32_t roar_is_hardware_yielded(const roar_engine *engine);",
+      "int64_t memory_bytes;",
     )
     for (sig in signatures) {
       assertTrue("core/include/roar.h missing exact signature: $sig", header.contains(sig))

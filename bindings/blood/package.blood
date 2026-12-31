@@ -29,7 +29,7 @@ Package {
             "roar_yield",
             "roar_resume",
             "roar_hardware_listener_set",
-            "roar_engine_route",
+            "roar_active_route",
             "roar_is_hardware_yielded",
             "roar_is_supported",
             "roar_wav_samples",

@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use roar::audio::{roar_wav_read, roar_wav_samples};
 use roar::engine::{
-    roar_engine_route, roar_load, roar_options_init, roar_result_free, roar_result_init,
+    roar_active_route, roar_load, roar_options_init, roar_result_free, roar_result_init,
     roar_transcribe, roar_transcribe_params_init, roar_unload,
 };
 use roar::log::roar_log_set;
@@ -523,7 +523,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         println!(
             "{{\"event\":\"load\",\"model\":\"{}\",\"route\":{},\"decoder\":{},\"threads\":{},\"load_ms\":{:.1},\"rss_kb\":{},\"peak_kb\":{}}}",
             json_escape(model_name),
-            roar_engine_route(engine),
+            roar_active_route(engine),
             json_escape(&decoder),
             threads,
             load_ms,
