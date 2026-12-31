@@ -23,11 +23,12 @@ mod tests {
 
     use crate::fastrpc::{as_bytes, DspSlab, DspTransport};
     use crate::wire::{
-        RoarWhisperDecodeBatchIn, RoarWhisperDecodeBatchOut, RoarWhisperDecodeIn,
-        RoarWhisperDecodeOut, RoarWhisperEncodeIn, RoarWhisperEncodeOut, RoarWhisperModelDesc,
-        ROAR_DSP_METHOD_SHUTDOWN, ROAR_DSP_METHOD_WHISPER_DECODE_BATCH,
-        ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK, ROAR_DSP_METHOD_WHISPER_ENCODE,
-        ROAR_WDEC_FLAG_ALLOW_HMX, ROAR_WDEC_FLAG_FIRST_CHUNK, ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY,
+        RoarDspInitIn, RoarDspInitOut, RoarWhisperDecodeBatchIn, RoarWhisperDecodeBatchOut,
+        RoarWhisperDecodeIn, RoarWhisperDecodeOut, RoarWhisperEncodeIn, RoarWhisperEncodeOut,
+        RoarWhisperModelDesc, ROAR_DSP_METHOD_INIT, ROAR_DSP_METHOD_SHUTDOWN,
+        ROAR_DSP_METHOD_WHISPER_DECODE_BATCH, ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK,
+        ROAR_DSP_METHOD_WHISPER_ENCODE, ROAR_WDEC_FLAG_ALLOW_HMX, ROAR_WDEC_FLAG_FIRST_CHUNK,
+        ROAR_WDEC_FLAG_RETURN_LOGITS_ONLY,
     };
 
     use super::WhisperDspModel;
@@ -68,6 +69,9 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        init_calls: usize,
+        shutdown_calls: usize,
+        fail_encode: bool,
         encode_calls: usize,
         encode_lane_vas: Vec<u64>,
         decode_calls: usize,
@@ -126,7 +130,30 @@ mod tests {
 
         fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()> {
             match method {
+                ROAR_DSP_METHOD_INIT => {
+                    self.state.lock().unwrap().init_calls += 1;
+                    let req_vtcm = ins
+                        .first()
+                        .filter(|b| b.len() >= std::mem::size_of::<RoarDspInitIn>())
+                        .map(|b| unsafe {
+                            std::ptr::read_unaligned(b.as_ptr().cast::<RoarDspInitIn>())
+                                .req_vtcm_bytes
+                        })
+                        .unwrap_or(0);
+                    let out = RoarDspInitOut {
+                        status: 0,
+                        vtcm_bytes: req_vtcm.max(8 * 1024 * 1024),
+                        n_threads: 4,
+                        hmx_ok: 1,
+                        udma_ok: 1,
+                        ..RoarDspInitOut::default()
+                    };
+                    let bytes = as_bytes(&out);
+                    outs[0][..bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                }
                 ROAR_DSP_METHOD_SHUTDOWN => {
+                    self.state.lock().unwrap().shutdown_calls += 1;
                     self.drop_log.lock().unwrap().push("shutdown");
                     Ok(())
                 }
@@ -135,6 +162,9 @@ mod tests {
                         std::ptr::read_unaligned(ins[0].as_ptr().cast::<RoarWhisperEncodeIn>())
                     };
                     let mut st = self.state.lock().unwrap();
+                    if st.fail_encode {
+                        return Err(roar_core::RoarError::backend("mock encode failure"));
+                    }
                     st.encode_calls += 1;
                     st.encode_lane_vas.push(enc_in.lane_kv_va);
                     let out = RoarWhisperEncodeOut {
@@ -415,6 +445,7 @@ mod tests {
     #[test]
     fn capabilities_lang_validation_prompt_fallback_and_drop_order() {
         let (mut model, state, drop_log) = make_mock_model(true, None);
+        model.lease.set_keep_npu_override(Some(false));
         assert_eq!(model.backend(), BackendKind::Hexagon);
         assert_eq!(model.decoder_backend(), BackendKind::Hexagon);
         assert!(model.capabilities().supports_prompt);
@@ -444,11 +475,14 @@ mod tests {
         assert_eq!(out.detail, DetailCode::Ok);
         assert_eq!(out.language.as_deref(), Some("en"));
         assert_eq!(out.token_ids, vec![3]);
+        assert!(!model.lease.is_active());
         {
             let st = state.lock().unwrap();
             assert_eq!(st.encode_calls, 1, "cross-KV must be reused across retries");
             assert_eq!(st.logits_only_calls, 1, "lang detect uses 1-step logits-only");
             assert!(st.saw_drop_prev, "must retry with prompt-free tier");
+            assert_eq!(st.init_calls, 1);
+            assert_eq!(st.shutdown_calls, 1);
         }
 
         // Strict drop order: shutdown -> slabs -> transport.
@@ -467,6 +501,7 @@ mod tests {
     #[test]
     fn sampled_temperature_tier_and_cancellation() {
         let (mut model, state, _) = make_mock_model(false, None);
+        model.lease.set_keep_npu_override(Some(false));
         model.set_fallback_config(FallbackConfig {
             temperature: 0.4,
             temperature_inc: 0.0,
@@ -484,6 +519,7 @@ mod tests {
 
         let canceller = Arc::new(Canceller::new());
         let (mut model2, _, _) = make_mock_model(false, Some(canceller.clone()));
+        model2.lease.set_keep_npu_override(Some(false));
         let mut opts2 = RunOptions {
             language: Some("en"),
             cancel: CancelCheck::new(Some(canceller.as_ref()), 9),
@@ -501,6 +537,7 @@ mod tests {
     #[test]
     fn multilane_batch_stitching_silence_truncation_and_drop_order() {
         let (mut model, state, drop_log) = make_mock_model(false, None);
+        model.lease.set_keep_npu_override(Some(false));
         let lane_kv_bytes = super::pack::compute_whisper_lane_kv_slab_bytes(&WhisperHParams {
             enc_n_layers: 1,
             enc_d_model: 32,
@@ -606,6 +643,7 @@ mod tests {
     #[test]
     fn multilane_per_lane_fallback_targets_lane_kv_without_reencode() {
         let (mut model, state, _) = make_mock_model(false, None);
+        model.lease.set_keep_npu_override(Some(false));
         model.set_max_lanes(4);
         model.set_fallback_config(FallbackConfig {
             temperature: 0.0,
@@ -675,6 +713,7 @@ mod tests {
 
         // Case A: only 1 extra lane slab succeeds -> caps to B=2 (2 waves for 4 windows).
         let (mut model_b2, state_b2, _) = make_mock_model(false, None);
+        model_b2.lease.set_keep_npu_override(Some(false));
         model_b2.set_max_lanes(4);
         {
             let mut st = state_b2.lock().unwrap();
@@ -694,6 +733,7 @@ mod tests {
 
         // Case B: 0 extra lane slabs succeed -> falls back cleanly to single-lane loop.
         let (mut model_b1, state_b1, _) = make_mock_model(false, None);
+        model_b1.lease.set_keep_npu_override(Some(false));
         model_b1.set_max_lanes(4);
         {
             let mut st = state_b1.lock().unwrap();
@@ -705,5 +745,61 @@ mod tests {
         let st = state_b1.lock().unwrap();
         assert_eq!(st.batch_calls, 0, "must fall back to single-lane when no extra slab");
         assert!(st.decode_calls >= 1);
+    }
+
+    #[test]
+    fn lease_yield_cycles_fast_fail_error_and_keep_npu() {
+        let (mut model, state, _) = make_mock_model(false, None);
+        model.lease.set_keep_npu_override(Some(false));
+        let pcm = vec![0.05f32; 1600];
+
+        // Empty PCM and pre-cancelled fast-fail do not wake NPU.
+        let mut opts = RunOptions {
+            language: Some("en"),
+            ..RunOptions::default()
+        };
+        assert!(model.transcribe(&[], &mut opts).is_err());
+        let canceller = Canceller::new();
+        canceller.cancel(5);
+        let mut cancel_opts = RunOptions {
+            language: Some("en"),
+            cancel: CancelCheck::new(Some(&canceller), 5),
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            model.transcribe(&pcm, &mut cancel_opts).unwrap_err().detail,
+            DetailCode::Cancelled
+        );
+        assert_eq!(state.lock().unwrap().init_calls, 0);
+        assert!(!model.lease.is_active());
+
+        // Two consecutive calls acquire and yield each cycle.
+        for cycle in 1..=2 {
+            let out = model.transcribe(&pcm, &mut opts).unwrap();
+            assert_eq!(out.token_ids, vec![3]);
+            assert!(!model.lease.is_active());
+            let st = state.lock().unwrap();
+            assert_eq!(st.init_calls, cycle);
+            assert_eq!(st.shutdown_calls, cycle);
+        }
+
+        // Encode failure still yields.
+        state.lock().unwrap().fail_encode = true;
+        assert!(model.transcribe(&pcm, &mut opts).is_err());
+        assert!(!model.lease.is_active());
+        assert_eq!(state.lock().unwrap().init_calls, 3);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 3);
+        state.lock().unwrap().fail_encode = false;
+
+        // keep_npu=true stays active across calls and shuts down on Drop.
+        model.lease.set_keep_npu_override(Some(true));
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        assert_eq!(state.lock().unwrap().init_calls, 4);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 3);
+        drop(model);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 4);
     }
 }

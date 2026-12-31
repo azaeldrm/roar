@@ -23,10 +23,12 @@ enum {
     HAP_CLK_PERF_HIGH              = 0,
 
     // Verified voltage corners (oxe open_abi/resources.h, MIT).
-    HAP_DCVS_VCORNER_TURBO      = 6,
-    HAP_DCVS_VCORNER_TURBO_PLUS = 7,
-    HAP_DCVS_VCORNER_MAX        = 255,
-    HAP_DCVS_EXP_VCORNER_MAX    = 65535,
+    HAP_DCVS_VCORNER_DISABLE     = 0,
+    HAP_DCVS_VCORNER_TURBO       = 6,
+    HAP_DCVS_VCORNER_TURBO_PLUS  = 7,
+    HAP_DCVS_VCORNER_MAX         = 255,
+    HAP_DCVS_EXP_VCORNER_DISABLE = 0,
+    HAP_DCVS_EXP_VCORNER_MAX     = 65535,
 };
 
 // UNPROVEN (needs probing on the phone): vcorner numbers below TURBO and expanded

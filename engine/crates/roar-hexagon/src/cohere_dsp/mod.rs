@@ -20,9 +20,9 @@ mod tests {
     use crate::fastrpc::{DspSlab, DspTransport};
     use crate::wire::{
         RoarCohereDecodeIn, RoarCohereDecodeOut, RoarCohereEncodeOut, RoarCohereModelDesc,
-        ROAR_DEC_FLAG_FIRST_CHUNK, ROAR_DEC_FLAG_UPLOAD_BOOST, ROAR_DEC_FLAG_USE_BOOST,
-        ROAR_DSP_METHOD_COHERE_DECODE_CHUNK, ROAR_DSP_METHOD_COHERE_ENCODE,
-        ROAR_DSP_METHOD_SHUTDOWN,
+        RoarDspInitIn, RoarDspInitOut, ROAR_DEC_FLAG_FIRST_CHUNK, ROAR_DEC_FLAG_UPLOAD_BOOST,
+        ROAR_DEC_FLAG_USE_BOOST, ROAR_DSP_METHOD_COHERE_DECODE_CHUNK,
+        ROAR_DSP_METHOD_COHERE_ENCODE, ROAR_DSP_METHOD_INIT, ROAR_DSP_METHOD_SHUTDOWN,
     };
 
     use super::CohereDspModel;
@@ -62,7 +62,10 @@ mod tests {
     }
 
     struct MockState {
+        init_calls: usize,
+        shutdown_calls: usize,
         decode_calls: usize,
+        fail_encode: bool,
         saw_first_chunk: bool,
         saw_boost_upload: bool,
         saw_boost_use: bool,
@@ -92,11 +95,37 @@ mod tests {
 
         fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()> {
             match method {
+                ROAR_DSP_METHOD_INIT => {
+                    self.state.lock().unwrap().init_calls += 1;
+                    let req_vtcm = ins
+                        .first()
+                        .filter(|b| b.len() >= std::mem::size_of::<RoarDspInitIn>())
+                        .map(|b| unsafe {
+                            std::ptr::read_unaligned(b.as_ptr().cast::<RoarDspInitIn>())
+                                .req_vtcm_bytes
+                        })
+                        .unwrap_or(0);
+                    let out = RoarDspInitOut {
+                        status: 0,
+                        vtcm_bytes: req_vtcm.max(8 * 1024 * 1024),
+                        n_threads: 4,
+                        hmx_ok: 1,
+                        udma_ok: 1,
+                        ..RoarDspInitOut::default()
+                    };
+                    let bytes = crate::fastrpc::as_bytes(&out);
+                    outs[0][..bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                }
                 ROAR_DSP_METHOD_SHUTDOWN => {
+                    self.state.lock().unwrap().shutdown_calls += 1;
                     self.drop_log.lock().unwrap().push("shutdown");
                     Ok(())
                 }
                 ROAR_DSP_METHOD_COHERE_ENCODE => {
+                    if self.state.lock().unwrap().fail_encode {
+                        return Err(roar_core::RoarError::backend("mock encode failure"));
+                    }
                     let out = RoarCohereEncodeOut {
                         status: 0,
                         t_valid: 16,
@@ -263,7 +292,10 @@ mod tests {
 
         let drop_log = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(MockState {
+            init_calls: 0,
+            shutdown_calls: 0,
             decode_calls: 0,
+            fail_encode: false,
             saw_first_chunk: false,
             saw_boost_upload: false,
             saw_boost_use: false,
@@ -308,6 +340,7 @@ mod tests {
             vec![(vec![3], false), (vec![4], true)],
             None,
         );
+        model.lease.set_keep_npu_override(Some(false));
         assert_eq!(model.backend(), BackendKind::Hexagon);
         assert_eq!(model.decoder_backend(), BackendKind::Hexagon);
         assert!(model.capabilities().supports_vocabulary);
@@ -362,6 +395,7 @@ mod tests {
             vec![(vec![3], false), (vec![4], true)],
             Some(canceller.clone()),
         );
+        model.lease.set_keep_npu_override(Some(false));
         let pcm = vec![0.05f32; 3200];
         let mut opts = RunOptions {
             language: Some("en"),
@@ -371,5 +405,67 @@ mod tests {
         let err = model.transcribe(&pcm, &mut opts).unwrap_err();
         assert_eq!(err.detail, DetailCode::Cancelled);
         assert_eq!(state.lock().unwrap().decode_calls, 1);
+        assert!(!model.lease.is_active());
+        assert_eq!(state.lock().unwrap().init_calls, 1);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 1);
+    }
+
+    #[test]
+    fn lease_yield_cycles_fast_fail_error_and_keep_npu() {
+        let (mut model, state, _) = make_test_model(vec![(vec![3], true)], None);
+        model.lease.set_keep_npu_override(Some(false));
+        let pcm = vec![0.05f32; 3200];
+
+        // Empty PCM and pre-cancelled fast-fail do not wake NPU.
+        let mut opts = RunOptions {
+            language: Some("en"),
+            ..RunOptions::default()
+        };
+        assert!(model.transcribe(&[], &mut opts).is_err());
+        let canceller = Canceller::new();
+        canceller.cancel(1);
+        let mut cancel_opts = RunOptions {
+            language: Some("en"),
+            cancel: CancelCheck::new(Some(&canceller), 1),
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            model.transcribe(&pcm, &mut cancel_opts).unwrap_err().detail,
+            DetailCode::Cancelled
+        );
+        assert_eq!(state.lock().unwrap().init_calls, 0);
+        assert!(!model.lease.is_active());
+
+        // Two consecutive runs acquire and yield each cycle.
+        for cycle in 1..=2 {
+            state.lock().unwrap().decode_calls = 0;
+            let out = model.transcribe(&pcm, &mut opts).unwrap();
+            assert_eq!(out.token_ids, vec![3]);
+            assert!(!model.lease.is_active());
+            let st = state.lock().unwrap();
+            assert_eq!(st.init_calls, cycle);
+            assert_eq!(st.shutdown_calls, cycle);
+        }
+
+        // Encode failure still yields.
+        state.lock().unwrap().fail_encode = true;
+        assert!(model.transcribe(&pcm, &mut opts).is_err());
+        assert!(!model.lease.is_active());
+        assert_eq!(state.lock().unwrap().init_calls, 3);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 3);
+        state.lock().unwrap().fail_encode = false;
+
+        // keep_npu=true stays active across calls and shuts down on Drop.
+        model.lease.set_keep_npu_override(Some(true));
+        state.lock().unwrap().decode_calls = 0;
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        state.lock().unwrap().decode_calls = 0;
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        assert_eq!(state.lock().unwrap().init_calls, 4);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 3);
+        drop(model);
+        assert_eq!(state.lock().unwrap().shutdown_calls, 4);
     }
 }

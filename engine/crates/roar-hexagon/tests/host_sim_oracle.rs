@@ -560,7 +560,7 @@ fn host_sim_method7_all_kernels() {
         assert_eq!(src, dst);
     }
 
-    transport.shutdown_dsp();
+    transport.shutdown_dsp().expect("shutdown_dsp");
 }
 
 #[test]

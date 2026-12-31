@@ -5,8 +5,9 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::time::{Duration, Instant};
 
 use roar_core::{RoarError, RoarResult};
 
@@ -38,12 +39,19 @@ pub const SUPPORTED_ARCHES: &[u32] = &[73, 75, 79];
 pub const MIN_VTCM_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_VTCM_RETRIES: u32 = 20;
 const VTCM_RETRY_MS: u64 = 10;
+const VTCM_RETRY_BUDGET: Duration = Duration::from_millis(250);
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
-const DSP_SEARCH_SUFFIX: &str = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+const DSP_SYSTEM_DIRS: &[&str] = &["/vendor/dsp/cdsp", "/system/lib/rfsa/adsp"];
 
-static FAST_RPC_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
+static DSP_ENV_LOCK: Mutex<()> = Mutex::new(());
+static LAST_ROAR_DSP_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PROCESS_DSP_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SHARED_LEASE_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static RPCMEM_INIT_ONCE: Once = Once::new();
 
 /// A mapped DDR buffer visible to both host CPU and Hexagon DSP.
 pub trait DspSlab: Send {
@@ -61,6 +69,9 @@ pub trait DspTransport: Send {
     fn alloc_slab(&self, bytes: usize) -> RoarResult<Box<dyn DspSlab>>;
     fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()>;
     fn is_host_sim(&self) -> bool;
+    fn is_process_shared(&self) -> bool {
+        false
+    }
     fn dsp_arch(&self) -> u32;
 
     fn probe(&self) -> RoarResult<RoarDspProbeOut> {
@@ -82,6 +93,7 @@ pub trait DspTransport: Send {
     }
 
     fn init_dsp(&self, req: &RoarDspInitIn) -> RoarResult<RoarDspInitOut> {
+        let start = Instant::now();
         for attempt in 0..=MAX_VTCM_RETRIES {
             let mut out = RoarDspInitOut::default();
             self.invoke(
@@ -90,10 +102,23 @@ pub trait DspTransport: Send {
                 &mut [as_bytes_mut(&mut out)],
             )?;
             if out.status == 0 {
+                if req.req_vtcm_bytes > 0 && out.vtcm_bytes < req.req_vtcm_bytes {
+                    let _ = self.shutdown_dsp();
+                    if let Some(sleep_for) = vtcm_retry_sleep(attempt, start.elapsed()) {
+                        std::thread::sleep(sleep_for);
+                        continue;
+                    }
+                    return Err(RoarError::backend(format!(
+                        "hexagon: DSP init returned insufficient VTCM (got {} < requested {}, hmx_ok={}, hmx_step={}, hmx_rc={})",
+                        out.vtcm_bytes, req.req_vtcm_bytes, out.hmx_ok, out.hmx_step, out.hmx_rc
+                    )));
+                }
                 return Ok(out);
             }
-            if out.status == 1 && attempt < MAX_VTCM_RETRIES {
-                std::thread::sleep(Duration::from_millis(VTCM_RETRY_MS));
+            if out.status == 1
+                && let Some(sleep_for) = vtcm_retry_sleep(attempt, start.elapsed())
+            {
+                std::thread::sleep(sleep_for);
                 continue;
             }
             return Err(RoarError::backend(format!(
@@ -104,13 +129,30 @@ pub trait DspTransport: Send {
         Err(RoarError::backend("hexagon: DSP init timed out waiting for VTCM"))
     }
 
-    fn shutdown_dsp(&self) {
-        let _ = self.invoke(ROAR_DSP_METHOD_SHUTDOWN, &[], &mut []);
+    fn shutdown_dsp(&self) -> RoarResult<()> {
+        self.invoke(ROAR_DSP_METHOD_SHUTDOWN, &[], &mut [])
     }
 
     fn l2_drain(&self) {
         let mut dummy = [0u8; 8];
         let _ = self.invoke(ROAR_DSP_METHOD_L2_DRAIN, &[], &mut [&mut dummy]);
+    }
+}
+
+fn vtcm_retry_sleep(attempt: u32, elapsed: Duration) -> Option<Duration> {
+    if attempt >= MAX_VTCM_RETRIES {
+        return None;
+    }
+    if attempt == 0 || elapsed < VTCM_RETRY_BUDGET {
+        let cap = Duration::from_millis(VTCM_RETRY_MS);
+        let sleep = if elapsed < VTCM_RETRY_BUDGET {
+            cap.min(VTCM_RETRY_BUDGET - elapsed)
+        } else {
+            cap
+        };
+        Some(sleep)
+    } else {
+        None
     }
 }
 
@@ -253,26 +295,292 @@ pub fn read_batch_hmx_env() -> bool {
         .unwrap_or(true)
 }
 
-pub fn resolve_dsp_lib_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn parse_keep_npu_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn read_keep_npu_env() -> bool {
+    parse_keep_npu_env(std::env::var("ROAR_HEXAGON_KEEP_NPU").ok().as_deref())
+}
+
+fn is_debug_enabled() -> bool {
+    std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1")
+}
+
+/// Manages lazy acquisition and automatic yield of Hexagon DSP resources (VTCM/HMX/power votes).
+pub(crate) struct DspResourceLease {
+    lease_id: u64,
+    active: AtomicBool,
+    lock: Mutex<()>,
+    init_req: RoarDspInitIn,
+    #[cfg(test)]
+    keep_npu_override: Option<bool>,
+}
+
+impl DspResourceLease {
+    pub(crate) fn new(init_req: RoarDspInitIn, active: bool) -> Self {
+        Self {
+            lease_id: NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed),
+            active: AtomicBool::new(active),
+            lock: Mutex::new(()),
+            init_req,
+            #[cfg(test)]
+            keep_npu_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_keep_npu_override(&mut self, keep_npu: Option<bool>) {
+        self.keep_npu_override = keep_npu;
+    }
+
+    fn effective_keep_npu(&self) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.keep_npu_override {
+            return v;
+        }
+        read_keep_npu_env()
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn lock_process(transport: &dyn DspTransport) -> Option<MutexGuard<'static, ()>> {
+        if transport.is_process_shared() {
+            Some(PROCESS_DSP_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        }
+    }
+
+    fn ensure_active_inner(
+        &self,
+        transport: &dyn DspTransport,
+    ) -> RoarResult<Option<RoarDspInitOut>> {
+        let shared = transport.is_process_shared();
+        let still_active = if shared {
+            self.active.load(Ordering::Acquire)
+                && ACTIVE_SHARED_LEASE_ID.load(Ordering::Acquire) == self.lease_id
+        } else {
+            self.active.load(Ordering::Acquire)
+        };
+        if still_active {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let out = transport.init_dsp(&self.init_req)?;
+        self.active.store(true, Ordering::Release);
+        if shared {
+            ACTIVE_SHARED_LEASE_ID.store(self.lease_id, Ordering::Release);
+        }
+        if is_debug_enabled() {
+            eprintln!(
+                "roar-hexagon lease ensure_active: elapsed_ms={:.2} hmx_present={} vtcm_kb={} n_workers={} udma_enabled={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                out.hmx_ok,
+                out.vtcm_bytes / 1024,
+                out.n_threads,
+                out.udma_ok
+            );
+        }
+        Ok(Some(out))
+    }
+
+    fn yield_resources_inner(&self, transport: &dyn DspTransport, keep_npu: bool) {
+        if keep_npu || !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let shared = transport.is_process_shared();
+        if shared && ACTIVE_SHARED_LEASE_ID.load(Ordering::Acquire) != self.lease_id {
+            // Another lease owns the module-wide g_ctx now; clear local flag without tearing it down.
+            self.active.store(false, Ordering::Release);
+            return;
+        }
+        let t0 = Instant::now();
+        match transport.shutdown_dsp() {
+            Ok(()) => {
+                self.active.store(false, Ordering::Release);
+                if shared {
+                    ACTIVE_SHARED_LEASE_ID.store(0, Ordering::Release);
+                }
+                if is_debug_enabled() {
+                    eprintln!(
+                        "roar-hexagon lease yield_resources: elapsed_ms={:.2}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            Err(e) => {
+                if is_debug_enabled() {
+                    eprintln!(
+                        "roar-hexagon lease yield_resources failed (keeping active for retry): elapsed_ms={:.2} err={e}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn validate_and_yield(
+        &self,
+        transport: &dyn DspTransport,
+    ) -> RoarResult<RoarDspInitOut> {
+        let _process_guard = Self::lock_process(transport);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let init_out = self
+            .ensure_active_inner(transport)?
+            .expect("fresh lease must init");
+        self.yield_resources_inner(transport, self.effective_keep_npu());
+        Ok(init_out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_active(
+        &self,
+        transport: &dyn DspTransport,
+    ) -> RoarResult<Option<RoarDspInitOut>> {
+        let _process_guard = Self::lock_process(transport);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_active_inner(transport)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn yield_resources_with_keep_npu(
+        &self,
+        transport: &dyn DspTransport,
+        keep_npu: bool,
+    ) {
+        if keep_npu {
+            return;
+        }
+        let _process_guard = Self::lock_process(transport);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.yield_resources_inner(transport, keep_npu);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn yield_resources(&self, transport: &dyn DspTransport) {
+        self.yield_resources_with_keep_npu(transport, self.effective_keep_npu());
+    }
+
+    pub(crate) fn force_shutdown(&self, transport: &dyn DspTransport) {
+        let _process_guard = Self::lock_process(transport);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.yield_resources_inner(transport, false);
+    }
+
+    pub(crate) fn acquire_guard<'a>(
+        &'a self,
+        transport: &'a dyn DspTransport,
+    ) -> RoarResult<DspLeaseGuard<'a>> {
+        let process_guard = Self::lock_process(transport);
+        {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_active_inner(transport)?;
+        }
+        Ok(DspLeaseGuard {
+            lease: self,
+            transport,
+            _process_guard: process_guard,
+        })
+    }
+}
+
+pub(crate) struct DspLeaseGuard<'a> {
+    lease: &'a DspResourceLease,
+    transport: &'a dyn DspTransport,
+    _process_guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for DspLeaseGuard<'_> {
+    fn drop(&mut self) {
+        // Yield strictly BEFORE `_process_guard` drops so PROCESS_DSP_LOCK serializes the entire
+        // active window including shutdown on shared g_ctx transports.
+        let _guard = self.lease.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.lease
+            .yield_resources_inner(self.transport, self.lease.effective_keep_npu());
+    }
+}
+
+fn dir_has_roar_skeleton(dir: &Path) -> bool {
+    SUPPORTED_ARCHES
+        .iter()
+        .any(|&arch| dir.join(skeleton_filename(arch)).is_file())
+}
+
+pub(crate) fn resolve_dsp_lib_dir_with(
+    explicit: Option<&Path>,
+    roar_env: Option<&str>,
+    adsp_env: Option<&str>,
+    dsp_env: Option<&str>,
+    remembered: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(p) = explicit
         && !p.as_os_str().is_empty()
     {
         return Some(p.to_path_buf());
     }
-    if let Ok(v) = std::env::var("ROAR_DSP_LIB_DIR")
-        && !v.trim().is_empty()
-    {
-        return Some(PathBuf::from(v.trim()));
+    if let Some(v) = roar_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
     }
-    if let Ok(v) = std::env::var("ADSP_LIBRARY_PATH") {
-        for seg in v.split(';') {
+    let mut first_non_empty: Option<PathBuf> = None;
+    for env_val in [adsp_env, dsp_env].into_iter().flatten() {
+        for seg in env_val.split(';') {
             let trimmed = seg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = Path::new(trimmed);
+            if first_non_empty.is_none() {
+                first_non_empty = Some(candidate.to_path_buf());
+            }
+            if dir_has_roar_skeleton(candidate) {
+                return Some(candidate.to_path_buf());
             }
         }
     }
-    None
+    if let Some(rem) = remembered
+        && !rem.as_os_str().is_empty()
+        && dir_has_roar_skeleton(rem)
+    {
+        return Some(rem.to_path_buf());
+    }
+    for &sys_dir in DSP_SYSTEM_DIRS {
+        let candidate = Path::new(sys_dir);
+        if dir_has_roar_skeleton(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    first_non_empty
+}
+
+pub fn resolve_dsp_lib_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    let roar_env = std::env::var("ROAR_DSP_LIB_DIR").ok();
+    let adsp_env = std::env::var("ADSP_LIBRARY_PATH").ok();
+    let dsp_env = std::env::var("DSP_LIBRARY_PATH").ok();
+    let remembered = LAST_ROAR_DSP_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let resolved = resolve_dsp_lib_dir_with(
+        explicit,
+        roar_env.as_deref(),
+        adsp_env.as_deref(),
+        dsp_env.as_deref(),
+        remembered.as_deref(),
+    );
+    if let Some(ref dir) = resolved
+        && dir_has_roar_skeleton(dir)
+    {
+        *LAST_ROAR_DSP_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+    }
+    resolved
 }
 
 #[repr(C)]
@@ -350,19 +658,71 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> RoarResult<T> {
     }
 }
 
-fn init_dsp_library_path_once_with(
-    slot: &OnceLock<Option<String>>,
-    dsp_dir: Option<&str>,
-    mut apply_env: impl FnMut(&str),
-) {
-    let requested = dsp_dir.filter(|d| !d.is_empty()).map(str::to_owned);
-    let _ = slot.get_or_init(|| {
-        if let Some(ref dir) = requested {
-            let val = format!("{dir}{DSP_SEARCH_SUFFIX}");
-            apply_env(&val);
+pub(crate) fn merge_dsp_library_path(dir: &str, existing: Option<&str>) -> String {
+    fn push_unique<'a>(parts: &mut Vec<&'a str>, raw: &'a str) {
+        let seg = raw.trim();
+        if !seg.is_empty() && !parts.contains(&seg) {
+            parts.push(seg);
         }
-        requested.clone()
-    });
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    push_unique(&mut parts, dir);
+    if let Some(val) = existing {
+        for seg in val.split(';') {
+            push_unique(&mut parts, seg);
+        }
+    }
+    for &sys_dir in DSP_SYSTEM_DIRS {
+        push_unique(&mut parts, sys_dir);
+    }
+    parts.join(";")
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn ensure_dsp_library_path_with(
+    dsp_dir: Option<&Path>,
+    cur_adsp: Option<&str>,
+    cur_dsp: Option<&str>,
+    mut set_env: impl FnMut(&str, &str),
+) {
+    let Some(dir_str) = dsp_dir
+        .and_then(|p| p.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let merged_adsp = merge_dsp_library_path(dir_str, cur_adsp);
+    let dsp_base = cur_dsp.filter(|s| !s.trim().is_empty()).or(cur_adsp);
+    let merged_dsp = merge_dsp_library_path(dir_str, dsp_base);
+    if cur_adsp != Some(merged_adsp.as_str()) {
+        set_env("ADSP_LIBRARY_PATH", &merged_adsp);
+    }
+    if cur_dsp != Some(merged_dsp.as_str()) {
+        set_env("DSP_LIBRARY_PATH", &merged_dsp);
+    }
+}
+
+#[cfg(unix)]
+fn set_env_var(key: &str, val: &str) {
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
+        unsafe {
+            setenv(k.as_ptr(), v.as_ptr(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_dsp_library_path(dsp_dir: Option<&Path>) {
+    let _guard = DSP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_adsp = std::env::var("ADSP_LIBRARY_PATH").ok();
+    let cur_dsp = std::env::var("DSP_LIBRARY_PATH").ok();
+    ensure_dsp_library_path_with(
+        dsp_dir,
+        cur_adsp.as_deref(),
+        cur_dsp.as_deref(),
+        set_env_var,
+    );
 }
 
 struct FastRpcApi {
@@ -386,17 +746,7 @@ unsafe impl Sync for FastRpcApi {}
 impl FastRpcApi {
     #[cfg(unix)]
     fn load(dsp_dir: Option<&Path>) -> RoarResult<Self> {
-        let dir_str = dsp_dir.and_then(|p| p.to_str());
-        init_dsp_library_path_once_with(&FAST_RPC_DSP_DIR, dir_str, |val| {
-            if let Ok(v) = CString::new(val) {
-                for key in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
-                    let k = CString::new(key).unwrap();
-                    unsafe {
-                        setenv(k.as_ptr(), v.as_ptr(), 1);
-                    }
-                }
-            }
-        });
+        ensure_dsp_library_path(dsp_dir);
 
         let mut handle = unsafe { dlopen(c"libcdsprpc.so".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         let mut last_err = String::new();
@@ -437,9 +787,9 @@ impl FastRpcApi {
             }
         };
         if let Ok(init) = unsafe { load_sym::<FnRpcmemInit>(handle, "rpcmem_init") } {
-            unsafe {
+            RPCMEM_INIT_ONCE.call_once(|| unsafe {
                 init();
-            }
+            });
         }
         Ok(api)
     }
@@ -810,6 +1160,10 @@ impl DspTransport for FastRpcTransport {
         false
     }
 
+    fn is_process_shared(&self) -> bool {
+        true
+    }
+
     fn dsp_arch(&self) -> u32 {
         self.core.arch
     }
@@ -850,20 +1204,513 @@ mod tests {
         );
     }
 
+    use std::sync::atomic::AtomicUsize;
+
+    static SHARED_LEASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    struct EnvGuard {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    #[cfg(unix)]
+    impl EnvGuard {
+        fn capture(keys: &[&str]) -> Self {
+            Self {
+                saved: keys
+                    .iter()
+                    .map(|&k| (k.to_string(), std::env::var(k).ok()))
+                    .collect(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => set_env_var(k, val),
+                    None => unset_env_var(k),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn unset_env_var(key: &str) {
+        if let Ok(ck) = CString::new(key) {
+            unsafe extern "C" {
+                fn unsetenv(name: *const c_char) -> c_int;
+            }
+            unsafe {
+                unsetenv(ck.as_ptr());
+            }
+        }
+    }
+
+    struct LeaseMockTransport {
+        init_calls: AtomicUsize,
+        shutdown_calls: AtomicUsize,
+        statuses: Mutex<Vec<i32>>,
+        transport_err_on_init: AtomicBool,
+        shutdown_err: AtomicBool,
+        is_shared: AtomicBool,
+        init_sleep: Mutex<Option<Duration>>,
+        vtcm_bytes_override: Mutex<Option<u32>>,
+    }
+
+    impl LeaseMockTransport {
+        fn new(statuses: Vec<i32>) -> Self {
+            Self {
+                init_calls: AtomicUsize::new(0),
+                shutdown_calls: AtomicUsize::new(0),
+                statuses: Mutex::new(statuses),
+                transport_err_on_init: AtomicBool::new(false),
+                shutdown_err: AtomicBool::new(false),
+                is_shared: AtomicBool::new(false),
+                init_sleep: Mutex::new(None),
+                vtcm_bytes_override: Mutex::new(None),
+            }
+        }
+    }
+
+    impl DspTransport for LeaseMockTransport {
+        fn alloc_slab(&self, _bytes: usize) -> RoarResult<Box<dyn DspSlab>> {
+            Err(RoarError::backend("unused in lease mock"))
+        }
+
+        fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()> {
+            match method {
+                ROAR_DSP_METHOD_INIT => {
+                    self.init_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(d) = *self.init_sleep.lock().unwrap() {
+                        std::thread::sleep(d);
+                    }
+                    if self.transport_err_on_init.load(Ordering::SeqCst) {
+                        return Err(RoarError::backend("mock transport error"));
+                    }
+                    let req_vtcm = ins
+                        .first()
+                        .filter(|b| b.len() >= std::mem::size_of::<RoarDspInitIn>())
+                        .map(|b| unsafe {
+                            std::ptr::read_unaligned(b.as_ptr().cast::<RoarDspInitIn>())
+                                .req_vtcm_bytes
+                        })
+                        .unwrap_or(0);
+                    let mut st = self.statuses.lock().unwrap();
+                    let status = if st.is_empty() { 0 } else { st.remove(0) };
+                    let vtcm_bytes = self
+                        .vtcm_bytes_override
+                        .lock()
+                        .unwrap()
+                        .unwrap_or_else(|| req_vtcm.max(MIN_VTCM_BYTES as u32));
+                    let out = RoarDspInitOut {
+                        status,
+                        vtcm_bytes,
+                        n_threads: 4,
+                        hmx_ok: 1,
+                        udma_ok: 1,
+                        ..RoarDspInitOut::default()
+                    };
+                    let bytes = as_bytes(&out);
+                    outs[0][..bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                }
+                ROAR_DSP_METHOD_SHUTDOWN => {
+                    self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.shutdown_err.load(Ordering::SeqCst) {
+                        return Err(RoarError::backend("mock shutdown error"));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn is_host_sim(&self) -> bool {
+            true
+        }
+
+        fn is_process_shared(&self) -> bool {
+            self.is_shared.load(Ordering::SeqCst)
+        }
+
+        fn dsp_arch(&self) -> u32 {
+            75
+        }
+    }
+
     #[test]
-    fn init_dsp_library_path_once_lock_semantics() {
-        let slot: OnceLock<Option<String>> = OnceLock::new();
-        let mut applied = Vec::new();
-        init_dsp_library_path_once_with(&slot, Some("/data/app/dsp"), |v| {
-            applied.push(v.to_string());
-        });
-        init_dsp_library_path_once_with(&slot, Some("/other/dsp"), |v| {
-            applied.push(v.to_string());
-        });
-        assert_eq!(applied.len(), 1);
+    fn merge_dsp_library_path_preserves_order_and_deduplicates() {
         assert_eq!(
-            applied[0],
-            "/data/app/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+            merge_dsp_library_path("/data/roar/dsp", None),
+            "/data/roar/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
         );
+        assert_eq!(
+            merge_dsp_library_path("/data/roar/dsp", Some("/data/siren/dsp;/data/aegon/dsp")),
+            "/data/roar/dsp;/data/siren/dsp;/data/aegon/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(
+                "/data/roar/dsp",
+                Some("/data/aegon/dsp;/data/siren/dsp;/vendor/dsp/cdsp")
+            ),
+            "/data/roar/dsp;/data/aegon/dsp;/data/siren/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        let once = merge_dsp_library_path("/data/roar/dsp", Some("/data/siren/dsp"));
+        let twice = merge_dsp_library_path("/data/roar/dsp", Some(&once));
+        assert_eq!(once, twice);
+        assert_eq!(
+            merge_dsp_library_path(
+                " /data/roar/dsp ",
+                Some(";; /foreign/one ; ; /foreign/two ; ; /foreign/two ;")
+            ),
+            "/data/roar/dsp;/foreign/one;/foreign/two;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+    }
+
+    #[test]
+    fn ensure_dsp_library_path_with_per_var_merge_no_cross_pollination() {
+        let mut updates: Vec<(String, String)> = Vec::new();
+        ensure_dsp_library_path_with(
+            Some(Path::new("/data/roar/dsp")),
+            Some("/foreign/siren"),
+            None,
+            |k, v| updates.push((k.to_string(), v.to_string())),
+        );
+        let initial = "/data/roar/dsp;/foreign/siren;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+        assert_eq!(
+            updates,
+            vec![
+                ("ADSP_LIBRARY_PATH".to_string(), initial.to_string()),
+                ("DSP_LIBRARY_PATH".to_string(), initial.to_string()),
+            ]
+        );
+
+        // External owner overwrites ADSP_LIBRARY_PATH (dropping /foreign/siren), while
+        // DSP_LIBRARY_PATH still holds /foreign/siren. Per-var merge must NOT re-inject
+        // /foreign/siren back into ADSP_LIBRARY_PATH, and must not rewrite unchanged DSP_LIBRARY_PATH.
+        updates.clear();
+        ensure_dsp_library_path_with(
+            Some(Path::new("/data/roar/dsp")),
+            Some("/foreign/aegon"),
+            Some(initial),
+            |k, v| updates.push((k.to_string(), v.to_string())),
+        );
+        assert_eq!(
+            updates,
+            vec![(
+                "ADSP_LIBRARY_PATH".to_string(),
+                "/data/roar/dsp;/foreign/aegon;/vendor/dsp/cdsp;/system/lib/rfsa/adsp".to_string(),
+            )]
+        );
+
+        // No-op when both vars are already merged.
+        updates.clear();
+        ensure_dsp_library_path_with(
+            Some(Path::new("/data/roar/dsp")),
+            Some("/data/roar/dsp;/foreign/aegon;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"),
+            Some(initial),
+            |k, v| updates.push((k.to_string(), v.to_string())),
+        );
+        assert!(updates.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_dsp_library_path_remerges_after_overwrite() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvGuard::capture(&["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"]);
+
+        set_env_var("ADSP_LIBRARY_PATH", "/foreign/siren");
+        unset_env_var("DSP_LIBRARY_PATH");
+
+        ensure_dsp_library_path(Some(Path::new("/data/roar/dsp")));
+        let expected = "/data/roar/dsp;/foreign/siren;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+        assert_eq!(std::env::var("ADSP_LIBRARY_PATH").unwrap(), expected);
+        assert_eq!(std::env::var("DSP_LIBRARY_PATH").unwrap(), expected);
+
+        // Simulate another library overwriting ADSP_LIBRARY_PATH later in the process.
+        set_env_var("ADSP_LIBRARY_PATH", "/foreign/aegon");
+        ensure_dsp_library_path(Some(Path::new("/data/roar/dsp")));
+        let remerged = std::env::var("ADSP_LIBRARY_PATH").unwrap();
+        assert_eq!(
+            remerged,
+            "/data/roar/dsp;/foreign/aegon;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(std::env::var("DSP_LIBRARY_PATH").unwrap(), expected);
+    }
+
+    #[test]
+    fn resolve_dsp_lib_dir_multi_segment_and_fallback() {
+        let unique = format!(
+            "roar_hex_resolve_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let foreign = root.join("foreign");
+        let roar_dir = root.join("roar");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::create_dir_all(&roar_dir).unwrap();
+        std::fs::write(roar_dir.join("libroar_dsp_skel_v75.so"), b"fake").unwrap();
+
+        let explicit = root.join("explicit");
+        assert_eq!(
+            resolve_dsp_lib_dir_with(
+                Some(&explicit),
+                Some("/env/roar"),
+                Some(roar_dir.to_str().unwrap()),
+                None,
+                None,
+            ),
+            Some(explicit)
+        );
+
+        let multi = format!("{};{}", foreign.display(), roar_dir.display());
+        assert_eq!(
+            resolve_dsp_lib_dir_with(None, None, Some(&multi), None, None),
+            Some(roar_dir.clone())
+        );
+
+        assert_eq!(
+            resolve_dsp_lib_dir_with(None, None, None, Some(&multi), None),
+            Some(roar_dir.clone())
+        );
+
+        // Restores remembered Roar dir even after both env vars are wiped to foreign-only.
+        assert_eq!(
+            resolve_dsp_lib_dir_with(
+                None,
+                None,
+                Some(foreign.to_str().unwrap()),
+                Some(foreign.to_str().unwrap()),
+                Some(&roar_dir),
+            ),
+            Some(roar_dir.clone())
+        );
+
+        // No skeleton file on disk -> falls back to first non-empty segment.
+        assert_eq!(
+            resolve_dsp_lib_dir_with(None, None, Some(";/synth/first;/synth/second"), None, None),
+            Some(PathBuf::from("/synth/first"))
+        );
+        assert_eq!(
+            resolve_dsp_lib_dir_with(None, None, Some(" ; ; "), Some("/synth/dsp_only"), None),
+            Some(PathBuf::from("/synth/dsp_only"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_keep_npu_env_values() {
+        assert!(!parse_keep_npu_env(None));
+        assert!(!parse_keep_npu_env(Some("")));
+        assert!(!parse_keep_npu_env(Some("0")));
+        assert!(!parse_keep_npu_env(Some("false")));
+        assert!(!parse_keep_npu_env(Some("no")));
+        assert!(parse_keep_npu_env(Some("1")));
+        assert!(parse_keep_npu_env(Some(" true ")));
+        assert!(parse_keep_npu_env(Some("YES")));
+    }
+
+    #[test]
+    fn lease_ensure_yield_reacquire_and_guard() {
+        let transport = LeaseMockTransport::new(vec![]);
+        let mut lease = DspResourceLease::new(RoarDspInitIn::default(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        assert!(!lease.is_active());
+        assert!(lease.ensure_active(&transport).unwrap().is_some());
+        assert!(lease.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
+
+        // Second ensure_active is a no-op.
+        assert!(lease.ensure_active(&transport).unwrap().is_none());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
+
+        // Yield shuts down once; second yield is a no-op.
+        lease.yield_resources(&transport);
+        assert!(!lease.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+        lease.yield_resources(&transport);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+
+        // Re-acquire re-initializes DSP.
+        assert!(lease.ensure_active(&transport).unwrap().is_some());
+        assert!(lease.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 2);
+        lease.yield_resources(&transport);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+
+        // DspLeaseGuard yields on normal exit.
+        {
+            let _g = lease.acquire_guard(&transport).unwrap();
+            assert!(lease.is_active());
+        }
+        assert!(!lease.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 3);
+
+        // DspLeaseGuard yields on early `?` error exit.
+        let res: RoarResult<()> = (|| {
+            let _g = lease.acquire_guard(&transport)?;
+            assert!(lease.is_active());
+            Err(RoarError::backend("boom"))
+        })();
+        assert!(res.is_err());
+        assert!(!lease.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 4);
+
+        // keep_npu=true skips yield_resources, but force_shutdown still shuts down.
+        assert!(lease.ensure_active(&transport).unwrap().is_some());
+        lease.yield_resources_with_keep_npu(&transport, true);
+        assert!(lease.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 4);
+        lease.force_shutdown(&transport);
+        assert!(!lease.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn failed_shutdown_keeps_lease_active_for_retry() {
+        let transport = LeaseMockTransport::new(vec![]);
+        transport.shutdown_err.store(true, Ordering::SeqCst);
+        let mut lease = DspResourceLease::new(RoarDspInitIn::default(), false);
+        lease.set_keep_npu_override(Some(false));
+
+        assert!(lease.ensure_active(&transport).unwrap().is_some());
+        assert!(lease.is_active());
+
+        // Failed shutdown must keep lease active so subsequent yield/Drop retries cleanly.
+        lease.yield_resources(&transport);
+        assert!(lease.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+
+        // Once shutdown succeeds, force_shutdown clears active flag.
+        transport.shutdown_err.store(false, Ordering::SeqCst);
+        lease.force_shutdown(&transport);
+        assert!(!lease.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn shared_transport_tracks_active_lease_id_across_models() {
+        let _lock = SHARED_LEASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let transport = LeaseMockTransport::new(vec![]);
+        transport.is_shared.store(true, Ordering::SeqCst);
+
+        let mut lease_a = DspResourceLease::new(RoarDspInitIn::default(), false);
+        let mut lease_b = DspResourceLease::new(RoarDspInitIn::default(), false);
+        lease_a.set_keep_npu_override(Some(true));
+        lease_b.set_keep_npu_override(Some(true));
+
+        lease_a.validate_and_yield(&transport).unwrap();
+        assert!(lease_a.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+
+        // Model B takes over shared g_ctx.
+        lease_b.validate_and_yield(&transport).unwrap();
+        assert!(lease_b.is_active());
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+
+        // Model A force_shutdown while Model B owns g_ctx must NOT shut down Model B's g_ctx.
+        lease_a.force_shutdown(&transport);
+        assert!(!lease_a.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 0);
+
+        // Model B shuts down cleanly.
+        lease_b.force_shutdown(&transport);
+        assert!(!lease_b.is_active());
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 1);
+
+        // Re-validate Model A, then Model B takes over and shuts down.
+        // Model A's next acquire_guard must detect ownership change and re-run init_dsp.
+        lease_a.validate_and_yield(&transport).unwrap();
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 3);
+        lease_b.validate_and_yield(&transport).unwrap();
+        assert_eq!(transport.init_calls.load(Ordering::SeqCst), 4);
+        lease_b.force_shutdown(&transport);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 2);
+        {
+            let _g = lease_a.acquire_guard(&transport).unwrap();
+            assert_eq!(transport.init_calls.load(Ordering::SeqCst), 5);
+        }
+        lease_a.force_shutdown(&transport);
+        assert_eq!(transport.shutdown_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn init_dsp_vtcm_retry_and_fatal_error_semantics() {
+        // Transient VTCM busy (status == 1) succeeds on attempt 3.
+        let t_ok = LeaseMockTransport::new(vec![1, 1, 0]);
+        assert!(t_ok.init_dsp(&RoarDspInitIn::default()).is_ok());
+        assert_eq!(t_ok.init_calls.load(Ordering::SeqCst), 3);
+
+        // Persistent VTCM busy fails cleanly within MAX_VTCM_RETRIES / VTCM_RETRY_BUDGET.
+        let t_busy = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
+        let start = Instant::now();
+        let err = t_busy.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert!(err.to_string().contains("status 1"));
+        let calls = t_busy.init_calls.load(Ordering::SeqCst);
+        assert!(calls >= 1 && calls <= (MAX_VTCM_RETRIES + 1) as usize);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Slow mock init (60 ms per status == 1) stops via VTCM_RETRY_BUDGET well below MAX_VTCM_RETRIES.
+        let t_slow = LeaseMockTransport::new(vec![1; (MAX_VTCM_RETRIES + 5) as usize]);
+        *t_slow.init_sleep.lock().unwrap() = Some(Duration::from_millis(60));
+        let err = t_slow.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert!(err.to_string().contains("status 1"));
+        let slow_calls = t_slow.init_calls.load(Ordering::SeqCst);
+        assert!(
+            (2..=10).contains(&slow_calls),
+            "expected budget to stop slow retries early, got {slow_calls}"
+        );
+
+        // Slow cold DSP wake (>250 ms on attempt 0) still allows at least 1 retry.
+        let t_cold = LeaseMockTransport::new(vec![1, 0]);
+        *t_cold.init_sleep.lock().unwrap() = Some(Duration::from_millis(270));
+        assert!(t_cold.init_dsp(&RoarDspInitIn::default()).is_ok());
+        assert_eq!(t_cold.init_calls.load(Ordering::SeqCst), 2);
+
+        // Partial VTCM (4 MiB granted for 8 MiB requested) calls shutdown_dsp and returns Err.
+        let t_partial = LeaseMockTransport::new(vec![0; (MAX_VTCM_RETRIES + 2) as usize]);
+        *t_partial.vtcm_bytes_override.lock().unwrap() = Some(4 * 1024 * 1024);
+        let req = RoarDspInitIn {
+            req_vtcm_bytes: 8 * 1024 * 1024,
+            ..RoarDspInitIn::default()
+        };
+        let err = t_partial.init_dsp(&req).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("insufficient vtcm"),
+            "unexpected error: {err}"
+        );
+        assert!(t_partial.shutdown_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            t_partial.shutdown_calls.load(Ordering::SeqCst),
+            t_partial.init_calls.load(Ordering::SeqCst)
+        );
+
+        // Fatal status (status == 2) fails immediately without retry.
+        let t_fatal = LeaseMockTransport::new(vec![2, 0, 0]);
+        let err = t_fatal.init_dsp(&RoarDspInitIn::default()).unwrap_err();
+        assert!(err.to_string().contains("status 2"));
+        assert_eq!(t_fatal.init_calls.load(Ordering::SeqCst), 1);
+
+        // Transport error fails immediately without retry.
+        let t_err = LeaseMockTransport::new(vec![0]);
+        t_err.transport_err_on_init.store(true, Ordering::SeqCst);
+        assert!(t_err.init_dsp(&RoarDspInitIn::default()).is_err());
+        assert_eq!(t_err.init_calls.load(Ordering::SeqCst), 1);
     }
 }

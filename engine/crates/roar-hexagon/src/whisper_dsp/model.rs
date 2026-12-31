@@ -22,7 +22,7 @@ use roar_cpu::whisper::weights::{load_lang_table, read_hparams, WhisperHParams};
 
 use crate::fastrpc::{
     read_batch_hmx_env, read_decode_chunk_env, read_hmx_flags_env, read_max_lanes_env,
-    read_udma_mode_env, DspSlab, DspTransport,
+    read_udma_mode_env, DspLeaseGuard, DspResourceLease, DspSlab, DspTransport,
 };
 use crate::wire::{
     RoarDspInitIn, RoarWhisperModelDesc, ROAR_DSP_MAX_WHISPER_BEGIN_SUPPRESS,
@@ -112,6 +112,7 @@ pub struct WhisperDspModel {
     pcm_pad: Vec<f32>,
     raw_logits_buf: Vec<f32>,
     sample_scratch: Vec<f64>,
+    pub(crate) lease: DspResourceLease,
 
     // Slabs MUST be declared before `transport` for strict unmap-before-close drop order!
     _weight_slabs: Vec<Box<dyn DspSlab>>,
@@ -126,7 +127,7 @@ pub struct WhisperDspModel {
 
 impl Drop for WhisperDspModel {
     fn drop(&mut self) {
-        self.transport.shutdown_dsp();
+        self.lease.force_shutdown(self.transport.as_ref());
     }
 }
 
@@ -167,7 +168,8 @@ impl WhisperDspModel {
             hmx_flags: read_hmx_flags_env(),
             reserved: [0; 4],
         };
-        let init_out = transport.init_dsp(&init_req)?;
+        let lease = DspResourceLease::new(init_req, false);
+        let init_out = lease.validate_and_yield(transport.as_ref())?;
         if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
             eprintln!(
                 "roar-hexagon whisper init: arch=v{} vtcm={} threads={} udma_ok={} hmx_ok={} hmx_rc={}",
@@ -183,7 +185,7 @@ impl WhisperDspModel {
         let packed = match pack_whisper_weights(&gguf, &hp, eos_id, transport.as_ref()) {
             Ok(p) => p,
             Err(e) => {
-                transport.shutdown_dsp();
+                lease.force_shutdown(transport.as_ref());
                 return Err(e);
             }
         };
@@ -192,16 +194,16 @@ impl WhisperDspModel {
         let session_slab = match transport.alloc_slab(session_bytes) {
             Ok(s) => s,
             Err(e) => {
+                lease.force_shutdown(transport.as_ref());
                 drop(packed);
-                transport.shutdown_dsp();
                 return Err(e);
             }
         };
         let session_va = session_slab.dsp_va();
         if session_va == 0 {
+            lease.force_shutdown(transport.as_ref());
             drop(session_slab);
             drop(packed);
-            transport.shutdown_dsp();
             return Err(RoarError::backend(
                 "whisper-dsp: session slab has null DSP VA",
             ));
@@ -237,6 +239,7 @@ impl WhisperDspModel {
             pcm_pad: Vec::new(),
             raw_logits_buf: vec![0.0f32; vocab_size],
             sample_scratch: Vec::new(),
+            lease,
             _weight_slabs: packed.slabs,
             _session_slab: session_slab,
             extra_lane_slabs: Vec::new(),
@@ -245,6 +248,10 @@ impl WhisperDspModel {
             logits_slab: None,
             transport,
         })
+    }
+
+    pub fn is_dsp_active(&self) -> bool {
+        self.lease.is_active()
     }
 
     pub fn set_fallback_config(&mut self, cfg: FallbackConfig) {
@@ -368,6 +375,7 @@ impl WhisperDspModel {
             pcm_pad: Vec::new(),
             raw_logits_buf: vec![0.0f32; vocab_size],
             sample_scratch: Vec::new(),
+            lease: DspResourceLease::new(RoarDspInitIn::default(), false),
             _weight_slabs: weight_slabs,
             _session_slab: session_slab,
             extra_lane_slabs: Vec::new(),
@@ -490,6 +498,7 @@ impl SpeechModel for WhisperDspModel {
         let mut decode_ms = 0.0f64;
         let mut all_text_ids: Vec<i32> = Vec::new();
         let mut any_truncated = false;
+        let mut _lease_guard: Option<DspLeaseGuard<'_>> = None;
 
         // Long-audio multi-lane batched path (short-clip <= 30 s fast path stays 100% untouched).
         let mut used_multilane = false;
@@ -570,6 +579,10 @@ impl SpeechModel for WhisperDspModel {
                                 frames_per_chunk,
                                 &mut self.chunk_mel,
                             );
+                            if _lease_guard.is_none() {
+                                _lease_guard =
+                                    Some(self.lease.acquire_guard(self.transport.as_ref())?);
+                            }
                             let (enc_res, enc_ms) = run_whisper_encode(
                                 self.transport.as_ref(),
                                 &self.desc,
@@ -838,6 +851,10 @@ impl SpeechModel for WhisperDspModel {
                 && let Some(obs) = opts.observer.as_deref_mut()
             {
                 obs.observe("mel", &[n_mels, frames_per_chunk], &self.chunk_mel);
+            }
+
+            if _lease_guard.is_none() {
+                _lease_guard = Some(self.lease.acquire_guard(self.transport.as_ref())?);
             }
 
             // 1. DSP Encode + one-shot Cross-KV precomputation (reused across lang-detect & ALL fallback tiers!)

@@ -229,6 +229,10 @@ mod imp {
             true
         }
 
+        fn is_process_shared(&self) -> bool {
+            true
+        }
+
         fn dsp_arch(&self) -> u32 {
             75
         }

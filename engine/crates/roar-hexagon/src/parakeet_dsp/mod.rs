@@ -27,8 +27,9 @@ mod tests {
     use crate::fastrpc::{as_bytes, DspSlab, DspTransport};
     use crate::pack::{align_up, ALIGN_128};
     use crate::wire::{
-        RoarParakeetEncodeIn, RoarParakeetEncodeOut, RoarParakeetModelDesc,
-        ROAR_DSP_METHOD_PARAKEET_ENCODE, ROAR_DSP_METHOD_SHUTDOWN,
+        RoarDspInitIn, RoarDspInitOut, RoarParakeetEncodeIn, RoarParakeetEncodeOut,
+        RoarParakeetModelDesc, ROAR_DSP_METHOD_INIT, ROAR_DSP_METHOD_PARAKEET_ENCODE,
+        ROAR_DSP_METHOD_SHUTDOWN,
     };
 
     use super::pack::repack_f16_to_q8_0_soa;
@@ -70,7 +71,10 @@ mod tests {
 
     struct MockTransport {
         drop_log: Arc<Mutex<Vec<&'static str>>>,
+        init_calls: Arc<Mutex<usize>>,
+        shutdown_calls: Arc<Mutex<usize>>,
         encode_calls: Arc<Mutex<usize>>,
+        fail_encode: Arc<Mutex<bool>>,
     }
 
     impl Drop for MockTransport {
@@ -90,11 +94,37 @@ mod tests {
 
         fn invoke(&self, method: u32, ins: &[&[u8]], outs: &mut [&mut [u8]]) -> RoarResult<()> {
             match method {
+                ROAR_DSP_METHOD_INIT => {
+                    *self.init_calls.lock().unwrap() += 1;
+                    let req_vtcm = ins
+                        .first()
+                        .filter(|b| b.len() >= std::mem::size_of::<RoarDspInitIn>())
+                        .map(|b| unsafe {
+                            std::ptr::read_unaligned(b.as_ptr().cast::<RoarDspInitIn>())
+                                .req_vtcm_bytes
+                        })
+                        .unwrap_or(0);
+                    let out = RoarDspInitOut {
+                        status: 0,
+                        vtcm_bytes: req_vtcm.max(8 * 1024 * 1024),
+                        n_threads: 4,
+                        hmx_ok: 1,
+                        udma_ok: 1,
+                        ..RoarDspInitOut::default()
+                    };
+                    let bytes = as_bytes(&out);
+                    outs[0][..bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                }
                 ROAR_DSP_METHOD_SHUTDOWN => {
+                    *self.shutdown_calls.lock().unwrap() += 1;
                     self.drop_log.lock().unwrap().push("shutdown");
                     Ok(())
                 }
                 ROAR_DSP_METHOD_PARAKEET_ENCODE => {
+                    if *self.fail_encode.lock().unwrap() {
+                        return Err(roar_core::RoarError::backend("mock encode failure"));
+                    }
                     *self.encode_calls.lock().unwrap() += 1;
                     let pin = unsafe {
                         std::ptr::read_unaligned(ins[0].as_ptr().cast::<RoarParakeetEncodeIn>())
@@ -284,10 +314,16 @@ mod tests {
         };
 
         let drop_log = Arc::new(Mutex::new(Vec::new()));
+        let init_calls = Arc::new(Mutex::new(0usize));
+        let shutdown_calls = Arc::new(Mutex::new(0usize));
         let encode_calls = Arc::new(Mutex::new(0usize));
+        let fail_encode = Arc::new(Mutex::new(false));
         let transport = Box::new(MockTransport {
             drop_log: drop_log.clone(),
+            init_calls: init_calls.clone(),
+            shutdown_calls: shutdown_calls.clone(),
             encode_calls: encode_calls.clone(),
+            fail_encode: fail_encode.clone(),
         });
         let w_slab = Box::new(MockSlab {
             data: vec![0u8; 128],
@@ -314,6 +350,7 @@ mod tests {
             s_slab,
             transport,
         );
+        model.lease.set_keep_npu_override(Some(false));
         assert_eq!(model.backend(), BackendKind::Hexagon);
         assert_eq!(model.decoder_backend(), BackendKind::Cpu);
         assert!(model.capabilities().supports_vocabulary);
@@ -327,6 +364,7 @@ mod tests {
         let err = model.transcribe(&pcm, &mut bad_opts).unwrap_err();
         assert_eq!(err.detail, DetailCode::UnsupportedLanguage);
         assert_eq!(*encode_calls.lock().unwrap(), 0);
+        assert_eq!(*init_calls.lock().unwrap(), 0);
 
         let canceller = Canceller::new();
         canceller.cancel(1);
@@ -337,17 +375,50 @@ mod tests {
         let err = model.transcribe(&pcm, &mut cancel_opts).unwrap_err();
         assert_eq!(err.detail, DetailCode::Cancelled);
         assert_eq!(*encode_calls.lock().unwrap(), 0);
+        assert_eq!(*init_calls.lock().unwrap(), 0);
 
+        // Empty PCM fast-fail does not wake NPU.
         let mut opts = RunOptions {
             language: Some("en"),
             ..RunOptions::default()
         };
+        assert!(model.transcribe(&[], &mut opts).is_err());
+        assert_eq!(*init_calls.lock().unwrap(), 0);
+
         let out = model.transcribe(&pcm, &mut opts).unwrap();
         assert_eq!(out.detail, DetailCode::Ok);
         assert_eq!(out.text, "");
         assert_eq!(*encode_calls.lock().unwrap(), 1);
+        assert!(!model.lease.is_active());
+        assert_eq!(*init_calls.lock().unwrap(), 1);
+        assert_eq!(*shutdown_calls.lock().unwrap(), 1);
+
+        // Second cycle re-acquires and yields again.
+        let out2 = model.transcribe(&pcm, &mut opts).unwrap();
+        assert_eq!(out2.detail, DetailCode::Ok);
+        assert!(!model.lease.is_active());
+        assert_eq!(*init_calls.lock().unwrap(), 2);
+        assert_eq!(*shutdown_calls.lock().unwrap(), 2);
+
+        // Failed encode still yields.
+        *fail_encode.lock().unwrap() = true;
+        assert!(model.transcribe(&pcm, &mut opts).is_err());
+        assert!(!model.lease.is_active());
+        assert_eq!(*init_calls.lock().unwrap(), 3);
+        assert_eq!(*shutdown_calls.lock().unwrap(), 3);
+        *fail_encode.lock().unwrap() = false;
+
+        // keep_npu=true stays active across calls and shuts down on Drop.
+        model.lease.set_keep_npu_override(Some(true));
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        model.transcribe(&pcm, &mut opts).unwrap();
+        assert!(model.lease.is_active());
+        assert_eq!(*init_calls.lock().unwrap(), 4);
+        assert_eq!(*shutdown_calls.lock().unwrap(), 3);
 
         drop(model);
+        assert_eq!(*shutdown_calls.lock().unwrap(), 4);
         let events = drop_log.lock().unwrap().clone();
         assert_eq!(events.first().copied(), Some("shutdown"));
         assert_eq!(events.last().copied(), Some("transport"));

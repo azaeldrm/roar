@@ -7,7 +7,8 @@
 #ifndef ROAR_DSP_WORKERS_INC
 #define ROAR_DSP_WORKERS_INC
 
-#define ROAR_HVX_IDLE_SETTLE_TICKS 1920u /* 100 us at 19.2 MHz */
+#define ROAR_HVX_IDLE_SETTLE_TICKS    1920u  /* 100 us at 19.2 MHz */
+#define ROAR_VTCM_ACQUIRE_TIMEOUT_US  10000u /* 10 ms fast VTCM-busy detection */
 
 typedef void (*roar_par_fn_t)(uint32_t tid, uint32_t n_threads, uint32_t start, uint32_t end, void *arg);
 
@@ -117,14 +118,14 @@ static void roar_worker_entry(void *arg) {
         if (ep != last_epoch) {
             roar_thread_handoff_sync();
             last_epoch = ep;
-            if (__atomic_load_n(&g_pool.stop, __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&g_pool.stop, __ATOMIC_ACQUIRE)) {
                 break;
             }
             roar_exec_worker_job(tid, g_pool.job_kind);
             roar_thread_handoff_sync();
             __atomic_store_n(&g_pool.done[tid], ep, __ATOMIC_RELEASE);
         } else {
-            if (__atomic_load_n(&g_pool.stop, __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&g_pool.stop, __ATOMIC_ACQUIRE)) {
                 break;
             }
             roar_pause_spin();
@@ -283,6 +284,9 @@ static uint32_t roar_power_up_clean(int want_hmx) {
 static void roar_power_down_clean(void) {
     void *pctx = (void *)&g_ctx;
     HAP_power_request_t req;
+    /* pwr_mask & (1u << 0) (HAP_power_set_apptype) is a client-class tag on
+     * pctx, not a power/clock vote; HAP_power_destroy is absent on S24 Ultra
+     * unsigned PD. */
     if (g_ctx.pwr_mask & (1u << 3)) {
         if (g_ctx.pwr_mask & (1u << 4)) {
             roar_memset_zero(&req, sizeof(req));
@@ -301,6 +305,23 @@ static void roar_power_down_clean(void) {
         roar_memset_zero(&req, sizeof(req));
         req.type         = HAP_power_set_HVX;
         req.hvx.power_up = 0u;
+        (void)HAP_power_set(pctx, &req);
+    }
+    if (g_ctx.pwr_mask & (1u << 2)) {
+        roar_memset_zero(&req, sizeof(req));
+        req.type                              = HAP_power_set_DCVS_v3;
+        req.dcvs_v3.set_dcvs_enable           = 1u;
+        req.dcvs_v3.dcvs_enable               = 1u;
+        req.dcvs_v3.set_bus_params            = 1u;
+        req.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.set_core_params           = 1u;
+        req.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_DISABLE;
+        req.dcvs_v3.set_sleep_disable         = 1u;
+        req.dcvs_v3.sleep_disable             = 0u;
         (void)HAP_power_set(pctx, &req);
     }
     g_ctx.pwr_mask = 0u;
@@ -341,19 +362,21 @@ static void roar_op_shutdown(void) {
     __atomic_store_n(&g_pool.epoch, next_ep, __ATOMIC_RELEASE);
     roar_thread_handoff_sync();
 
-    for (uint32_t t = 1u; t < g_ctx.n_threads; t++) {
+    if (g_ctx.hvx_master_locked) {
+        (void)qurt_hvx_unlock();
+        g_ctx.hvx_master_locked = 0;
+    }
+
+    for (uint32_t t = 1u; t < ROAR_MAX_WORKERS; t++) {
         if (g_worker_started[t]) {
             int st = 0;
             (void)qurt_thread_join(g_worker_tids[t], &st);
             g_worker_started[t] = 0;
         }
     }
-    g_pool.stop = 0u;
-
-    if (g_ctx.hvx_master_locked) {
-        (void)qurt_hvx_unlock();
-        g_ctx.hvx_master_locked = 0;
-    }
+    roar_memset_zero(g_worker_started, sizeof(g_worker_started));
+    roar_memset_zero(g_worker_tids, sizeof(g_worker_tids));
+    roar_memset_zero(&g_pool, sizeof(g_pool));
 
     if (g_ctx.hmx_locked && g_ctx.compute_res_ctx != 0u) {
         (void)HAP_compute_res_hmx_unlock(g_ctx.compute_res_ctx);
@@ -377,10 +400,22 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
 
     uint32_t req_vtcm = (in && in->req_vtcm_bytes) ? in->req_vtcm_bytes : VTCM_TOTAL_BYTES;
     if (req_vtcm > VTCM_TOTAL_BYTES) req_vtcm = VTCM_TOTAL_BYTES;
-    uint32_t min_vtcm = (req_vtcm >= VTCM_HMX_POOL_OFF) ? VTCM_HMX_POOL_OFF : req_vtcm;
+    uint32_t min_vtcm = req_vtcm;
     int want_hmx = (in == NULL) ? 1 : ((in->hmx_flags & ROAR_INIT_HMX_ENABLE) != 0u);
     int disable_attn = (in != NULL) && ((in->hmx_flags & ROAR_INIT_HMX_DISABLE_ATTN) != 0u);
     uint32_t udma_mode = in ? in->udma_mode : 1u;
+
+    /* Fast VTCM-busy pre-check before voting DCVS/HVX/HMX clocks */
+    unsigned total_vtcm = 0u, avail_vtcm = 0u;
+    compute_res_vtcm_page_t max_page, avail_page;
+    roar_memset_zero(&max_page, sizeof(max_page));
+    roar_memset_zero(&avail_page, sizeof(avail_page));
+    if (HAP_compute_res_query_VTCM(0u, &total_vtcm, &max_page, &avail_vtcm, &avail_page) == 0 &&
+        avail_vtcm < req_vtcm) {
+        out->pwr_mask = 0u;
+        out->status = 1; /* busy / retry without HAP power vote churn */
+        return 0;
+    }
 
     g_ctx.pwr_mask = roar_power_up_clean(want_hmx);
     out->pwr_mask  = g_ctx.pwr_mask;
@@ -389,6 +424,7 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
     compute_res_attr_t attr;
     unsigned rctx = 0u;
     int got_hmx = 0;
+    int hmx_acquire_failed = 0;
     uint32_t hmx_step = 0u;
     int32_t hmx_rc = 0;
 
@@ -397,10 +433,11 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
         if (HAP_compute_res_attr_init(&attr) == 0 &&
             HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) == 0 &&
             HAP_compute_res_attr_set_hmx_param(&attr, 1) == 0) {
-            rctx = HAP_compute_res_acquire(&attr, 100000u);
+            rctx = HAP_compute_res_acquire(&attr, ROAR_VTCM_ACQUIRE_TIMEOUT_US);
             if (rctx != 0u) {
                 got_hmx = 1;
             } else {
+                hmx_acquire_failed = 1;
                 hmx_step = 8u;
                 hmx_rc = -1;
             }
@@ -416,17 +453,26 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
     }
 
     if (rctx == 0u) {
+        if (hmx_acquire_failed) {
+            roar_power_down_clean();
+            out->pwr_mask = 0u;
+            out->status = 1; /* busy / retry (HMX or VTCM contended) */
+            return 0;
+        }
+
         /* Fallback: VTCM-only acquire */
         roar_memset_zero(&attr, sizeof(attr));
         if (HAP_compute_res_attr_init(&attr) != 0 ||
             HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) != 0) {
             roar_power_down_clean();
+            out->pwr_mask = 0u;
             out->status = -2;
             return -2;
         }
-        rctx = HAP_compute_res_acquire(&attr, 100000u);
+        rctx = HAP_compute_res_acquire(&attr, ROAR_VTCM_ACQUIRE_TIMEOUT_US);
         if (rctx == 0u) {
             roar_power_down_clean();
+            out->pwr_mask = 0u;
             out->status = 1; /* busy / retry */
             return 0;
         }
@@ -434,11 +480,19 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
 
     void *vtcm_ptr = NULL;
     unsigned vtcm_sz = 0u;
-    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vtcm_ptr, &vtcm_sz) != 0 || !vtcm_ptr) {
+    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vtcm_ptr, &vtcm_sz) != 0) {
         (void)HAP_compute_res_release(rctx);
         roar_power_down_clean();
+        out->pwr_mask = 0u;
         out->status = -3;
         return -3;
+    }
+    if (!vtcm_ptr || vtcm_sz < req_vtcm) {
+        (void)HAP_compute_res_release(rctx);
+        roar_power_down_clean();
+        out->pwr_mask = 0u;
+        out->status = 1; /* busy / retry (reject partial VTCM grant) */
+        return 0;
     }
 
     g_ctx.compute_res_ctx = rctx;
@@ -670,13 +724,14 @@ static void roar_op_shutdown(void) {
     pthread_cond_broadcast(&g_host_cv);
     pthread_mutex_unlock(&g_host_mu);
 
-    for (uint32_t t = 1u; t < g_ctx.n_threads; t++) {
+    for (uint32_t t = 1u; t < ROAR_MAX_WORKERS; t++) {
         if (g_host_started[t]) {
             pthread_join(g_host_threads[t], NULL);
             g_host_started[t] = 0;
         }
     }
-    g_pool.stop = 0u;
+    roar_memset_zero(g_host_started, sizeof(g_host_started));
+    roar_memset_zero(&g_pool, sizeof(g_pool));
 
     if (g_ctx.vtcm_base) {
         free(g_ctx.vtcm_base);
@@ -728,6 +783,8 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
         if (pthread_create(&g_host_threads[t], NULL, roar_host_worker_entry, (void *)(uintptr_t)t) == 0) {
             g_host_started[t] = 1;
             g_ctx.n_threads++;
+        } else {
+            break;
         }
     }
 
@@ -741,6 +798,9 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
         int32_t urc = roar_udma_copy_test(src, dst, 4096u);
         g_ctx.udma_ok = (urc == 0 && memcmp(src, dst, 4096u) == 0) ? 1 : 0;
         g_ctx.udma_rc = urc;
+    } else {
+        g_ctx.udma_ok = 0;
+        g_ctx.udma_rc = 0;
     }
 #else
     g_ctx.udma_ok = 0;

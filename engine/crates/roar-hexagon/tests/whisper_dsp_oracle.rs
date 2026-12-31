@@ -577,5 +577,5 @@ fn whisper_small_long_audio_multilane_parity() {
     drop(extra_slabs);
     drop(session_slab);
     drop(packed);
-    transport.shutdown_dsp();
+    transport.shutdown_dsp().expect("shutdown_dsp");
 }

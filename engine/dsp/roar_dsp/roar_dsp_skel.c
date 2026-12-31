@@ -243,6 +243,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_COHERE_ENCODE: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 3u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarCohereEncodeIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarCohereModelDesc) ||
@@ -266,6 +267,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_COHERE_DECODE_CHUNK: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 2u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarCohereDecodeIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarCohereModelDesc) ||
@@ -290,6 +292,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_SELFTEST: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 1u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarSelftestIn) ||
             !pra[n_in].buf.pv || pra[n_in].buf.nLen < sizeof(RoarSelftestOut)) {
@@ -307,6 +310,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_PARAKEET_ENCODE: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 3u || n_out < 2u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarParakeetEncodeIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarParakeetModelDesc) ||
@@ -333,6 +337,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_WHISPER_ENCODE: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 3u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarWhisperEncodeIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarWhisperModelDesc) ||
@@ -356,6 +361,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_WHISPER_DECODE_CHUNK: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 2u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarWhisperDecodeIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarWhisperModelDesc) ||
@@ -382,6 +388,7 @@ int roar_dsp_skel_handle_invoke(uint64_t handle, uint32_t sc, roar_remote_arg_t 
     }
 
     case ROAR_DSP_METHOD_WHISPER_DECODE_BATCH: {
+        if (!g_ctx.initialized) return -10;
         if (n_in < 2u || n_out < 1u ||
             !pra[0].buf.pv || pra[0].buf.nLen < sizeof(RoarWhisperDecodeBatchIn) ||
             !pra[1].buf.pv || pra[1].buf.nLen < sizeof(RoarWhisperModelDesc) ||

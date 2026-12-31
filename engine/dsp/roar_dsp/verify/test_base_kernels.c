@@ -990,6 +990,106 @@ static int test_whisper_decode_batch_e2e(void) {
     return ok;
 }
 
+static int test_coex_cycles(void) {
+    /* Idempotency when already shut down. */
+    roar_op_shutdown();
+    roar_op_shutdown();
+    if (g_ctx.initialized || g_ctx.vtcm_base != NULL || g_ctx.pwr_mask != 0u) {
+        fprintf(stderr, "FAIL [coex_cycles]: dirty state after idle shutdown\n");
+        return 0;
+    }
+
+    const uint32_t n_udma = 300000u;
+    const uint32_t B = 64u, rows = 256u, cols = 512u;
+    const uint32_t thread_schedule[12] = { 4u, 2u, 1u, 3u, 4u, 1u, 2u, 4u, 3u, 2u, 1u, 4u };
+
+    uint8_t *udma_src = (uint8_t *)malloc(n_udma);
+    uint8_t *udma_dst = (uint8_t *)malloc(n_udma);
+    q8_mat_t w = alloc_q8_mat(rows, cols, 1, 1);
+    float *x_gemv = (float *)malloc((size_t)cols * sizeof(float));
+    float *b = (float *)malloc((size_t)rows * sizeof(float));
+    float *y_gemv = (float *)malloc((size_t)rows * sizeof(float));
+    float *y_gemv_ref = (float *)malloc((size_t)rows * sizeof(float));
+    float *x_gemm = (float *)malloc((size_t)B * cols * sizeof(float));
+    float *y_gemm = (float *)malloc((size_t)B * rows * sizeof(float));
+    float *y_gemm_ref = (float *)malloc((size_t)B * rows * sizeof(float));
+
+    for (uint32_t i = 0u; i < n_udma; i++) udma_src[i] = (uint8_t)((i * 131u + 7u) & 0xffu);
+    for (uint32_t i = 0u; i < cols; i++) x_gemv[i] = rng_f32(-2.0f, 2.0f);
+    for (uint32_t i = 0u; i < rows; i++) b[i] = rng_f32(-0.5f, 0.5f);
+    for (size_t i = 0u; i < (size_t)B * cols; i++) x_gemm[i] = rng_f32(-1.5f, 1.5f);
+
+    int ok = 1;
+    for (int cycle = 0; cycle < 12; cycle++) {
+        RoarDspInitIn init_in;
+        RoarDspInitOut init_out;
+        memset(&init_in, 0, sizeof(init_in));
+        init_in.req_threads = thread_schedule[cycle];
+        init_in.req_vtcm_bytes = VTCM_TOTAL_BYTES;
+        init_in.udma_mode = 1u;
+        init_in.hmx_flags = ROAR_INIT_HMX_ENABLE;
+
+        if (roar_op_init(&init_in, &init_out) != 0 || init_out.status != 0 || !g_ctx.initialized) {
+            fprintf(stderr, "FAIL [coex_cycles]: cycle %d init failed\n", cycle);
+            ok = 0;
+            break;
+        }
+
+        memset(udma_dst, 0x5a, n_udma);
+        int32_t urc = roar_udma_copy_test(udma_src, udma_dst, n_udma);
+        if (urc != 0 || memcmp(udma_src, udma_dst, n_udma) != 0) {
+            fprintf(stderr, "FAIL [coex_cycles]: cycle %d udma mismatch rc=%d\n", cycle, urc);
+            ok = 0;
+        }
+
+        memset(y_gemv, 0, (size_t)rows * sizeof(float));
+        roar_q8_gemv_f32(w.qs, w.sc, rows, cols, w.row_stride, w.sc_stride, x_gemv, b, y_gemv, 1);
+
+        memset(y_gemm, 0, (size_t)B * rows * sizeof(float));
+        roar_q8_gemm_f32(w.qs, w.sc, rows, cols, w.row_stride, w.sc_stride, x_gemm, B, b, y_gemm, 1, 1);
+
+        if (!check_finite_f32(y_gemv, rows, "coex_gemv") ||
+            !check_finite_f32(y_gemm, (size_t)B * rows, "coex_gemm")) {
+            ok = 0;
+        }
+
+        if (cycle == 0) {
+            memcpy(y_gemv_ref, y_gemv, (size_t)rows * sizeof(float));
+            memcpy(y_gemm_ref, y_gemm, (size_t)B * rows * sizeof(float));
+        } else {
+            if (memcmp(y_gemv, y_gemv_ref, (size_t)rows * sizeof(float)) != 0) {
+                fprintf(stderr, "FAIL [coex_cycles]: cycle %d gemv not bit-identical\n", cycle);
+                ok = 0;
+            }
+            if (memcmp(y_gemm, y_gemm_ref, (size_t)B * rows * sizeof(float)) != 0) {
+                fprintf(stderr, "FAIL [coex_cycles]: cycle %d gemm not bit-identical\n", cycle);
+                ok = 0;
+            }
+        }
+
+        roar_op_shutdown();
+        if (g_ctx.initialized || g_ctx.vtcm_base != NULL || g_ctx.pwr_mask != 0u || g_pool.stop != 0u) {
+            fprintf(stderr, "FAIL [coex_cycles]: cycle %d dirty state after shutdown\n", cycle);
+            ok = 0;
+        }
+        for (uint32_t t = 0u; t < ROAR_MAX_WORKERS; t++) {
+            if (g_host_started[t] != 0) {
+                fprintf(stderr, "FAIL [coex_cycles]: cycle %d worker %u still marked started\n", cycle, t);
+                ok = 0;
+            }
+        }
+        /* Extra idempotent shutdown check between cycles. */
+        roar_op_shutdown();
+    }
+
+    free(udma_src); free(udma_dst);
+    free(x_gemv); free(b); free(y_gemv); free(y_gemv_ref);
+    free(x_gemm); free(y_gemm); free(y_gemm_ref);
+    free_q8_mat(&w);
+    printf("%s [coex_cycles] cycles=12 bit_exact=%d\n", ok ? "PASS" : "FAIL", ok);
+    return ok;
+}
+
 int main(void) {
     RoarDspInitIn init_in;
     RoarDspInitOut init_out;
@@ -1032,6 +1132,7 @@ int main(void) {
     ok &= test_whisper_decode_batch_e2e();
 
     roar_op_shutdown();
+    ok &= test_coex_cycles();
     printf("%s\n", ok ? "ALL BASE KERNEL TESTS PASSED" : "SOME TESTS FAILED");
     return ok ? 0 : 1;
 }

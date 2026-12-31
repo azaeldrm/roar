@@ -13,7 +13,8 @@ use roar_cpu::cohere::weights::{read_hparams, HParams};
 use roar_cpu::cohere::{is_cjk_dominant, strip_unicode_space};
 
 use crate::fastrpc::{
-    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, DspSlab, DspTransport,
+    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, DspLeaseGuard,
+    DspResourceLease, DspSlab, DspTransport,
 };
 use crate::pack::{
     compute_session_slab_bytes, max_encoder_frames_for_chunk, pack_cohere_weights,
@@ -124,6 +125,7 @@ pub struct CohereDspModel {
     decode_chunk: usize,
     desc: RoarCohereModelDesc,
     mel_buf: Mel,
+    pub(crate) lease: DspResourceLease,
 
     // Slabs MUST be declared before `transport` for strict unmap-before-close drop order!
     _weight_slabs: Vec<Box<dyn DspSlab>>,
@@ -137,7 +139,7 @@ pub struct CohereDspModel {
 
 impl Drop for CohereDspModel {
     fn drop(&mut self) {
-        self.transport.shutdown_dsp();
+        self.lease.force_shutdown(self.transport.as_ref());
     }
 }
 
@@ -163,7 +165,8 @@ impl CohereDspModel {
             hmx_flags: read_hmx_flags_env(),
             reserved: [0; 4],
         };
-        let init_out = transport.init_dsp(&init_req)?;
+        let lease = DspResourceLease::new(init_req, false);
+        let init_out = lease.validate_and_yield(transport.as_ref())?;
         if std::env::var("ROAR_HEXAGON_DEBUG").is_ok_and(|v| v == "1") {
             eprintln!(
                 "roar-hexagon init: arch=v{} vtcm={} threads={} pwr_mask=0x{:x} udma_ok={} udma_rc={} hmx_ok={} hmx_step={} hmx_rc={}",
@@ -182,7 +185,7 @@ impl CohereDspModel {
         let packed = match pack_cohere_weights(&gguf, &hp, transport.as_ref()) {
             Ok(p) => p,
             Err(e) => {
-                transport.shutdown_dsp();
+                lease.force_shutdown(transport.as_ref());
                 return Err(e);
             }
         };
@@ -192,16 +195,16 @@ impl CohereDspModel {
         let session_slab = match transport.alloc_slab(session_bytes) {
             Ok(s) => s,
             Err(e) => {
+                lease.force_shutdown(transport.as_ref());
                 drop(packed);
-                transport.shutdown_dsp();
                 return Err(e);
             }
         };
         let session_va = session_slab.dsp_va();
         if session_va == 0 {
+            lease.force_shutdown(transport.as_ref());
             drop(session_slab);
             drop(packed);
-            transport.shutdown_dsp();
             return Err(RoarError::backend(
                 "hexagon: session slab has null DSP VA",
             ));
@@ -222,6 +225,7 @@ impl CohereDspModel {
             decode_chunk: read_decode_chunk_env(),
             desc,
             mel_buf: Mel::default(),
+            lease,
             _weight_slabs: packed.slabs,
             _session_slab: session_slab,
             mel_slab: None,
@@ -229,6 +233,10 @@ impl CohereDspModel {
             logits_slab: None,
             transport,
         })
+    }
+
+    pub fn is_dsp_active(&self) -> bool {
+        self.lease.is_active()
     }
 
     pub fn build_prompt(&self, language: Option<&str>) -> RoarResult<Vec<i32>> {
@@ -299,6 +307,7 @@ impl CohereDspModel {
             decode_chunk,
             desc,
             mel_buf: Mel::default(),
+            lease: DspResourceLease::new(RoarDspInitIn::default(), false),
             _weight_slabs: weight_slabs,
             _session_slab: session_slab,
             mel_slab: None,
@@ -375,6 +384,7 @@ impl SpeechModel for CohereDspModel {
         let mut all_tokens: Vec<i32> = Vec::new();
         let mut any_truncated = false;
         let mut any_repetition = false;
+        let mut _lease_guard: Option<DspLeaseGuard<'_>> = None;
 
         for (ci, sp) in spans.iter().enumerate() {
             if opts.cancel.is_cancelled() {
@@ -406,6 +416,10 @@ impl SpeechModel for CohereDspModel {
                     valid_mel.extend_from_slice(&row[..n_mel_valid]);
                 }
                 obs.observe("mel", &[self.hp.n_mels, n_mel_valid], &valid_mel);
+            }
+
+            if _lease_guard.is_none() {
+                _lease_guard = Some(self.lease.acquire_guard(self.transport.as_ref())?);
             }
 
             let (enc_res, enc_ms) = run_dsp_encode(
