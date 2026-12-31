@@ -408,11 +408,83 @@ struct EngineState {
     was_fell_back: bool,
     npu_dropped: bool,
     listener_thread: Option<ThreadId>,
+    last_npu_load_ms: Option<f64>,
+    last_npu_piece_ms: Option<f64>,
 }
 
 struct LoadedModel {
     route: Route,
     model: Box<dyn SpeechModel>,
+}
+
+/// Default assumed NPU load/swap cost (ms) before any NPU load has been measured.
+pub const DEFAULT_NPU_LOAD_MS: f64 = 2000.0;
+/// Default assumed NPU per-piece inference cost (ms) before any NPU piece has completed.
+pub const DEFAULT_NPU_PIECE_MS: f64 = 1000.0;
+/// Hysteresis margin (ms) so borderline cases stay on fallback and clear wins return to NPU.
+pub const DEFAULT_NPU_RETURN_MARGIN_MS: f64 = 750.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NpuReturnEstimate {
+    pub remaining_weight: f64,
+    pub stay_ms: f64,
+    pub return_ms: f64,
+    pub should_return: bool,
+}
+
+/// Estimates remaining piece work weight relative to a measured fallback piece.
+/// - Whisper pads every piece to a full 30 s window, so each remaining piece has weight 1.0.
+/// - Non-Whisper models scale with sample count relative to the measured piece with a 0.5x floor.
+pub fn remaining_piece_weight(
+    is_whisper: bool,
+    remaining_sample_counts: &[usize],
+    measured_piece_samples: usize,
+) -> f64 {
+    if remaining_sample_counts.is_empty() {
+        return 0.0;
+    }
+    if is_whisper {
+        return remaining_sample_counts.len() as f64;
+    }
+    let denom = measured_piece_samples.max(1) as f64;
+    remaining_sample_counts
+        .iter()
+        .map(|&n| ((n as f64) / denom).max(0.5))
+        .sum()
+}
+
+/// Cost-based Section 6 Rule 7 mid-job NPU return decision.
+/// Returns `should_return = true` only when `stay_ms > return_ms + margin_ms`.
+pub fn estimate_npu_return(
+    remaining_weight: f64,
+    fallback_piece_ms: f64,
+    last_npu_load_ms: Option<f64>,
+    last_npu_piece_ms: Option<f64>,
+    margin_ms: f64,
+) -> NpuReturnEstimate {
+    if remaining_weight <= 0.0 || !fallback_piece_ms.is_finite() || fallback_piece_ms <= 0.0 {
+        return NpuReturnEstimate {
+            remaining_weight: remaining_weight.max(0.0),
+            stay_ms: 0.0,
+            return_ms: 0.0,
+            should_return: false,
+        };
+    }
+    let est_load = last_npu_load_ms
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_NPU_LOAD_MS);
+    let est_npu_piece = last_npu_piece_ms
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_NPU_PIECE_MS);
+    let stay_ms = remaining_weight * fallback_piece_ms;
+    let return_ms = est_load + remaining_weight * est_npu_piece;
+    let should_return = stay_ms > return_ms + margin_ms.max(0.0);
+    NpuReturnEstimate {
+        remaining_weight,
+        stay_ms,
+        return_ms,
+        should_return,
+    }
 }
 
 /// Opaque loaded engine handle implementing the Draft 6 state machine.
@@ -422,6 +494,8 @@ pub struct RoarEngine {
     threads: usize,
     npu_wait_ms: u32,
     npu_retry_cooldown: Duration,
+    npu_return_margin_ms: f64,
+    is_whisper: bool,
     default_strict: bool,
     use_vocab: bool,
     model_info: OwnedModelInfo,
@@ -655,46 +729,66 @@ pub fn engine_load_with_factory_and_cooldown(
         (threads.clamp(1, 8), "explicit")
     };
 
-    let (current_route, loaded_route, loaded_model, npu_dropped, was_fell_back) =
+    let (current_route, loaded_route, loaded_model, npu_dropped, was_fell_back, initial_npu_load_ms) =
         match requested_route {
-            Route::Auto => match factory.load(Route::Npu, threads) {
-                Ok(m) => (Route::Npu, Route::Npu, m, false, false),
-                Err(err) => {
-                    let is_busy = err.detail == DetailCode::NpuBusy;
-                    let npu_dropped = !is_busy;
-                    log_info(&format!(
-                        "AUTO load: NPU unavailable ({:?}: {}); trying GPU/CPU",
-                        err.detail, err.message
-                    ));
-                    let (fb_route, fb_model) = match factory.load(Route::Gpu, threads) {
-                        Ok(m) => (Route::Gpu, m),
-                        Err(gpu_err) => {
-                            log_info(&format!(
-                                "AUTO load: GPU unavailable ({}); trying CPU",
-                                gpu_err.message
-                            ));
-                            let m = factory.load(Route::Cpu, threads)?;
-                            (Route::Cpu, m)
-                        }
-                    };
-                    let cur = if is_busy { Route::Npu } else { fb_route };
-                    (cur, fb_route, fb_model, npu_dropped, is_busy)
+            Route::Auto => {
+                let t_npu = Instant::now();
+                match factory.load(Route::Npu, threads) {
+                    Ok(m) => (
+                        Route::Npu,
+                        Route::Npu,
+                        m,
+                        false,
+                        false,
+                        Some(elapsed_ms(t_npu)),
+                    ),
+                    Err(err) => {
+                        let is_busy = err.detail == DetailCode::NpuBusy;
+                        let npu_dropped = !is_busy;
+                        log_info(&format!(
+                            "AUTO load: NPU unavailable ({:?}: {}); trying GPU/CPU",
+                            err.detail, err.message
+                        ));
+                        let (fb_route, fb_model) = match factory.load(Route::Gpu, threads) {
+                            Ok(m) => (Route::Gpu, m),
+                            Err(gpu_err) => {
+                                log_info(&format!(
+                                    "AUTO load: GPU unavailable ({}); trying CPU",
+                                    gpu_err.message
+                                ));
+                                let m = factory.load(Route::Cpu, threads)?;
+                                (Route::Cpu, m)
+                            }
+                        };
+                        let cur = if is_busy { Route::Npu } else { fb_route };
+                        (cur, fb_route, fb_model, npu_dropped, is_busy, None)
+                    }
                 }
-            },
-            Route::Npu => match factory.load(Route::Npu, threads) {
-                Ok(m) => (Route::Npu, Route::Npu, m, false, false),
-                Err(err) => {
-                    // On pinned NPU, NotSupported maps to HARDWARE_FAILED; Timeout stays TIMEOUT.
-                    return Err(err);
+            }
+            Route::Npu => {
+                let t_npu = Instant::now();
+                match factory.load(Route::Npu, threads) {
+                    Ok(m) => (
+                        Route::Npu,
+                        Route::Npu,
+                        m,
+                        false,
+                        false,
+                        Some(elapsed_ms(t_npu)),
+                    ),
+                    Err(err) => {
+                        // On pinned NPU, NotSupported maps to HARDWARE_FAILED; Timeout stays TIMEOUT.
+                        return Err(err);
+                    }
                 }
-            },
+            }
             Route::Gpu => {
                 let m = factory.load(Route::Gpu, threads)?;
-                (Route::Gpu, Route::Gpu, m, false, false)
+                (Route::Gpu, Route::Gpu, m, false, false, None)
             }
             Route::Cpu => {
                 let m = factory.load(Route::Cpu, threads)?;
-                (Route::Cpu, Route::Cpu, m, false, false)
+                (Route::Cpu, Route::Cpu, m, false, false, None)
             }
         };
 
@@ -739,6 +833,8 @@ pub fn engine_load_with_factory_and_cooldown(
         threads,
         npu_wait_ms,
         npu_retry_cooldown,
+        npu_return_margin_ms: DEFAULT_NPU_RETURN_MARGIN_MS,
+        is_whisper: caps.is_whisper,
         default_strict,
         use_vocab,
         model_info,
@@ -759,6 +855,8 @@ pub fn engine_load_with_factory_and_cooldown(
             was_fell_back,
             npu_dropped,
             listener_thread: None,
+            last_npu_load_ms: initial_npu_load_ms,
+            last_npu_piece_ms: None,
         }),
         cv: Condvar::new(),
         canceller: Canceller::new(),
@@ -768,6 +866,14 @@ pub fn engine_load_with_factory_and_cooldown(
 }
 
 impl RoarEngine {
+    /// Test helper (hidden from C ABI exports) to seed measured NPU load/piece timings
+    /// for deterministic cost-based Rule 7 tests without sleeping seconds.
+    pub fn set_npu_cost_estimates_for_test(&self, load_ms: Option<f64>, piece_ms: Option<f64>) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.last_npu_load_ms = load_ms;
+        st.last_npu_piece_ms = piece_ms;
+    }
+
     /// Pauses cleanly at a safe point if `yield_requested` is true, emitting `YIELDED` once
     /// and waking any caller waiting inside `roar_yield`. Returns `Err(Cancelled)` if cancelled
     /// or closing while paused (leaving `yield_requested` and `hardware_yielded` intact).
@@ -966,11 +1072,15 @@ impl RoarEngine {
                 initial_lang,
                 listener,
                 listener_user,
-                single.into_iter(),
+                &single,
                 true,
             )
         } else {
-            let split = split_offline(samples, effective_strict);
+            let split: Vec<(bool, std::borrow::Cow<'_, [f32]>)> =
+                split_offline(samples, effective_strict)
+                    .into_iter()
+                    .map(|sp| (sp.piece.has_overlap, sp.pcm))
+                    .collect();
             self.run_pieces_loop(
                 t0,
                 audio_ms,
@@ -979,7 +1089,7 @@ impl RoarEngine {
                 initial_lang,
                 listener,
                 listener_user,
-                split.into_iter().map(|sp| (sp.piece.has_overlap, sp.pcm)),
+                &split,
                 false,
             )
         }
@@ -995,7 +1105,7 @@ impl RoarEngine {
         initial_lang: &str,
         listener: Option<crate::types::RoarTranscribeFn>,
         listener_user: *mut c_void,
-        pieces: impl ExactSizeIterator<Item = (bool, std::borrow::Cow<'a, [f32]>)>,
+        pieces: &[(bool, std::borrow::Cow<'a, [f32]>)],
         is_single: bool,
     ) -> (i32, CRoarResult) {
         let mut out = CRoarResult {
@@ -1020,13 +1130,17 @@ impl RoarEngine {
         let mut job_use_loaded_fallback = false;
         let mut fell_back_due_to_busy = false;
         let mut last_npu_retry_at: Option<Instant> = None;
+        let mut fallback_piece_ms_sum = 0.0f64;
+        let mut fallback_piece_samples_sum = 0usize;
+        let mut fallback_piece_count = 0usize;
         let mut fallback_reason = ROAR_REASON_NONE;
         let mut stopped = false;
         let mut job_counted_all_free = false;
 
         let mut model_guard = self.model.lock().unwrap_or_else(|p| p.into_inner());
 
-        for (piece_idx, (has_overlap, pcm)) in pieces.enumerate() {
+        for (piece_idx, (has_overlap, pcm)) in pieces.iter().enumerate() {
+            let has_overlap = *has_overlap;
             // Safe point between pieces (piece 0 already passed pause_if_yielded).
             let release_r = {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1042,26 +1156,46 @@ impl RoarEngine {
                 return (st_code, out);
             }
 
-            // Draft 13 Section 6 Rule 7: after cooldown on a multi-piece job that fell back
-            // due to BUSY, try returning to NPU before the next piece when at least 2 pieces
-            // remain (avoid swapping back just for the final piece).
-            let remaining_pieces = total_pieces.saturating_sub(piece_idx);
+            // Cost-based Section 6 Rule 7: after cooldown on a multi-piece job that fell back
+            // due to BUSY, compare expected stay cost vs swap+NPU cost for remaining pieces.
             if piece_idx > 0
-                && remaining_pieces >= 2
+                && fallback_piece_count > 0
                 && self.requested_route == Route::Auto
                 && job_use_loaded_fallback
                 && fell_back_due_to_busy
                 && let Some(last_try) = last_npu_retry_at
                 && last_try.elapsed() >= self.npu_retry_cooldown
             {
-                let npu_dropped_now = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .npu_dropped;
+                let (npu_dropped_now, last_load_ms, last_piece_ms) = {
+                    let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    (st.npu_dropped, st.last_npu_load_ms, st.last_npu_piece_ms)
+                };
                 if !npu_dropped_now {
+                    let avg_fb_ms = fallback_piece_ms_sum / fallback_piece_count as f64;
+                    let avg_fb_samples = fallback_piece_samples_sum / fallback_piece_count;
+                    let remaining_lens: Vec<usize> =
+                        pieces[piece_idx..].iter().map(|(_, p)| p.len()).collect();
+                    let rem_weight =
+                        remaining_piece_weight(self.is_whisper, &remaining_lens, avg_fb_samples);
+                    let est = estimate_npu_return(
+                        rem_weight,
+                        avg_fb_ms,
+                        last_load_ms,
+                        last_piece_ms,
+                        self.npu_return_margin_ms,
+                    );
+                    let decision = if est.should_return { "return" } else { "stay" };
+                    log_info(&format!(
+                        "npu_return_check: remaining={} weight={:.2} stay_ms={:.1} return_ms={:.1} margin_ms={:.1} decision={}",
+                        remaining_lens.len(),
+                        est.remaining_weight,
+                        est.stay_ms,
+                        est.return_ms,
+                        self.npu_return_margin_ms,
+                        decision
+                    ));
                     last_npu_retry_at = Some(Instant::now());
-                    if self.factory.is_npu_free() {
+                    if est.should_return && self.factory.is_npu_free() {
                         job_use_loaded_fallback = false;
                     }
                 }
@@ -1117,6 +1251,10 @@ impl RoarEngine {
                         Ok(m) => {
                             let dt = elapsed_ms(t_swap);
                             swap_ms += dt;
+                            if want_route == Route::Npu {
+                                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.last_npu_load_ms = Some(dt);
+                            }
                             let from_route = prev_route.unwrap_or(want_route);
                             let reason = if want_route == Route::Npu {
                                 "npu_return"
@@ -1264,6 +1402,7 @@ impl RoarEngine {
                     st.active_holds_hw = run_route != Route::Cpu;
                 }
 
+                let t_piece = Instant::now();
                 let (res, stats, hint_count) = self.run_piece_with_retries(
                     lm.model.as_mut(),
                     pcm.as_ref(),
@@ -1271,14 +1410,26 @@ impl RoarEngine {
                     &carried_lang,
                     job,
                 );
+                let piece_wall_ms = elapsed_ms(t_piece);
                 total_wait_ms += stats.hardware_wait_ms;
 
                 match res {
                     Ok(piece_out) => {
+                        let infer_ms = piece_out.timings.mel_ms
+                            + piece_out.timings.encode_ms
+                            + piece_out.timings.decode_ms;
+                        let piece_ms = if infer_ms > 0.0 {
+                            infer_ms
+                        } else {
+                            (piece_wall_ms - stats.hardware_wait_ms).max(0.0)
+                        };
                         if run_route == Route::Npu {
                             let emit_returned = {
                                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                                 st.consecutive_all_free_busy_jobs = 0;
+                                if piece_ms > 0.0 {
+                                    st.last_npu_piece_ms = Some(piece_ms);
+                                }
                                 if st.was_fell_back {
                                     st.was_fell_back = false;
                                     true
@@ -1297,6 +1448,10 @@ impl RoarEngine {
                                     stats.hardware_wait_ms,
                                 );
                             }
+                        } else if job_use_loaded_fallback && piece_ms > 0.0 {
+                            fallback_piece_ms_sum += piece_ms;
+                            fallback_piece_samples_sum += pcm.len();
+                            fallback_piece_count += 1;
                         }
 
                         last_route = run_route;

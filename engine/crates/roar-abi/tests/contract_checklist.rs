@@ -24,6 +24,8 @@ use roar_core::{
     RunOptions, SpeechModel, Timings, TranscribeOutput,
 };
 
+static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Clone, PartialEq)]
 struct CapturedEvent {
     event_type: i32,
@@ -129,6 +131,7 @@ struct SimNpuState {
     probe_calls: AtomicUsize,
     gpu_piece_delays: Mutex<VecDeque<Duration>>,
     load_delay_ms: AtomicUsize,
+    gpu_piece_encode_ms: AtomicUsize,
 }
 
 impl SimNpuState {
@@ -156,6 +159,7 @@ impl SimNpuState {
             probe_calls: AtomicUsize::new(0),
             gpu_piece_delays: Mutex::new(VecDeque::new()),
             load_delay_ms: AtomicUsize::new(0),
+            gpu_piece_encode_ms: AtomicUsize::new(4),
         })
     }
 
@@ -353,15 +357,16 @@ impl SpeechModel for SimModel {
                 "cpu ok"
             }
         };
+        let enc_ms = self.state.gpu_piece_encode_ms.load(Ordering::Acquire) as f64;
         Ok(TranscribeOutput {
             text: self.state.next_text(label),
             language: Some("en".into()),
             detail: DetailCode::Ok,
             timings: Timings {
                 mel_ms: 1.0,
-                encode_ms: 4.0,
+                encode_ms: enc_ms,
                 decode_ms: 2.0,
-                total_ms: 7.0,
+                total_ms: 3.0 + enc_ms,
             },
             token_ids: Vec::new(),
         })
@@ -1065,34 +1070,37 @@ fn checklist_k_every_status_has_exact_name_and_log_set_is_race_free() {
     assert_eq!(cstr_owned(unsafe { roar_status_name(99) }), "UNKNOWN");
 
     // Stress concurrent roar_log_set swapping vs log_info/log_warn to confirm zero data race.
-    unsafe extern "C" fn log_cb(_lvl: i32, _line: *const c_char, user: *mut c_void) {
-        let counter = unsafe { &*(user as *const AtomicUsize) };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
+    {
+        let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" fn log_cb(_lvl: i32, _line: *const c_char, user: *mut c_void) {
+            let counter = unsafe { &*(user as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
 
-    let counter = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let done_w = Arc::clone(&done);
-    let writer = thread::spawn(move || {
-        while !done_w.load(Ordering::Acquire) {
-            log_info("stress info");
-            log_warn("stress warn");
-        }
-    });
+        let counter = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let writer = thread::spawn(move || {
+            while !done_w.load(Ordering::Acquire) {
+                log_info("stress info");
+                log_warn("stress warn");
+            }
+        });
 
-    for _ in 0..50 {
-        unsafe {
-            roar_log_set(Some(log_cb), Arc::as_ptr(&counter) as *mut c_void);
+        for _ in 0..50 {
+            unsafe {
+                roar_log_set(Some(log_cb), Arc::as_ptr(&counter) as *mut c_void);
+            }
+            thread::yield_now();
+            unsafe {
+                roar_log_set(None, ptr::null_mut());
+            }
         }
-        thread::yield_now();
-        unsafe {
-            roar_log_set(None, ptr::null_mut());
-        }
+        done.store(true, Ordering::Release);
+        writer.join().unwrap();
+        // Ensure counter is alive until after roar_log_set(None, null) returned above.
+        let _ = counter.load(Ordering::Acquire);
     }
-    done.store(true, Ordering::Release);
-    writer.join().unwrap();
-    // Ensure counter is alive until after roar_log_set(None, null) returned above.
-    let _ = counter.load(Ordering::Acquire);
 
     // Exercise real engine error paths for core status codes.
     unsafe {
@@ -1259,6 +1267,7 @@ fn regression_p0_1_listener_self_update_inside_callback() {
 
 #[test]
 fn regression_p1_1_log_set_inside_log_callback_no_deadlock() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     struct LogCtx {
         calls: AtomicUsize,
     }
@@ -1302,6 +1311,8 @@ fn regression_p1_2_rule8_per_job_across_auto_swaps() {
     // (a) Single 3-piece job on AUTO that retries NPU mid-job after cooldown (hitting AllFreeBusy
     //     multiple times within the SAME public job) must count as 1 job and NOT drop NPU.
     let state_single = SimNpuState::new();
+    // Slow fallback GPU piece cost so cost-based Rule 7 triggers mid-job NPU retry.
+    state_single.gpu_piece_encode_ms.store(5000, Ordering::Release);
     for _ in 0..200 {
         state_single.push_outcomes([TakeOutcome::AllFreeBusy]);
     }
@@ -1467,10 +1478,12 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
         *s = 0.0;
     }
 
-    // 1. Piece 0 falls back due to BUSY and runs >= cooldown; at piece 1, remaining_pieces == 2 >= 2,
-    //    so it probes free, drops GPU, loads NPU, emits RETURNED, and runs pieces 1 and 2 on NPU!
+    // 1. Piece 0 falls back due to BUSY and runs >= cooldown with Whisper-Small-like GPU cost
+    //    (3000 ms/piece); with 2 pieces left (6000 ms stay vs ~2005 ms return), it probes free,
+    //    drops GPU, loads NPU, emits RETURNED, and runs pieces 1 and 2 on NPU!
     let state = SimNpuState::new();
     state.load_delay_ms.store(5, Ordering::Release);
+    state.gpu_piece_encode_ms.store(3000, Ordering::Release);
     for _ in 0..10 {
         state.push_outcomes([TakeOutcome::PartialLowVtcm]);
     }
@@ -1568,6 +1581,7 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     //    without dropping/reloading the fallback model (zero thrash).
     let state2 = SimNpuState::new();
     state2.load_delay_ms.store(5, Ordering::Release);
+    state2.gpu_piece_encode_ms.store(3000, Ordering::Release);
     for _ in 0..10 {
         state2.push_outcomes([TakeOutcome::PartialLowVtcm]);
     }
@@ -1609,6 +1623,22 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
 
 #[test]
 fn checklist_h2_two_piece_clip_stays_on_fallback_without_mid_job_return() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe extern "C" fn capture_log(lvl: i32, line: *const c_char, user: *mut c_void) {
+        let v = unsafe { &*(user as *const Mutex<Vec<(i32, String)>>) };
+        v.lock().unwrap().push((
+            lvl,
+            unsafe { CStr::from_ptr(line).to_string_lossy().into_owned() },
+        ));
+    }
+    let captured_logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+    unsafe {
+        roar_log_set(
+            Some(capture_log),
+            Arc::as_ptr(&captured_logs) as *mut c_void,
+        );
+    }
+
     // 43 s clip with a pause at 20 s -> 2 pieces.
     let mut two_piece_pcm = speech(43 * 16000);
     for s in &mut two_piece_pcm[20 * 16000..20 * 16000 + 9600] {
@@ -1618,6 +1648,8 @@ fn checklist_h2_two_piece_clip_stays_on_fallback_without_mid_job_return() {
     let state = SimNpuState::new();
     // Use a 50 ms load delay > 20 ms npu_wait_ms so we also prove hardware_wait_ms excludes swap_ms.
     state.load_delay_ms.store(50, Ordering::Release);
+    // Whisper Small 43 s GPU cost (~2600 ms/piece) vs 2200 ms NPU load + 450 ms NPU piece -> stay!
+    state.gpu_piece_encode_ms.store(2600, Ordering::Release);
     for _ in 0..10 {
         state.push_outcomes([TakeOutcome::PartialLowVtcm]);
     }
@@ -1626,28 +1658,28 @@ fn checklist_h2_two_piece_clip_stays_on_fallback_without_mid_job_return() {
         "first piece".to_string(),
         "second piece".to_string(),
     ]);
-    // Piece 0 on GPU sleeps longer than cooldown (20 ms) so only remaining_pieces < 2 stops return.
+    // Piece 0 on GPU sleeps longer than cooldown (20 ms) so cost model (not cooldown) decides stay.
     state
         .gpu_piece_delays
         .lock()
         .unwrap()
         .extend([Duration::from_millis(50)]);
 
-    let eng = Box::into_raw(
-        engine_load_with_factory_and_cooldown(
-            Arc::new(SimFactory {
-                state: Arc::clone(&state),
-            }),
-            Path::new("/tmp/sim-two-piece.gguf"),
-            Route::Auto,
-            2,
-            20,
-            Duration::from_millis(20),
-            -1,
-            None,
-        )
-        .expect("load sim engine"),
-    );
+    let eng_box = engine_load_with_factory_and_cooldown(
+        Arc::new(SimFactory {
+            state: Arc::clone(&state),
+        }),
+        Path::new("/tmp/sim-two-piece.gguf"),
+        Route::Auto,
+        2,
+        20,
+        Duration::from_millis(20),
+        -1,
+        None,
+    )
+    .expect("load sim engine");
+    eng_box.set_npu_cost_estimates_for_test(Some(2200.0), Some(450.0));
+    let eng = Box::into_raw(eng_box);
     let rec = EventRecorder::new();
     rec.install(eng);
 
@@ -1731,4 +1763,192 @@ fn checklist_h2_two_piece_clip_stays_on_fallback_without_mid_job_return() {
         roar_result_free(&mut res2);
         roar_unload(eng);
     }
+
+    // 2. Whisper Turbo 43 s (2 pieces): GPU takes 6000 ms/piece while unmeasured NPU defaults
+    //    (2000 ms load + 1000 ms piece + 750 ms margin = 3750 ms < 6000 ms) -> MUST return to NPU
+    //    mid-job even with only 1 remaining piece!
+    let state_turbo = SimNpuState::new();
+    state_turbo.load_delay_ms.store(10, Ordering::Release);
+    state_turbo.gpu_piece_encode_ms.store(6000, Ordering::Release);
+    for _ in 0..10 {
+        state_turbo.push_outcomes([TakeOutcome::PartialLowVtcm]);
+    }
+    state_turbo.npu_free_probe.store(true, Ordering::Release);
+    state_turbo.piece_texts.lock().unwrap().extend([
+        "turbo one".to_string(),
+        "turbo two".to_string(),
+    ]);
+    state_turbo
+        .gpu_piece_delays
+        .lock()
+        .unwrap()
+        .extend([Duration::from_millis(40)]);
+
+    let eng_turbo_box = engine_load_with_factory_and_cooldown(
+        Arc::new(SimFactory {
+            state: Arc::clone(&state_turbo),
+        }),
+        Path::new("/tmp/sim-turbo-two-piece.gguf"),
+        Route::Auto,
+        2,
+        20,
+        Duration::from_millis(20),
+        -1,
+        None,
+    )
+    .expect("load sim turbo engine");
+    // Unmeasured defaults (None, None) -> 2000 ms load + 1000 ms piece.
+    eng_turbo_box.set_npu_cost_estimates_for_test(None, None);
+    let eng_turbo = Box::into_raw(eng_turbo_box);
+    let rec_turbo = EventRecorder::new();
+    rec_turbo.install(eng_turbo);
+    let clear_turbo = Arc::new(ClearCtx {
+        state: Arc::clone(&state_turbo),
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut tp_t = RoarTranscribeParams::default();
+    let mut res_t = RoarResult::default();
+    let st_t = unsafe {
+        roar_transcribe_params_init(&mut tp_t, size_of::<RoarTranscribeParams>());
+        roar_result_init(&mut res_t, size_of::<RoarResult>());
+        tp_t.samples = two_piece_pcm.as_ptr();
+        tp_t.sample_count = two_piece_pcm.len();
+        tp_t.listener = Some(clear_after_first);
+        tp_t.listener_user = Arc::as_ptr(&clear_turbo) as *mut c_void;
+        roar_transcribe(eng_turbo, &tp_t, &mut res_t)
+    };
+    assert_eq!(st_t, ROAR_OK);
+    assert_eq!(cstr_owned(res_t.text), "turbo one turbo two");
+    assert_eq!(res_t.route, ROAR_ROUTE_NPU);
+    assert_eq!(res_t.fell_back, 1);
+    assert_eq!(state_turbo.gpu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state_turbo.npu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state_turbo.probe_calls.load(Ordering::Acquire), 1);
+    let evs_t = rec_turbo.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_RETURNED),
+        Duration::from_millis(300),
+    );
+    assert!(evs_t.iter().any(|e| e.event_type == ROAR_EVENT_RETURNED));
+    unsafe {
+        roar_result_free(&mut res_t);
+        roar_unload(eng_turbo);
+        roar_log_set(None, ptr::null_mut());
+    }
+
+    let logs = captured_logs.lock().unwrap();
+    assert!(
+        logs.iter().any(|(lvl, msg)| {
+            *lvl == ROAR_LOG_INFO
+                && msg.starts_with("npu_return_check:")
+                && msg.contains("remaining=1")
+                && msg.contains("decision=stay")
+        }),
+        "expected npu_return_check stay log, got: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|(lvl, msg)| {
+            *lvl == ROAR_LOG_INFO
+                && msg.starts_with("npu_return_check:")
+                && msg.contains("remaining=1")
+                && msg.contains("decision=return")
+        }),
+        "expected npu_return_check return log, got: {logs:?}"
+    );
+    for (_, msg) in logs.iter() {
+        assert!(!msg.contains("first piece"));
+        assert!(!msg.contains("turbo one"));
+    }
+}
+
+#[test]
+fn rule7_cost_based_npu_return_s24_scenarios() {
+    use roar::engine::{
+        estimate_npu_return, remaining_piece_weight, DEFAULT_NPU_RETURN_MARGIN_MS,
+    };
+
+    // 1. Whisper Small 43 s (1 piece left, GPU 2.5-3.0 s, NPU 0.45 s, swap 2.0-2.5 s) -> STAY.
+    let w_small_43 = remaining_piece_weight(true, &[13 * 16000], 30 * 16000);
+    assert!((w_small_43 - 1.0).abs() < 1e-9);
+    for &gpu_ms in &[2500.0, 2800.0, 3000.0] {
+        for &swap_ms in &[2000.0, 2250.0, 2500.0] {
+            let est = estimate_npu_return(
+                w_small_43,
+                gpu_ms,
+                Some(swap_ms),
+                Some(450.0),
+                DEFAULT_NPU_RETURN_MARGIN_MS,
+            );
+            assert!(
+                !est.should_return,
+                "Whisper Small 43s should stay (gpu={gpu_ms}, swap={swap_ms}, est={est:?})"
+            );
+        }
+    }
+
+    // 2. Whisper Turbo 43 s (1 piece left, GPU 5.0-12.0 s, NPU 1.0 s, swap 0.6-1.4 s AND default 2.0 s) -> RETURN.
+    let w_turbo_43 = remaining_piece_weight(true, &[13 * 16000], 30 * 16000);
+    assert!((w_turbo_43 - 1.0).abs() < 1e-9);
+    for &gpu_ms in &[5000.0, 8000.0, 12000.0] {
+        for &swap_opt in &[Some(600.0), Some(1400.0), None] {
+            let est = estimate_npu_return(
+                w_turbo_43,
+                gpu_ms,
+                swap_opt,
+                Some(1000.0),
+                DEFAULT_NPU_RETURN_MARGIN_MS,
+            );
+            assert!(
+                est.should_return,
+                "Whisper Turbo 43s should return (gpu={gpu_ms}, swap={swap_opt:?}, est={est:?})"
+            );
+        }
+        // Also when BOTH load & piece are unmeasured defaults (2000 ms + 1000 ms).
+        let est_default = estimate_npu_return(
+            w_turbo_43,
+            gpu_ms,
+            None,
+            None,
+            DEFAULT_NPU_RETURN_MARGIN_MS,
+        );
+        assert!(
+            est_default.should_return,
+            "Whisper Turbo 43s unmeasured defaults should return (gpu={gpu_ms}, est={est_default:?})"
+        );
+    }
+
+    // 3. Whisper Small 90 s (2 pieces left, GPU 2.5-3.0 s, NPU 0.45 s, swap 2.5 s) -> RETURN.
+    let w_small_90 = remaining_piece_weight(true, &[30 * 16000, 30 * 16000], 30 * 16000);
+    assert!((w_small_90 - 2.0).abs() < 1e-9);
+    for &gpu_ms in &[2500.0, 3000.0] {
+        let est = estimate_npu_return(
+            w_small_90,
+            gpu_ms,
+            Some(2500.0),
+            Some(450.0),
+            DEFAULT_NPU_RETURN_MARGIN_MS,
+        );
+        assert!(
+            est.should_return,
+            "Whisper Small 90s should return (gpu={gpu_ms}, est={est:?})"
+        );
+    }
+
+    // 4. Fast non-Whisper model (Parakeet 110M, GPU 0.2 s, NPU 0.1 s, 1 piece left) -> STAY.
+    //    Also verify non-Whisper sample-count weighting applies the 0.5x floor.
+    let w_parakeet_short = remaining_piece_weight(false, &[3 * 16000], 30 * 16000);
+    assert!((w_parakeet_short - 0.5).abs() < 1e-9);
+    let w_parakeet_full = remaining_piece_weight(false, &[30 * 16000], 30 * 16000);
+    assert!((w_parakeet_full - 1.0).abs() < 1e-9);
+    let est_fast = estimate_npu_return(
+        w_parakeet_full,
+        200.0,
+        Some(500.0),
+        Some(100.0),
+        DEFAULT_NPU_RETURN_MARGIN_MS,
+    );
+    assert!(
+        !est_fast.should_return,
+        "Fast model 1-piece should stay (est={est_fast:?})"
+    );
 }
