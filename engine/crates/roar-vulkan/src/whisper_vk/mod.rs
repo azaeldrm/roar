@@ -90,7 +90,7 @@ impl WhisperVulkanModel {
         let (lang_codes, lang_token_ids) = load_lang_table(&gguf, &tokenizer, is_multilingual)?;
         let eos_id = tokenizer.eos().unwrap_or(50257);
 
-        let mut ctx = VkContext::new(config.pipeline_cache_dir.clone(), config.low_priority)?;
+        let mut ctx = VkContext::acquire(config.pipeline_cache_dir.clone(), config.low_priority)?;
         let use_cpu_decoder = config.decoder_backend == BackendKind::Cpu;
         let active_decoder_backend = if use_cpu_decoder {
             BackendKind::Cpu
@@ -812,7 +812,8 @@ impl WhisperVulkanModel {
 
 impl Drop for WhisperVulkanModel {
     fn drop(&mut self) {
-        if let Some(ctx) = self.ctx.take() {
+        if let Some(mut ctx) = self.ctx.take() {
+            ctx.wait_idle();
             if let Some(ds) = self.dec_state.take() {
                 ds.free(&ctx);
             }
@@ -822,6 +823,7 @@ impl Drop for WhisperVulkanModel {
             if let Some(w) = self.gpu_weights.take() {
                 w.free(&ctx);
             }
+            ctx.recycle();
         }
     }
 }

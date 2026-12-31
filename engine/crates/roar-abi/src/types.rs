@@ -204,6 +204,7 @@ pub struct RoarResult {
     pub mel_ms: f64,
     pub encode_ms: f64,
     pub decode_ms: f64,
+    pub swap_ms: f64,
 }
 
 impl Default for RoarResult {
@@ -225,6 +226,7 @@ impl Default for RoarResult {
             mel_ms: 0.0,
             encode_ms: 0.0,
             decode_ms: 0.0,
+            swap_ms: 0.0,
         }
     }
 }

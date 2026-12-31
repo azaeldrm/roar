@@ -85,7 +85,7 @@ impl ParakeetVulkanModel {
         let mel = MelFrontend::new(mel_cfg)?;
         let tokenizer = Tokenizer::from_meta(&gguf)?;
 
-        let mut ctx = VkContext::new(config.pipeline_cache_dir.clone(), config.low_priority)?;
+        let mut ctx = VkContext::acquire(config.pipeline_cache_dir.clone(), config.low_priority)?;
         let gpu_weights = load_parakeet_weights_gpu(&mut ctx, &gguf, &hp)?;
         let cpu_weights = CpuParakeetWeights::load(&gguf, &hp)?;
         let pool = CpuPool::new(threads);
@@ -311,13 +311,15 @@ impl ParakeetVulkanModel {
 
 impl Drop for ParakeetVulkanModel {
     fn drop(&mut self) {
-        if let Some(ctx) = self.ctx.take() {
+        if let Some(mut ctx) = self.ctx.take() {
+            ctx.wait_idle();
             if let Some(es) = self.gpu_enc_state.take() {
                 es.free(&ctx);
             }
             if let Some(w) = self.gpu_weights.take() {
                 w.free(&ctx);
             }
+            ctx.recycle();
         }
     }
 }

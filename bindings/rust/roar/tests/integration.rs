@@ -375,6 +375,7 @@ fn transcribe_result_debug_hides_spoken_words() {
         mel_ms: 1.0,
         encode_ms: 2.0,
         decode_ms: 3.0,
+        swap_ms: 0.0,
     };
     let dbg = format!("{r:?}");
     assert!(!dbg.contains(sentinel));

@@ -160,6 +160,7 @@ final class _JobReply {
     required this.melMs,
     required this.encodeMs,
     required this.decodeMs,
+    this.swapMs = 0.0,
   });
 
   final int jobId;
@@ -179,6 +180,7 @@ final class _JobReply {
   final double melMs;
   final double encodeMs;
   final double decodeMs;
+  final double swapMs;
 }
 
 final class _LiveStepCmd {
@@ -412,6 +414,7 @@ _JobReply _executeJob(
         melMs: 0.0,
         encodeMs: 0.0,
         decodeMs: 0.0,
+        swapMs: 0.0,
       );
     }
 
@@ -435,6 +438,7 @@ _JobReply _executeJob(
       melMs: rRef.melMs,
       encodeMs: rRef.encodeMs,
       decodeMs: rRef.decodeMs,
+      swapMs: rRef.swapMs,
     );
   } finally {
     bindings.resultFree(resultPtr);

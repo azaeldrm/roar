@@ -119,6 +119,7 @@ func cStructLayouts() map[string]cStructLayout {
 				"mel_ms":           {unsafe.Offsetof(rs.mel_ms), unsafe.Sizeof(rs.mel_ms)},
 				"encode_ms":        {unsafe.Offsetof(rs.encode_ms), unsafe.Sizeof(rs.encode_ms)},
 				"decode_ms":        {unsafe.Offsetof(rs.decode_ms), unsafe.Sizeof(rs.decode_ms)},
+				"swap_ms":          {unsafe.Offsetof(rs.swap_ms), unsafe.Sizeof(rs.swap_ms)},
 			},
 		},
 		"roar_piece": {

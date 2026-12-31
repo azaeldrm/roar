@@ -60,6 +60,7 @@ void main() {
         'melMs': 12.5,
         'encodeMs': 410.0,
         'decodeMs': 197.5,
+        'swapMs': 4.5,
       };
 
       final sampleModelInfoMap = <String, Object?>{
@@ -195,6 +196,9 @@ void main() {
       expect(txRes.routeDetail, equals('GPU+Vulkan'));
       expect(txRes.language, equals('en'));
       expect(txRes.audioMs, equals(2400));
+      expect(txRes.swapMs, equals(4.5));
+      expect(txRes.toMap()['swapMs'], equals(4.5));
+      expect(txRes.toString(), contains('swapMs: 4.5'));
       // Privacy invariant: toString() must NEVER leak transcript text.
       expect(txRes.toString(), isNot(contains('secret')));
 

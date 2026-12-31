@@ -236,12 +236,13 @@ data class TranscribeResult @JvmOverloads constructor(
   val melMs: Double = 0.0,
   val encodeMs: Double = 0.0,
   val decodeMs: Double = 0.0,
+  val swapMs: Double = 0.0,
 ) {
   override fun toString(): String =
     "TranscribeResult(job=$job, route=$route, fellBack=$fellBack, fallbackReason=$fallbackReason, " +
       "hardwareWaitMs=$hardwareWaitMs, firstOutputMs=$firstOutputMs, totalMs=$totalMs, " +
       "stopped=$stopped, textBytes=${text.length}, routeDetail=$routeDetail, language=$language, " +
-      "audioMs=$audioMs, melMs=$melMs, encodeMs=$encodeMs, decodeMs=$decodeMs)"
+      "audioMs=$audioMs, melMs=$melMs, encodeMs=$encodeMs, decodeMs=$decodeMs, swapMs=$swapMs)"
 }
 
 /** Error thrown by [RoarModelStore] for download, mirror, registration, and storage errors (kept separate from [ErrorKind]). */

@@ -501,6 +501,7 @@ final class TranscribeResult {
     required this.melMs,
     required this.encodeMs,
     required this.decodeMs,
+    this.swapMs = 0.0,
   });
 
   final int job;
@@ -518,6 +519,7 @@ final class TranscribeResult {
   final double melMs;
   final double encodeMs;
   final double decodeMs;
+  final double swapMs;
 
   RoarTimings get timings => RoarTimings(
     melMs: melMs,

@@ -200,6 +200,7 @@ pub struct roar_result {
     pub mel_ms: c_double,
     pub encode_ms: c_double,
     pub decode_ms: c_double,
+    pub swap_ms: c_double,
 }
 
 /// One slice of a recording to transcribe (`[start, end)`).

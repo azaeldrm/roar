@@ -326,6 +326,8 @@ pub struct TranscribeResult {
     pub encode_ms: f64,
     /// Decoder time in milliseconds.
     pub decode_ms: f64,
+    /// Runtime backend swap overhead in milliseconds.
+    pub swap_ms: f64,
 }
 
 impl fmt::Debug for TranscribeResult {
@@ -346,6 +348,7 @@ impl fmt::Debug for TranscribeResult {
             .field("mel_ms", &self.mel_ms)
             .field("encode_ms", &self.encode_ms)
             .field("decode_ms", &self.decode_ms)
+            .field("swap_ms", &self.swap_ms)
             .finish()
     }
 }
@@ -401,6 +404,7 @@ impl ResultGuard {
             mel_ms: self.raw.mel_ms,
             encode_ms: self.raw.encode_ms,
             decode_ms: self.raw.decode_ms,
+            swap_ms: self.raw.swap_ms,
         }
     }
 }

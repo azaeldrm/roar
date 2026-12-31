@@ -240,6 +240,7 @@ class RoarRecorder @JvmOverloads constructor(
     private var melMs = 0.0
     private var encodeMs = 0.0
     private var decodeMs = 0.0
+    private var swapMs = 0.0
     private var startNs = 0L
     private var liveFinishKind = -1
     private var liveAudioMs = 0L
@@ -336,6 +337,7 @@ class RoarRecorder @JvmOverloads constructor(
         melMs = melMs,
         encodeMs = encodeMs,
         decodeMs = decodeMs,
+        swapMs = swapMs,
       )
     }
 
@@ -440,6 +442,7 @@ class RoarRecorder @JvmOverloads constructor(
       melMs += result.melMs
       encodeMs += result.encodeMs
       decodeMs += result.decodeMs
+      swapMs += result.swapMs
     }
 
     companion object {

@@ -96,7 +96,7 @@ internal class RoarEngine private constructor(
     }
     val outStrings = arrayOfNulls<String>(4)
     val outLongs = LongArray(2)
-    val outDoubles = DoubleArray(6)
+    val outDoubles = DoubleArray(7)
     val outInts = IntArray(4)
     val normalizedLang = normalizeLanguage(options.language)
 
@@ -160,6 +160,7 @@ internal class RoarEngine private constructor(
       melMs = outDoubles[3],
       encodeMs = outDoubles[4],
       decodeMs = outDoubles[5],
+      swapMs = outDoubles[6],
     )
   }
 

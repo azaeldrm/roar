@@ -128,6 +128,7 @@ struct SimNpuState {
     npu_free_probe: AtomicBool,
     probe_calls: AtomicUsize,
     gpu_piece_delays: Mutex<VecDeque<Duration>>,
+    load_delay_ms: AtomicUsize,
 }
 
 impl SimNpuState {
@@ -154,6 +155,7 @@ impl SimNpuState {
             npu_free_probe: AtomicBool::new(true),
             probe_calls: AtomicUsize::new(0),
             gpu_piece_delays: Mutex::new(VecDeque::new()),
+            load_delay_ms: AtomicUsize::new(0),
         })
     }
 
@@ -386,6 +388,10 @@ impl ModelFactory for SimFactory {
                 self.state.cpu_loads.fetch_add(1, Ordering::AcqRel);
             }
             Route::Auto => return Err(RoarError::invalid_use("auto passed to factory")),
+        }
+        let load_delay = self.state.load_delay_ms.load(Ordering::Acquire);
+        if load_delay > 0 {
+            thread::sleep(Duration::from_millis(load_delay as u64));
         }
         let cur = self.state.live_models.fetch_add(1, Ordering::AcqRel) + 1;
         self.state.peak_live_models.fetch_max(cur, Ordering::AcqRel);
@@ -1461,9 +1467,10 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
         *s = 0.0;
     }
 
-    // 1. Piece 0 falls back due to BUSY; piece 1 runs within cooldown -> stays on GPU (no probe);
-    //    piece 2 runs after cooldown -> probes free, drops GPU, loads NPU, emits RETURNED!
+    // 1. Piece 0 falls back due to BUSY and runs >= cooldown; at piece 1, remaining_pieces == 2 >= 2,
+    //    so it probes free, drops GPU, loads NPU, emits RETURNED, and runs pieces 1 and 2 on NPU!
     let state = SimNpuState::new();
+    state.load_delay_ms.store(5, Ordering::Release);
     for _ in 0..10 {
         state.push_outcomes([TakeOutcome::PartialLowVtcm]);
     }
@@ -1472,13 +1479,12 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
         "beta two".to_string(),
         "gamma three".to_string(),
     ]);
-    // Piece 0 on GPU: fast (still inside 60 ms cooldown for piece 1).
-    // Piece 1 on GPU: sleeps 80 ms so cooldown has expired before piece 2!
+    // Piece 0 on GPU sleeps 80 ms so cooldown (60 ms) has expired before piece 1!
     state
         .gpu_piece_delays
         .lock()
         .unwrap()
-        .extend([Duration::from_millis(0), Duration::from_millis(80)]);
+        .extend([Duration::from_millis(80)]);
 
     let eng = Box::into_raw(
         engine_load_with_factory_and_cooldown(
@@ -1498,18 +1504,18 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     let rec = EventRecorder::new();
     rec.install(eng);
 
-    // Clear remaining busy outcomes right before piece 2 by using a listener hook after piece 1.
+    // Clear remaining busy outcomes right after piece 0 by using a listener hook.
     struct ClearCtx {
         state: Arc<SimNpuState>,
         calls: AtomicUsize,
     }
-    unsafe extern "C" fn clear_after_second(
+    unsafe extern "C" fn clear_after_first(
         _committed: *const c_char,
         _partial: *const c_char,
         user: *mut c_void,
     ) -> i32 {
         let ctx = unsafe { &*(user as *const ClearCtx) };
-        if ctx.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+        if ctx.calls.fetch_add(1, Ordering::AcqRel) == 0 {
             ctx.state.outcomes.lock().unwrap().clear();
         }
         1
@@ -1526,7 +1532,7 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
         roar_result_init(&mut res, size_of::<RoarResult>());
         tp.samples = long_pcm.as_ptr();
         tp.sample_count = long_pcm.len();
-        tp.listener = Some(clear_after_second);
+        tp.listener = Some(clear_after_first);
         tp.listener_user = Arc::as_ptr(&clear_ctx) as *mut c_void;
         roar_transcribe(eng, &tp, &mut res)
     };
@@ -1536,9 +1542,10 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     assert_eq!(res.fell_back, 1);
     assert_eq!(res.fallback_reason, ROAR_REASON_NPU_BUSY);
     assert_eq!(res.route, ROAR_ROUTE_NPU);
+    assert!(res.swap_ms > 0.0, "expected positive swap_ms, got {}", res.swap_ms);
     assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
-    assert_eq!(state.gpu_runs.load(Ordering::Acquire), 2);
-    assert_eq!(state.npu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state.gpu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state.npu_runs.load(Ordering::Acquire), 2);
     assert_eq!(state.probe_calls.load(Ordering::Acquire), 1);
     assert_eq!(state.peak_live_models.load(Ordering::Acquire), 1);
 
@@ -1560,6 +1567,7 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     // 2. When non-destructive probe says NPU is still busy after cooldown, stay on fallback
     //    without dropping/reloading the fallback model (zero thrash).
     let state2 = SimNpuState::new();
+    state2.load_delay_ms.store(5, Ordering::Release);
     for _ in 0..10 {
         state2.push_outcomes([TakeOutcome::PartialLowVtcm]);
     }
@@ -1588,6 +1596,7 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     assert_eq!(st2, ROAR_OK);
     assert_eq!(res2.route, ROAR_ROUTE_GPU);
     assert_eq!(res2.fell_back, 1);
+    assert!(res2.swap_ms > 0.0, "expected positive swap_ms, got {}", res2.swap_ms);
     assert_eq!(state2.gpu_loads.load(Ordering::Acquire), 1);
     assert_eq!(state2.npu_loads.load(Ordering::Acquire), 1);
     assert_eq!(state2.gpu_runs.load(Ordering::Acquire), 3);
@@ -1595,5 +1604,131 @@ fn checklist_h2_long_job_midjob_npu_retry_after_cooldown() {
     unsafe {
         roar_result_free(&mut res2);
         roar_unload(eng2);
+    }
+}
+
+#[test]
+fn checklist_h2_two_piece_clip_stays_on_fallback_without_mid_job_return() {
+    // 43 s clip with a pause at 20 s -> 2 pieces.
+    let mut two_piece_pcm = speech(43 * 16000);
+    for s in &mut two_piece_pcm[20 * 16000..20 * 16000 + 9600] {
+        *s = 0.0;
+    }
+
+    let state = SimNpuState::new();
+    // Use a 50 ms load delay > 20 ms npu_wait_ms so we also prove hardware_wait_ms excludes swap_ms.
+    state.load_delay_ms.store(50, Ordering::Release);
+    for _ in 0..10 {
+        state.push_outcomes([TakeOutcome::PartialLowVtcm]);
+    }
+    state.npu_free_probe.store(true, Ordering::Release);
+    state.piece_texts.lock().unwrap().extend([
+        "first piece".to_string(),
+        "second piece".to_string(),
+    ]);
+    // Piece 0 on GPU sleeps longer than cooldown (20 ms) so only remaining_pieces < 2 stops return.
+    state
+        .gpu_piece_delays
+        .lock()
+        .unwrap()
+        .extend([Duration::from_millis(50)]);
+
+    let eng = Box::into_raw(
+        engine_load_with_factory_and_cooldown(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state),
+            }),
+            Path::new("/tmp/sim-two-piece.gguf"),
+            Route::Auto,
+            2,
+            20,
+            Duration::from_millis(20),
+            -1,
+            None,
+        )
+        .expect("load sim engine"),
+    );
+    let rec = EventRecorder::new();
+    rec.install(eng);
+
+    struct ClearCtx {
+        state: Arc<SimNpuState>,
+        calls: AtomicUsize,
+    }
+    unsafe extern "C" fn clear_after_first(
+        _committed: *const c_char,
+        _partial: *const c_char,
+        user: *mut c_void,
+    ) -> i32 {
+        let ctx = unsafe { &*(user as *const ClearCtx) };
+        if ctx.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            ctx.state.outcomes.lock().unwrap().clear();
+        }
+        1
+    }
+    let clear_ctx = Arc::new(ClearCtx {
+        state: Arc::clone(&state),
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut tp = RoarTranscribeParams::default();
+    let mut res = RoarResult::default();
+    let st = unsafe {
+        roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+        roar_result_init(&mut res, size_of::<RoarResult>());
+        tp.samples = two_piece_pcm.as_ptr();
+        tp.sample_count = two_piece_pcm.len();
+        tp.listener = Some(clear_after_first);
+        tp.listener_user = Arc::as_ptr(&clear_ctx) as *mut c_void;
+        roar_transcribe(eng, &tp, &mut res)
+    };
+    let text = cstr_owned(res.text);
+    assert_eq!(st, ROAR_OK);
+    assert_eq!(text, "first piece second piece");
+    assert_eq!(res.route, ROAR_ROUTE_GPU);
+    assert_eq!(res.fell_back, 1);
+    assert_eq!(res.fallback_reason, ROAR_REASON_NPU_BUSY);
+    assert_eq!(state.gpu_runs.load(Ordering::Acquire), 2);
+    assert_eq!(state.npu_runs.load(Ordering::Acquire), 0);
+    assert_eq!(state.probe_calls.load(Ordering::Acquire), 0);
+    assert_eq!(unsafe { roar_active_route(eng) }, ROAR_ROUTE_NPU);
+    assert!(
+        res.swap_ms >= 45.0,
+        "expected swap_ms >= 45.0, got {}",
+        res.swap_ms
+    );
+    assert!(
+        res.hardware_wait_ms > 0.0 && res.hardware_wait_ms < res.swap_ms,
+        "hardware_wait_ms ({}) must be pure wait time excluding swap_ms ({})",
+        res.hardware_wait_ms,
+        res.swap_ms
+    );
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        !rec.snapshot()
+            .iter()
+            .any(|e| e.event_type == ROAR_EVENT_RETURNED),
+        "must not emit RETURNED mid-job on 2-piece clip"
+    );
+
+    // Job 2 immediately afterward still swaps back to NPU and emits RETURNED.
+    let (st2, mut res2) = run_clip(eng, &speech(1600));
+    assert_eq!(st2, ROAR_OK);
+    assert_eq!(res2.route, ROAR_ROUTE_NPU);
+    assert_eq!(res2.fell_back, 0);
+    assert!(
+        res2.swap_ms >= 45.0,
+        "expected positive swap_ms on return, got {}",
+        res2.swap_ms
+    );
+    let evs = rec.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_RETURNED),
+        Duration::from_millis(300),
+    );
+    assert!(evs.iter().any(|e| e.event_type == ROAR_EVENT_RETURNED));
+    unsafe {
+        roar_result_free(&mut res);
+        roar_result_free(&mut res2);
+        roar_unload(eng);
     }
 }

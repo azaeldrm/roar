@@ -663,7 +663,7 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
                 || out_longs.is_null()
                 || (t.GetArrayLength)(env, out_longs) < 2
                 || out_doubles.is_null()
-                || (t.GetArrayLength)(env, out_doubles) < 6
+                || (t.GetArrayLength)(env, out_doubles) < 7
                 || out_ints.is_null()
                 || (t.GetArrayLength)(env, out_ints) < 4
             {
@@ -793,15 +793,16 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
                 return ROAR_ERR_INTERNAL;
             }
 
-            let doubles: [jdouble; 6] = [
+            let doubles: [jdouble; 7] = [
                 r.hardware_wait_ms,
                 r.first_output_ms,
                 r.total_ms,
                 r.mel_ms,
                 r.encode_ms,
                 r.decode_ms,
+                r.swap_ms,
             ];
-            (t.SetDoubleArrayRegion)(env, out_doubles, 0, 6, doubles.as_ptr());
+            (t.SetDoubleArrayRegion)(env, out_doubles, 0, 7, doubles.as_ptr());
             if exception_check(env) {
                 return ROAR_ERR_INTERNAL;
             }

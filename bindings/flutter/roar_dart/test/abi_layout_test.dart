@@ -238,6 +238,7 @@ void main() {
       'mel_ms': (p) => p.cast<RoarResultNative>().ref.melMs = d,
       'encode_ms': (p) => p.cast<RoarResultNative>().ref.encodeMs = d,
       'decode_ms': (p) => p.cast<RoarResultNative>().ref.decodeMs = d,
+      'swap_ms': (p) => p.cast<RoarResultNative>().ref.swapMs = d,
     });
 
     checkStruct('roar_piece', sizeOf<RoarPieceNative>(), {

@@ -703,6 +703,7 @@ func (e *Engine) Transcribe(ctx context.Context, samples []float32, opts *Transc
 		MelMs:          float64(rawRes.mel_ms),
 		EncodeMs:       float64(rawRes.encode_ms),
 		DecodeMs:       float64(rawRes.decode_ms),
+		SwapMs:         float64(rawRes.swap_ms),
 	}
 	if rawRes.text != nil {
 		res.Text = C.GoString(rawRes.text)

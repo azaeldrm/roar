@@ -180,6 +180,7 @@ typedef struct roar_result {
     double mel_ms;
     double encode_ms;
     double decode_ms;
+    double swap_ms;              /* model swap/reload time during this job (ms) */
 } roar_result;
 
 ROAR_API void roar_options_init(roar_options *p, size_t struct_size);

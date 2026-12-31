@@ -254,6 +254,7 @@ test "all 13 C struct sizes, alignments, and field offsets match layout-lp64.jso
         rs.mel_ms = f64_nz; assert_field_layout(f_rs, "mel_ms", rs0, dump_result(rs))?; rs.mel_ms = 0.0
         rs.encode_ms = f64_nz; assert_field_layout(f_rs, "encode_ms", rs0, dump_result(rs))?; rs.encode_ms = 0.0
         rs.decode_ms = f64_nz; assert_field_layout(f_rs, "decode_ms", rs0, dump_result(rs))?; rs.decode_ms = 0.0
+        rs.swap_ms = f64_nz; assert_field_layout(f_rs, "swap_ms", rs0, dump_result(rs))?; rs.swap_ms = 0.0
 
         // 6. roar_piece
         let f_pc = check_struct_header<RawPiece>(structs, "roar_piece")?

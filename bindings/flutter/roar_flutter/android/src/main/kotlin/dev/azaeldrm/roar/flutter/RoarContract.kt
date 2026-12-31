@@ -171,6 +171,7 @@ object RoarContract {
         "melMs" to result.melMs,
         "encodeMs" to result.encodeMs,
         "decodeMs" to result.decodeMs,
+        "swapMs" to result.swapMs,
     )
 
     internal fun encodeModelInfo(info: ModelInfo): Map<String, Any?> = mapOf(

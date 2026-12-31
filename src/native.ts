@@ -158,7 +158,7 @@ export type ModelState<M extends AnyModelId = ModelId> = {
 
 /**
  * Result of a completed dictation including all Draft 7 shared fields (`job`, `route`, `fellBack`, `fallbackReason`,
- * `hardwareWaitMs`, `firstOutputMs`, `totalMs`, `stopped`, `text`, `routeDetail`, `language`, `audioMs`) plus
+ * `hardwareWaitMs`, `firstOutputMs`, `totalMs`, `stopped`, `text`, `routeDetail`, `language`, `audioMs`, `swapMs`) plus
  * convenience fields (`model`, `ms`, `waitMs`, `processor`).
  */
 export type Heard<M extends AnyModelId = ModelId> = {
@@ -174,6 +174,7 @@ export type Heard<M extends AnyModelId = ModelId> = {
   routeDetail: string;
   language: string | null;
   audioMs: number;
+  swapMs: number;
   model: M;
   ms: number;
   waitMs: number;
@@ -229,6 +230,7 @@ export type TranscribeFileResult = {
   routeDetail: string;
   language: string | null;
   audioMs: number;
+  swapMs: number;
   ms: number;
   loadMs: number;
 };

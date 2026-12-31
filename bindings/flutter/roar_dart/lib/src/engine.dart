@@ -546,6 +546,7 @@ final class RoarEngine {
                 melMs: message.melMs,
                 encodeMs: message.encodeMs,
                 decodeMs: message.decodeMs,
+                swapMs: message.swapMs,
               ),
             );
           } else if (message.statusCode == ErrorKind.cancelled.code) {

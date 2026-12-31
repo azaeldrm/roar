@@ -511,6 +511,11 @@ fn struct_layouts_match_lp64_json() {
                 offset_of!(roar_result, decode_ms),
                 size_of::<c_double>(),
             ),
+            (
+                "swap_ms",
+                offset_of!(roar_result, swap_ms),
+                size_of::<c_double>(),
+            ),
         ],
     );
 

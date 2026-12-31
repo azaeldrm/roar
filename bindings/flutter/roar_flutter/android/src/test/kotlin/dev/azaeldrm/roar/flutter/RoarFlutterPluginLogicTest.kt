@@ -433,6 +433,7 @@ private fun testHardwareEventAndResultAndModelInfoEncoding() {
             melMs = 10.0,
             encodeMs = 100.0,
             decodeMs = 130.0,
+            swapMs = 4.5,
         ),
     )
     checkEq(7L, res["job"])
@@ -447,6 +448,7 @@ private fun testHardwareEventAndResultAndModelInfoEncoding() {
     checkEq("NPU+Vulkan", res["routeDetail"])
     checkEq("en", res["language"])
     checkEq(1500L, res["audioMs"])
+    checkEq(4.5, res["swapMs"])
 
     val info = RoarContract.encodeModelInfo(
         ModelInfo(

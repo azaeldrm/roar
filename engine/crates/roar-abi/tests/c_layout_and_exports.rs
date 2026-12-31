@@ -147,6 +147,7 @@ int main(void) {{
     CHECK_OFF(roar_result, mel_ms, {r_mel_ms});
     CHECK_OFF(roar_result, encode_ms, {r_encode_ms});
     CHECK_OFF(roar_result, decode_ms, {r_decode_ms});
+    CHECK_OFF(roar_result, swap_ms, {r_swap_ms});
 
     CHECK_SIZE(roar_piece, {p_sz});
     CHECK_OFF(roar_piece, index, {p_index});
@@ -220,7 +221,10 @@ int main(void) {{
     {{
         roar_model_info mi_check;
         int64_t *mem_ptr = &mi_check.memory_bytes;
+        roar_result r_check;
+        double *swap_ptr = &r_check.swap_ms;
         (void)mem_ptr;
+        (void)swap_ptr;
         (void)sizeof(0 ? roar_active_route : (roar_route (*)(const roar_engine *))0);
         (void)sizeof(0 ? roar_is_hardware_yielded : (int32_t (*)(const roar_engine *))0);
     }}
@@ -288,6 +292,7 @@ int main(void) {{
         r_mel_ms = offset_of!(RoarResult, mel_ms),
         r_encode_ms = offset_of!(RoarResult, encode_ms),
         r_decode_ms = offset_of!(RoarResult, decode_ms),
+        r_swap_ms = offset_of!(RoarResult, swap_ms),
         p_sz = size_of::<RoarPiece>(),
         p_index = offset_of!(RoarPiece, index),
         p_start = offset_of!(RoarPiece, start),

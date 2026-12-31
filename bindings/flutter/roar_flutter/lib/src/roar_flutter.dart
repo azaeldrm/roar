@@ -105,6 +105,7 @@ final class RoarFfiEngine {
         melMs: res.melMs,
         encodeMs: res.encodeMs,
         decodeMs: res.decodeMs,
+        swapMs: res.swapMs,
       );
 }
 

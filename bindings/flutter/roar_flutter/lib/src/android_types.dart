@@ -677,6 +677,7 @@ final class TranscribeResult {
     this.melMs = 0.0,
     this.encodeMs = 0.0,
     this.decodeMs = 0.0,
+    this.swapMs = 0.0,
   });
 
   /// Job counter assigned to this transcription.
@@ -724,6 +725,9 @@ final class TranscribeResult {
   /// Decoder runtime in milliseconds.
   final double decodeMs;
 
+  /// Runtime backend swap overhead in milliseconds.
+  final double swapMs;
+
   /// Decodes a MethodChannel map into a [TranscribeResult].
   factory TranscribeResult.fromMap(Map<Object?, Object?> map) {
     final route = Route.fromWireName(map['route'] as String?);
@@ -743,6 +747,7 @@ final class TranscribeResult {
       melMs: (map['melMs'] as num?)?.toDouble() ?? 0.0,
       encodeMs: (map['encodeMs'] as num?)?.toDouble() ?? 0.0,
       decodeMs: (map['decodeMs'] as num?)?.toDouble() ?? 0.0,
+      swapMs: (map['swapMs'] as num?)?.toDouble() ?? 0.0,
     );
   }
 
@@ -763,6 +768,7 @@ final class TranscribeResult {
     'melMs': melMs,
     'encodeMs': encodeMs,
     'decodeMs': decodeMs,
+    'swapMs': swapMs,
   };
 
   @override
@@ -782,7 +788,8 @@ final class TranscribeResult {
       other.audioMs == audioMs &&
       other.melMs == melMs &&
       other.encodeMs == encodeMs &&
-      other.decodeMs == decodeMs;
+      other.decodeMs == decodeMs &&
+      other.swapMs == swapMs;
 
   @override
   int get hashCode => Object.hash(
@@ -801,6 +808,7 @@ final class TranscribeResult {
     melMs,
     encodeMs,
     decodeMs,
+    swapMs,
   );
 
   @override
@@ -809,7 +817,7 @@ final class TranscribeResult {
       'routeDetail: $routeDetail, fellBack: $fellBack, '
       'fallbackReason: ${fallbackReason?.wireName}, '
       'hardwareWaitMs: $hardwareWaitMs, firstOutputMs: $firstOutputMs, '
-      'totalMs: $totalMs, stopped: $stopped, audioMs: $audioMs, '
+      'totalMs: $totalMs, swapMs: $swapMs, stopped: $stopped, audioMs: $audioMs, '
       'language: $language)';
 }
 

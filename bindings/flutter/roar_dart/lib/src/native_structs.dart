@@ -190,6 +190,9 @@ final class RoarResultNative extends Struct {
 
   @Double()
   external double decodeMs;
+
+  @Double()
+  external double swapMs;
 }
 
 /// Native C struct layout for `roar_piece`.

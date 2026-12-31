@@ -154,7 +154,7 @@ impl CohereVulkanModel {
             return Err(RoarError::bad_file("cohere-vk: tokenizer size mismatch"));
         }
 
-        let mut ctx = VkContext::new(config.pipeline_cache_dir.clone(), config.low_priority)?;
+        let mut ctx = VkContext::acquire(config.pipeline_cache_dir.clone(), config.low_priority)?;
 
         let use_cpu_decoder = match config.decoder_backend {
             BackendKind::Cpu => true,
@@ -485,7 +485,8 @@ impl CohereVulkanModel {
 
 impl Drop for CohereVulkanModel {
     fn drop(&mut self) {
-        if let Some(ctx) = self.ctx.take() {
+        if let Some(mut ctx) = self.ctx.take() {
+            ctx.wait_idle();
             if let Some(ds) = self.dec_state.take() {
                 ds.free(&ctx);
             }
@@ -495,6 +496,7 @@ impl Drop for CohereVulkanModel {
             if let Some(w) = self.gpu_weights.take() {
                 w.free(&ctx);
             }
+            ctx.recycle();
         }
     }
 }

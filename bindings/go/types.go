@@ -249,6 +249,7 @@ type TranscribeResult struct {
 	MelMs          float64
 	EncodeMs       float64
 	DecodeMs       float64
+	SwapMs         float64
 }
 
 // Timings returns the per-stage timing breakdown for this result.

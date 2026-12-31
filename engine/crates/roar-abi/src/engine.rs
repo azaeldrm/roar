@@ -925,7 +925,7 @@ impl RoarEngine {
         initial_lang: &str,
         listener: Option<crate::types::RoarTranscribeFn>,
         listener_user: *mut c_void,
-        pieces: impl Iterator<Item = (bool, std::borrow::Cow<'a, [f32]>)>,
+        pieces: impl ExactSizeIterator<Item = (bool, std::borrow::Cow<'a, [f32]>)>,
         is_single: bool,
     ) -> (i32, CRoarResult) {
         let mut out = CRoarResult {
@@ -934,10 +934,12 @@ impl RoarEngine {
             ..CRoarResult::default()
         };
 
+        let total_pieces = pieces.len();
         let mut merged = String::new();
         let mut first_lang = String::new();
         let mut carried_lang = initial_lang.to_string();
         let mut total_wait_ms = 0.0f64;
+        let mut swap_ms = 0.0f64;
         let mut mel_ms = 0.0f64;
         let mut enc_ms = 0.0f64;
         let mut dec_ms = 0.0f64;
@@ -966,12 +968,16 @@ impl RoarEngine {
                 set_last_error("job cancelled");
                 out.total_ms = elapsed_ms(t0);
                 out.hardware_wait_ms = total_wait_ms;
+                out.swap_ms = swap_ms;
                 return (st_code, out);
             }
 
-            // Draft 7 Section 6 Rule 7: after cooldown on a multi-piece job that fell back
-            // due to BUSY, try returning to NPU before the next piece without thrashing.
+            // Draft 13 Section 6 Rule 7: after cooldown on a multi-piece job that fell back
+            // due to BUSY, try returning to NPU before the next piece when at least 2 pieces
+            // remain (avoid swapping back just for the final piece).
+            let remaining_pieces = total_pieces.saturating_sub(piece_idx);
             if piece_idx > 0
+                && remaining_pieces >= 2
                 && self.requested_route == Route::Auto
                 && job_use_loaded_fallback
                 && fell_back_due_to_busy
@@ -1012,14 +1018,19 @@ impl RoarEngine {
                         set_last_error("job cancelled");
                         out.total_ms = elapsed_ms(t0);
                         out.hardware_wait_ms = total_wait_ms;
+                        out.swap_ms = swap_ms;
                         return (st_code, out);
                     }
+                    let prev_route = model_guard.as_ref().map(|lm| lm.route);
+                    let t_swap = Instant::now();
                     // Drop the old copy FIRST so two copies never coexist in RAM.
                     *model_guard = None;
                     if want_route == Route::Npu && npu_dropped && self.requested_route == Route::Npu
                     {
                         set_last_error("NPU was dropped after a fatal error; reload the engine");
                         out.total_ms = elapsed_ms(t0);
+                        out.hardware_wait_ms = total_wait_ms;
+                        out.swap_ms = swap_ms;
                         return (ROAR_ERR_HARDWARE_FAILED, out);
                     }
                     // Mark hardware held BEFORE calling factory.load so yield_hardware never
@@ -1034,6 +1045,18 @@ impl RoarEngine {
                     }
                     match self.factory.load(want_route, self.threads) {
                         Ok(m) => {
+                            let dt = elapsed_ms(t_swap);
+                            swap_ms += dt;
+                            let from_route = prev_route.unwrap_or(want_route);
+                            let reason = if want_route == Route::Npu {
+                                "npu_return"
+                            } else {
+                                "route_reload"
+                            };
+                            log_info(&format!(
+                                "route_swap: from={:?} to={:?} reason={} swap_ms={:.1}",
+                                from_route, want_route, reason, dt
+                            ));
                             *model_guard = Some(LoadedModel {
                                 route: want_route,
                                 model: m,
@@ -1052,11 +1075,30 @@ impl RoarEngine {
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
+                                        swap_ms += elapsed_ms(t_swap);
                                         set_last_error(&fb_err.message);
                                         out.total_ms = elapsed_ms(t0);
+                                        out.hardware_wait_ms = total_wait_ms;
+                                        out.swap_ms = swap_ms;
                                         return (ROAR_ERR_HARDWARE_FAILED, out);
                                     }
                                 };
+                                let dt = elapsed_ms(t_swap);
+                                swap_ms += dt;
+                                let swap_reason = if is_busy {
+                                    "npu_busy"
+                                } else if is_not_sup {
+                                    "not_supported"
+                                } else {
+                                    "npu_failed"
+                                };
+                                log_info(&format!(
+                                    "route_swap: from={:?} to={:?} reason={} swap_ms={:.1}",
+                                    prev_route.unwrap_or(Route::Npu),
+                                    fb_route,
+                                    swap_reason,
+                                    dt
+                                ));
                                 {
                                     let mut st =
                                         self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1103,6 +1145,7 @@ impl RoarEngine {
                                 });
                                 job_use_loaded_fallback = true;
                             } else {
+                                swap_ms += elapsed_ms(t_swap);
                                 if want_route == Route::Npu && load_err.detail != DetailCode::NpuBusy
                                 {
                                     let mut st =
@@ -1118,6 +1161,8 @@ impl RoarEngine {
                                 }
                                 set_last_error(&load_err.message);
                                 out.total_ms = elapsed_ms(t0);
+                                out.hardware_wait_ms = total_wait_ms;
+                                out.swap_ms = swap_ms;
                                 let status = match load_err.detail {
                                     DetailCode::NpuBusy => ROAR_ERR_NPU_BUSY,
                                     DetailCode::Timeout => ROAR_ERR_TIMEOUT,
@@ -1140,6 +1185,7 @@ impl RoarEngine {
                             set_last_error("job cancelled");
                             out.total_ms = elapsed_ms(t0);
                             out.hardware_wait_ms = total_wait_ms;
+                            out.swap_ms = swap_ms;
                             return (st_code, out);
                         }
                         continue;
@@ -1253,6 +1299,7 @@ impl RoarEngine {
                             set_last_error("job cancelled");
                             out.total_ms = elapsed_ms(t0);
                             out.hardware_wait_ms = total_wait_ms;
+                            out.swap_ms = swap_ms;
                             return (ROAR_ERR_CANCELLED, out);
                         }
 
@@ -1264,6 +1311,7 @@ impl RoarEngine {
                                 set_last_error("job cancelled");
                                 out.total_ms = elapsed_ms(t0);
                                 out.hardware_wait_ms = total_wait_ms;
+                                out.swap_ms = swap_ms;
                                 return (st_code, out);
                             }
                             continue;
@@ -1301,6 +1349,7 @@ impl RoarEngine {
                                 ROAR_REASON_NPU_FAILED
                             };
                             if self.requested_route == Route::Auto {
+                                let t_swap = Instant::now();
                                 *model_guard = None; // drop NPU copy first
                                 let (fb_route, fb_model) = match load_fallback_chain(
                                     &*self.factory,
@@ -1309,6 +1358,7 @@ impl RoarEngine {
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
+                                        swap_ms += elapsed_ms(t_swap);
                                         {
                                             let mut st = self
                                                 .state
@@ -1326,9 +1376,21 @@ impl RoarEngine {
                                         set_last_error(&fb_err.message);
                                         out.total_ms = elapsed_ms(t0);
                                         out.hardware_wait_ms = total_wait_ms;
+                                        out.swap_ms = swap_ms;
                                         return (ROAR_ERR_HARDWARE_FAILED, out);
                                     }
                                 };
+                                let dt = elapsed_ms(t_swap);
+                                swap_ms += dt;
+                                let swap_reason = if err.detail == DetailCode::NotSupported {
+                                    "not_supported"
+                                } else {
+                                    "npu_failed"
+                                };
+                                log_info(&format!(
+                                    "route_swap: from={:?} to={:?} reason={} swap_ms={:.1}",
+                                    run_route, fb_route, swap_reason, dt
+                                ));
                                 {
                                     let mut st =
                                         self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1369,6 +1431,7 @@ impl RoarEngine {
                                 set_last_error(&err.message);
                                 out.total_ms = elapsed_ms(t0);
                                 out.hardware_wait_ms = total_wait_ms;
+                                out.swap_ms = swap_ms;
                                 let status = if err.detail == DetailCode::Timeout {
                                     ROAR_ERR_TIMEOUT
                                 } else {
@@ -1381,6 +1444,7 @@ impl RoarEngine {
                         // NPU BUSY (wait limit exhausted).
                         if run_route == Route::Npu && err.detail == DetailCode::NpuBusy {
                             if self.requested_route == Route::Auto {
+                                let t_swap = Instant::now();
                                 *model_guard = None; // drop NPU copy first
                                 let (fb_route, fb_model) = match load_fallback_chain(
                                     &*self.factory,
@@ -1389,12 +1453,20 @@ impl RoarEngine {
                                 ) {
                                     Ok(pair) => pair,
                                     Err(fb_err) => {
+                                        swap_ms += elapsed_ms(t_swap);
                                         set_last_error(&fb_err.message);
                                         out.total_ms = elapsed_ms(t0);
                                         out.hardware_wait_ms = total_wait_ms;
+                                        out.swap_ms = swap_ms;
                                         return (ROAR_ERR_HARDWARE_FAILED, out);
                                     }
                                 };
+                                let dt = elapsed_ms(t_swap);
+                                swap_ms += dt;
+                                log_info(&format!(
+                                    "route_swap: from={:?} to={:?} reason=npu_busy swap_ms={:.1}",
+                                    run_route, fb_route, dt
+                                ));
                                 let emit_fb = {
                                     let mut st =
                                         self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1426,6 +1498,7 @@ impl RoarEngine {
                                 set_last_error(&err.message);
                                 out.total_ms = elapsed_ms(t0);
                                 out.hardware_wait_ms = total_wait_ms;
+                                out.swap_ms = swap_ms;
                                 return (ROAR_ERR_NPU_BUSY, out);
                             }
                         }
@@ -1434,6 +1507,7 @@ impl RoarEngine {
                         set_last_error(&err.message);
                         out.total_ms = elapsed_ms(t0);
                         out.hardware_wait_ms = total_wait_ms;
+                        out.swap_ms = swap_ms;
                         return (err.status() as i32, out);
                     }
                 }
@@ -1463,12 +1537,13 @@ impl RoarEngine {
         };
 
         log_info(&format!(
-            "transcribe: audio={:.2}s route={:?} detail={} fell_back={} wait_ms={:.1} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} stopped={}",
+            "transcribe: audio={:.2}s route={:?} detail={} fell_back={} wait_ms={:.1} swap_ms={:.1} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} stopped={}",
             audio_ms as f64 / 1000.0,
             last_route,
             last_route_detail,
             i32::from(fell_back),
             total_wait_ms,
+            swap_ms,
             mel_ms,
             enc_ms,
             dec_ms,
@@ -1493,6 +1568,7 @@ impl RoarEngine {
         out.mel_ms = mel_ms;
         out.encode_ms = enc_ms;
         out.decode_ms = dec_ms;
+        out.swap_ms = swap_ms;
         (ROAR_OK, out)
     }
 

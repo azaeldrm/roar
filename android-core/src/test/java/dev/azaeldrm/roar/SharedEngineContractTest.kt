@@ -145,6 +145,7 @@ class SharedEngineContractTest {
     assertEquals(15.0, res.totalMs, 0.0)
     assertFalse(res.stopped)
     assertEquals("NPU", res.routeDetail)
+    assertEquals(0.0, res.swapMs, 0.0)
 
     val info = ModelInfo(id = "whisper", name = "Whisper", family = "whisper", license = "MIT", memoryBytes = 1024L)
     assertEquals("whisper", info.id)
@@ -174,6 +175,7 @@ class SharedEngineContractTest {
     val resStr = res.toString()
     assertFalse("TranscribeResult.toString() must never leak text", resStr.contains(secretText))
     assertTrue("TranscribeResult.toString() should report textBytes", resStr.contains("textBytes=${secretText.length}"))
+    assertTrue("TranscribeResult.toString() should report swapMs", resStr.contains("swapMs=0.0"))
 
     val opts = TranscribeOptions(job = 100L, hints = secretHints, language = "en", strict = true)
     val optsStr = opts.toString()
@@ -284,6 +286,7 @@ class SharedEngineContractTest {
       "ROAR_API roar_route roar_active_route(const roar_engine *engine);",
       "ROAR_API int32_t roar_is_hardware_yielded(const roar_engine *engine);",
       "int64_t memory_bytes;",
+      "double swap_ms;",
     )
     for (sig in signatures) {
       assertTrue("core/include/roar.h missing exact signature: $sig", header.contains(sig))

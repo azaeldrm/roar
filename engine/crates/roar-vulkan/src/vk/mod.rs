@@ -11,8 +11,7 @@ pub mod sync;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(unix, not(target_os = "android")))]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use roar_core::{RoarError, RoarResult};
 
@@ -495,6 +494,58 @@ impl Default for Pipelines {
 pub const MAX_DESC_BINDINGS: usize = 8;
 pub const CMD_BUF_RING: usize = 16;
 
+/// Single-slot idle pool that drops displaced or mismatched entries outside the mutex lock.
+struct IdleSlot<T> {
+    slot: Mutex<Option<T>>,
+}
+
+impl<T> IdleSlot<T> {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn take_matching(&self, matches: impl FnOnce(&T) -> bool) -> Option<T> {
+        let evicted;
+        let result = {
+            let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.take() {
+                if matches(&entry) {
+                    evicted = None;
+                    Some(entry)
+                } else {
+                    evicted = Some(entry);
+                    None
+                }
+            } else {
+                evicted = None;
+                None
+            }
+        };
+        drop(evicted);
+        result
+    }
+
+    fn put_if_ready(&self, mut entry: T, prepare: impl FnOnce(&mut T) -> bool) -> bool {
+        if !prepare(&mut entry) {
+            drop(entry);
+            return false;
+        }
+        let displaced = {
+            let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            guard.replace(entry)
+        };
+        drop(displaced);
+        true
+    }
+}
+
+fn vk_context_pool() -> &'static IdleSlot<VkContext> {
+    static POOL: OnceLock<&'static IdleSlot<VkContext>> = OnceLock::new();
+    POOL.get_or_init(|| Box::leak(Box::new(IdleSlot::new())))
+}
+
 pub struct VkContext {
     lib: *mut c_void,
     pub instance: VkInstance,
@@ -528,6 +579,8 @@ pub struct VkContext {
     pub pending_macs: u64,
 
     pub pipeline_cache: VkPipelineCache,
+    pub pipeline_cache_dir: Option<PathBuf>,
+    pub low_priority: bool,
     pub pipeline_cache_path: Option<PathBuf>,
     pipeline_cache_init_len: usize,
 
@@ -1361,6 +1414,8 @@ impl VkContext {
             max_submit_macs,
             pending_macs: 0,
             pipeline_cache,
+            pipeline_cache_dir,
+            low_priority,
             pipeline_cache_path: pcache_path,
             pipeline_cache_init_len,
             dsl,
@@ -1376,6 +1431,71 @@ impl VkContext {
             dummy_buf,
             sync: SyncTracker::new(),
         })
+    }
+
+    /// Acquires an idle pooled `VkContext` matching `(pipeline_cache_dir, low_priority)`,
+    /// or creates a new one. Any mismatched or lost cached context is dropped outside the lock.
+    pub fn acquire(pipeline_cache_dir: Option<PathBuf>, low_priority: bool) -> RoarResult<Self> {
+        if let Some(ctx) = vk_context_pool().take_matching(|ctx| {
+            !ctx.is_device_lost()
+                && ctx.low_priority == low_priority
+                && ctx.pipeline_cache_dir == pipeline_cache_dir
+        }) {
+            return Ok(ctx);
+        }
+        Self::new(pipeline_cache_dir, low_priority)
+    }
+
+    /// Waits for all submitted GPU work to finish and clears batch tracking state before
+    /// freeing model-owned buffers.
+    pub fn wait_idle(&mut self) {
+        if !self.is_device_lost() {
+            let rc = unsafe { (self.fns.device_wait_idle)(self.device) };
+            if rc == VK_ERROR_DEVICE_LOST {
+                self.latch_device_lost();
+            }
+        }
+        self.sync.end_batch_and_wait();
+        self.batch_open = false;
+    }
+
+    /// Resets transient pools/command buffers and parks this context in the idle pool.
+    /// Evicts (drops) the context if device is lost or any reset call fails.
+    pub fn recycle(self) {
+        vk_context_pool().put_if_ready(self, |ctx| {
+            if ctx.is_device_lost() {
+                return false;
+            }
+            let rc = unsafe { (ctx.fns.device_wait_idle)(ctx.device) };
+            if rc != VK_SUCCESS {
+                if rc == VK_ERROR_DEVICE_LOST {
+                    ctx.latch_device_lost();
+                }
+                return false;
+            }
+            let rc = unsafe { (ctx.fns.reset_descriptor_pool)(ctx.device, ctx.desc_pool, 0) };
+            if rc != VK_SUCCESS {
+                if rc == VK_ERROR_DEVICE_LOST {
+                    ctx.latch_device_lost();
+                }
+                return false;
+            }
+            for &cb in &ctx.cmd_bufs {
+                let rc = unsafe { (ctx.fns.reset_command_buffer)(cb, 0) };
+                if rc != VK_SUCCESS {
+                    if rc == VK_ERROR_DEVICE_LOST {
+                        ctx.latch_device_lost();
+                    }
+                    return false;
+                }
+            }
+            ctx.active_cb_idx = 0;
+            ctx.batch_open = false;
+            ctx.pending_macs = 0;
+            ctx.last_pipeline = VK_NULL_HANDLE;
+            ctx.sync.end_batch_and_wait();
+            true
+        });
     }
 
     pub fn device_name(&self) -> String {
@@ -1624,5 +1744,196 @@ mod tests {
             ),
             VkTier::BaselineVk11
         );
+    }
+
+    struct FakeEntry {
+        id: usize,
+        cache_dir: Option<PathBuf>,
+        low_priority: bool,
+        device_lost: bool,
+        on_drop: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    impl Drop for FakeEntry {
+        fn drop(&mut self) {
+            if let Some(cb) = self.on_drop.take() {
+                cb(self.id);
+            }
+        }
+    }
+
+    #[test]
+    fn idle_slot_reuses_matching_key() {
+        let slot = IdleSlot::new();
+        let dir = Some(PathBuf::from("/tmp/roar-vk-cache"));
+        let entry = FakeEntry {
+            id: 1,
+            cache_dir: dir.clone(),
+            low_priority: true,
+            device_lost: false,
+            on_drop: None,
+        };
+        assert!(slot.put_if_ready(entry, |e| !e.device_lost));
+        let got = slot
+            .take_matching(|e| !e.device_lost && e.low_priority && e.cache_dir == dir)
+            .expect("matching entry should be reused");
+        assert_eq!(got.id, 1);
+    }
+
+    #[test]
+    fn idle_slot_evicts_device_lost_on_put_and_take() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot = IdleSlot::new();
+        let lost = FakeEntry {
+            id: 1,
+            cache_dir: None,
+            low_priority: true,
+            device_lost: true,
+            on_drop: Some({
+                let drops = Arc::clone(&drops);
+                Arc::new(move |_| {
+                    drops.fetch_add(1, Ordering::AcqRel);
+                })
+            }),
+        };
+        assert!(!slot.put_if_ready(lost, |e| !e.device_lost));
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        // If a pooled entry becomes device_lost after pooling, take_matching evicts it.
+        let became_lost = FakeEntry {
+            id: 2,
+            cache_dir: None,
+            low_priority: true,
+            device_lost: false,
+            on_drop: Some({
+                let drops = Arc::clone(&drops);
+                Arc::new(move |_| {
+                    drops.fetch_add(1, Ordering::AcqRel);
+                })
+            }),
+        };
+        assert!(slot.put_if_ready(became_lost, |_| true));
+        slot.slot.lock().unwrap().as_mut().unwrap().device_lost = true;
+        assert!(slot.take_matching(|e| !e.device_lost).is_none());
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn idle_slot_evicts_on_key_mismatch() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot = IdleSlot::new();
+        let entry = FakeEntry {
+            id: 1,
+            cache_dir: Some(PathBuf::from("/cache-a")),
+            low_priority: true,
+            device_lost: false,
+            on_drop: Some({
+                let drops = Arc::clone(&drops);
+                Arc::new(move |_| {
+                    drops.fetch_add(1, Ordering::AcqRel);
+                })
+            }),
+        };
+        assert!(slot.put_if_ready(entry, |e| !e.device_lost));
+        // Mismatched low_priority evicts cached entry.
+        assert!(slot
+            .take_matching(|e| !e.device_lost && !e.low_priority && e.cache_dir == Some(PathBuf::from("/cache-a")))
+            .is_none());
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        let entry2 = FakeEntry {
+            id: 2,
+            cache_dir: Some(PathBuf::from("/cache-a")),
+            low_priority: true,
+            device_lost: false,
+            on_drop: Some({
+                let drops = Arc::clone(&drops);
+                Arc::new(move |_| {
+                    drops.fetch_add(1, Ordering::AcqRel);
+                })
+            }),
+        };
+        assert!(slot.put_if_ready(entry2, |e| !e.device_lost));
+        // Mismatched pipeline_cache_dir evicts cached entry.
+        assert!(slot
+            .take_matching(|e| !e.device_lost && e.low_priority && e.cache_dir == Some(PathBuf::from("/cache-b")))
+            .is_none());
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn idle_slot_evicts_on_reset_failure() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot = IdleSlot::new();
+        let entry = FakeEntry {
+            id: 1,
+            cache_dir: None,
+            low_priority: true,
+            device_lost: false,
+            on_drop: Some({
+                let drops = Arc::clone(&drops);
+                Arc::new(move |_| {
+                    drops.fetch_add(1, Ordering::AcqRel);
+                })
+            }),
+        };
+        assert!(!slot.put_if_ready(entry, |_| false));
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(slot.take_matching(|_| true).is_none());
+    }
+
+    #[test]
+    fn idle_slot_drops_displaced_and_evicted_outside_mutex() {
+        use std::sync::Arc;
+
+        let slot = Arc::new(IdleSlot::new());
+        let saw_unlocked = Arc::new(AtomicBool::new(false));
+        let saw_unlocked_take = Arc::new(AtomicBool::new(false));
+
+        let old = FakeEntry {
+            id: 1,
+            cache_dir: None,
+            low_priority: true,
+            device_lost: false,
+            on_drop: Some({
+                let slot = Arc::clone(&slot);
+                let flag = Arc::clone(&saw_unlocked);
+                Arc::new(move |_| {
+                    // Would deadlock if slot mutex were still held during Drop.
+                    let g = slot.slot.try_lock();
+                    flag.store(g.is_ok(), Ordering::Release);
+                })
+            }),
+        };
+        assert!(slot.put_if_ready(old, |_| true));
+
+        let replacement = FakeEntry {
+            id: 2,
+            cache_dir: None,
+            low_priority: false,
+            device_lost: false,
+            on_drop: Some({
+                let slot = Arc::clone(&slot);
+                let flag = Arc::clone(&saw_unlocked_take);
+                Arc::new(move |_| {
+                    let g = slot.slot.try_lock();
+                    flag.store(g.is_ok(), Ordering::Release);
+                })
+            }),
+        };
+        assert!(slot.put_if_ready(replacement, |_| true));
+        assert!(saw_unlocked.load(Ordering::Acquire));
+
+        assert!(slot.take_matching(|e| e.low_priority).is_none());
+        assert!(saw_unlocked_take.load(Ordering::Acquire));
     }
 }

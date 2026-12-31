@@ -841,6 +841,7 @@ priv fn decode_result_struct(res: RawResult) -> Transcript needs { Native } fail
         fallback_reason: HardwareReason.from_i32(res.fallback_reason),
         hardware_wait_ms: res.hardware_wait_ms,
         first_output_ms: res.first_output_ms,
+        swap_ms: res.swap_ms,
         stopped: res.stopped != 0i32,
         audio_ms: res.audio_ms,
         timings: Timings {

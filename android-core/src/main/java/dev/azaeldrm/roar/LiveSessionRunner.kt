@@ -42,6 +42,7 @@ internal class LiveSessionRunner(
   private var melMs = 0.0
   private var encodeMs = 0.0
   private var decodeMs = 0.0
+  private var swapMs = 0.0
   private var finalText = ""
   private var sessionStartNs = 0L
   private var muted = false
@@ -137,6 +138,7 @@ internal class LiveSessionRunner(
       melMs = melMs,
       encodeMs = encodeMs,
       decodeMs = decodeMs,
+      swapMs = swapMs,
     )
   }
 
@@ -225,6 +227,7 @@ internal class LiveSessionRunner(
         melMs += result.melMs
         encodeMs += result.encodeMs
         decodeMs += result.decodeMs
+        swapMs += result.swapMs
 
         session.accept(result.text, result.language, result.totalMs, result.route.ordinal)
         val update = session.text()

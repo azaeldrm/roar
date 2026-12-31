@@ -162,6 +162,7 @@ class RoarVoiceModule : Module() {
     "routeDetail" to routeDetail,
     "language" to language,
     "audioMs" to audioMs,
+    "swapMs" to swapMs,
     "model" to modelId,
     "ms" to totalMs.toLong(),
     "waitMs" to waitMs,
@@ -181,6 +182,7 @@ class RoarVoiceModule : Module() {
     "routeDetail" to routeDetail,
     "language" to language,
     "audioMs" to audioMs,
+    "swapMs" to swapMs,
     "ms" to totalMs.toLong(),
     "loadMs" to loadMs,
   )

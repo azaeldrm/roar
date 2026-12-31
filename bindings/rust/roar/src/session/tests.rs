@@ -33,6 +33,7 @@ fn make_result(text: String, language: Option<String>, job: i64) -> TranscribeRe
         mel_ms: 1.0,
         encode_ms: 2.0,
         decode_ms: 3.0,
+        swap_ms: 0.0,
     }
 }
 
