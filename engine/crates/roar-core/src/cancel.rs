@@ -1,27 +1,61 @@
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
 
-/// Thread-safe job canceller matching `roar_canceller` in `core/include/roar.h`.
-/// Job numbers are caller-assigned and never 0; only the last cancelled job id is remembered.
-#[derive(Debug, Default)]
+const MAX_CANCELLED_JOBS: usize = 256;
+
+/// Thread-safe multi-slot job canceller matching `roar_canceller` in `core/include/roar.h`.
+/// Job numbers are caller-assigned and never 0; cancelling a stale job id never clobbers
+/// an active job's cancellation mark.
+#[derive(Debug)]
 pub struct Canceller {
-    cancelled_job: AtomicI64,
+    cancelled_jobs: Mutex<Vec<i64>>,
+}
+
+impl Default for Canceller {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Canceller {
     pub const fn new() -> Self {
         Self {
-            cancelled_job: AtomicI64::new(0),
+            cancelled_jobs: Mutex::new(Vec::new()),
         }
     }
 
     pub fn cancel(&self, job: i64) {
-        if job != 0 {
-            self.cancelled_job.store(job, Ordering::Release);
+        if job == 0 {
+            return;
         }
+        let mut jobs = self.cancelled_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if jobs.contains(&job) {
+            return;
+        }
+        if jobs.len() >= MAX_CANCELLED_JOBS {
+            jobs.remove(0);
+        }
+        jobs.push(job);
     }
 
     pub fn is_cancelled(&self, job: i64) -> bool {
-        job != 0 && self.cancelled_job.load(Ordering::Acquire) == job
+        if job == 0 {
+            return false;
+        }
+        let jobs = self.cancelled_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.contains(&job)
+    }
+
+    pub fn clear(&self, job: i64) {
+        if job == 0 {
+            return;
+        }
+        let mut jobs = self.cancelled_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.retain(|&id| id != job);
+    }
+
+    pub fn clear_all(&self) {
+        let mut jobs = self.cancelled_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.clear();
     }
 }
 
@@ -58,7 +92,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canceller_remembers_last_nonzero_job() {
+    fn canceller_tracks_multiple_jobs_without_clobbering_and_clears() {
         let c = Canceller::new();
         assert!(!c.is_cancelled(0));
         assert!(!c.is_cancelled(1));
@@ -68,7 +102,27 @@ mod tests {
         assert!(c.is_cancelled(42));
         assert!(!c.is_cancelled(41));
         c.cancel(43);
+        assert!(c.is_cancelled(42));
+        assert!(c.is_cancelled(43));
+        // Duplicate cancel is idempotent.
+        c.cancel(42);
+        assert!(c.is_cancelled(42));
+        c.clear(42);
         assert!(!c.is_cancelled(42));
         assert!(c.is_cancelled(43));
+        c.clear_all();
+        assert!(!c.is_cancelled(43));
+    }
+
+    #[test]
+    fn canceller_is_bounded() {
+        let c = Canceller::new();
+        for id in 1..=(MAX_CANCELLED_JOBS as i64 + 5) {
+            c.cancel(id);
+        }
+        assert!(!c.is_cancelled(1));
+        assert!(!c.is_cancelled(5));
+        assert!(c.is_cancelled(6));
+        assert!(c.is_cancelled(MAX_CANCELLED_JOBS as i64 + 5));
     }
 }

@@ -4,13 +4,14 @@ pub mod core;
 pub mod engine;
 pub mod sys;
 
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::align_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::OnceLock;
 
-use crate::log::roar_log_set;
+use crate::log::swap_log_listener;
 #[cfg(not(target_os = "android"))]
 use crate::types::ROAR_LOG_WARN;
 use sys::{
@@ -19,6 +20,25 @@ use sys::{
 };
 
 static JAVA_VM: OnceLock<usize> = OnceLock::new();
+
+struct DetachGuard {
+    vm: JavaVM,
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        if !self.vm.is_null() {
+            unsafe {
+                let vt = &**self.vm;
+                let _ = (vt.DetachCurrentThread)(self.vm);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DETACH_ON_EXIT: RefCell<Option<DetachGuard>> = const { RefCell::new(None) };
+}
 
 pub(crate) fn java_vm() -> Option<JavaVM> {
     let raw = *JAVA_VM.get()?;
@@ -30,7 +50,7 @@ pub(crate) fn java_vm() -> Option<JavaVM> {
 }
 
 /// Obtains a `JNIEnv` for the current thread, attaching native threads as daemon threads
-/// so they never block JVM shutdown or leak attachments.
+/// with a thread-local guard that calls `DetachCurrentThread` when the thread exits.
 pub(crate) unsafe fn get_env_for_thread() -> Option<JNIEnv> {
     let vm = java_vm()?;
     unsafe {
@@ -43,6 +63,12 @@ pub(crate) unsafe fn get_env_for_thread() -> Option<JNIEnv> {
         if rc == JNI_EDETACHED {
             let arc = (vt.AttachCurrentThreadAsDaemon)(vm, &mut penv, ptr::null_mut());
             if arc == JNI_OK && !penv.is_null() {
+                DETACH_ON_EXIT.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    if guard.is_none() {
+                        *guard = Some(DetachGuard { vm });
+                    }
+                });
                 return Some(penv as JNIEnv);
             }
         }
@@ -83,15 +109,16 @@ pub(crate) unsafe fn clear_string_array_0(env: JNIEnv, out: sys::jobjectArray) {
     }
 }
 
-/// Restores the default platform logger (logcat `"Roar"` on Android, stderr on host).
-pub(crate) unsafe fn install_default_logger() {
+/// Restores the default platform logger (logcat `"Roar"` on Android, stderr on host),
+/// returning the previously installed `user` token.
+pub(crate) unsafe fn install_default_logger() -> usize {
     #[cfg(target_os = "android")]
-    unsafe {
-        roar_log_set(Some(android_log::callback), ptr::null_mut());
+    {
+        swap_log_listener(Some(android_log::callback), ptr::null_mut())
     }
     #[cfg(not(target_os = "android"))]
-    unsafe {
-        roar_log_set(Some(host_log_callback), ptr::null_mut());
+    {
+        swap_log_listener(Some(host_log_callback), ptr::null_mut())
     }
 }
 

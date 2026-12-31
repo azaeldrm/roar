@@ -91,7 +91,7 @@ pub struct ParakeetDspModel {
 
 impl Drop for ParakeetDspModel {
     fn drop(&mut self) {
-        self.lease.force_shutdown(self.transport.as_ref());
+        self.lease.force_shutdown(&self.transport);
     }
 }
 
@@ -139,7 +139,7 @@ impl ParakeetDspModel {
         let packed = match pack_parakeet_weights(&gguf, &hp, transport.as_ref()) {
             Ok(p) => p,
             Err(e) => {
-                lease.force_shutdown(transport.as_ref());
+                lease.force_shutdown(&transport);
                 return Err(e);
             }
         };
@@ -150,14 +150,14 @@ impl ParakeetDspModel {
         let session_slab = match transport.alloc_slab(session_bytes) {
             Ok(s) => s,
             Err(e) => {
-                lease.force_shutdown(transport.as_ref());
+                lease.force_shutdown(&transport);
                 drop(packed);
                 return Err(e);
             }
         };
         let session_va = session_slab.dsp_va();
         if session_va == 0 {
-            lease.force_shutdown(transport.as_ref());
+            lease.force_shutdown(&transport);
             drop(session_slab);
             drop(packed);
             return Err(RoarError::backend(
@@ -284,12 +284,14 @@ impl ParakeetDspModel {
                 cancel: opts.cancel,
                 yield_requested: yield_flag,
                 on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                per_job_rule8_handled: opts.per_job_rule8_handled,
             };
             match lease.acquire_guard_with_opts(transport, &mut acq_opts) {
                 Ok((guard, meta)) => {
                     if let Some(stats) = opts.lease_stats.as_deref_mut() {
                         stats.hardware_wait_ms += meta.hardware_wait_ms;
                         stats.npu_dropped |= meta.npu_dropped;
+                        stats.saw_contention |= meta.saw_contention;
                     }
                     *lease_guard = Some(guard);
                 }
@@ -298,6 +300,9 @@ impl ParakeetDspModel {
                         let s: &mut LeaseStats = stats;
                         s.hardware_wait_ms += meta.hardware_wait_ms;
                         s.npu_dropped |= meta.npu_dropped;
+                        s.saw_contention |= meta.saw_contention;
+                        s.all_tries_free_full_wait =
+                            meta.all_tries_free_full_wait && !s.saw_contention;
                     }
                     return Err(err);
                 }

@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use roar::engine::{
     engine_load_with_factory, engine_load_with_factory_and_cooldown, roar_cancel,
-    roar_engine_route, roar_hardware_listener_set, roar_is_hardware_yielded, roar_resume,
-    roar_result_free, roar_result_init, roar_transcribe, roar_transcribe_params_init,
-    roar_unload, roar_yield, ModelFactory, RoarEngine,
+    roar_engine_route, roar_hardware_listener_set, roar_is_hardware_yielded, roar_load,
+    roar_options_init, roar_resume, roar_result_free, roar_result_init, roar_transcribe,
+    roar_transcribe_params_init, roar_unload, roar_verify_model, roar_yield, ModelFactory,
+    RoarEngine,
 };
 use roar::log::{log_info, log_warn, roar_log_set};
 use roar::*;
@@ -98,6 +99,7 @@ enum TakeOutcome {
     Ready,
     PartialNoHmx,
     PartialLowVtcm,
+    AllFreeBusy,
     HmxLockFailed,
     PowerVoteFailed,
     Hung(Duration),
@@ -293,6 +295,7 @@ impl SpeechModel for SimModel {
                     }
                     TakeOutcome::PartialNoHmx
                     | TakeOutcome::PartialLowVtcm
+                    | TakeOutcome::AllFreeBusy
                     | TakeOutcome::HmxLockFailed
                     | TakeOutcome::PowerVoteFailed => {
                         // Release partial grant immediately before retrying or reporting BUSY.
@@ -300,6 +303,17 @@ impl SpeechModel for SimModel {
                         if start.elapsed() >= budget {
                             if let Some(ls) = opts.lease_stats.as_deref_mut() {
                                 ls.hardware_wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                                match outcome {
+                                    TakeOutcome::AllFreeBusy => {
+                                        ls.all_tries_free_full_wait = budget > Duration::ZERO;
+                                        ls.saw_contention = false;
+                                    }
+                                    TakeOutcome::PartialLowVtcm => {
+                                        ls.all_tries_free_full_wait = false;
+                                        ls.saw_contention = true;
+                                    }
+                                    _ => {}
+                                }
                             }
                             return Err(RoarError::npu_busy("simulated NPU busy"));
                         }
@@ -361,8 +375,9 @@ impl ModelFactory for SimFactory {
         match route {
             Route::Npu => {
                 self.state.npu_loads.fetch_add(1, Ordering::AcqRel);
-                // Busy at load leaves the lease inactive and returns Ok (Rule 1 & 5).
-                let _was_busy = self.state.busy_at_load.load(Ordering::Acquire);
+                if self.state.busy_at_load.swap(false, Ordering::AcqRel) {
+                    return Err(RoarError::npu_busy("simulated NPU busy at load"));
+                }
             }
             Route::Gpu => {
                 self.state.gpu_loads.fetch_add(1, Ordering::AcqRel);
@@ -634,24 +649,51 @@ fn checklist_e_hang_over_watchdog_drops_npu_auto_and_pinned() {
 
 #[test]
 fn checklist_f_busy_at_load_succeeds_holds_nothing_and_first_job_uses_npu() {
-    for route in [Route::Auto, Route::Npu] {
-        let state = SimNpuState::new();
-        state.busy_at_load.store(true, Ordering::Release);
-        let eng = load_sim_engine(state.clone(), route, 200);
-        assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
-        assert_eq!(state.active_holds.load(Ordering::Acquire), 0);
-        assert_eq!(state.peak_holds.load(Ordering::Acquire), 0);
+    // AUTO: factory.load(Npu) genuinely returns NpuBusy -> engine loads fallback model,
+    // keeps route == NPU (npu_dropped=false), and job 1 swaps to NPU!
+    let state = SimNpuState::new();
+    state.busy_at_load.store(true, Ordering::Release);
+    let eng = load_sim_engine(state.clone(), Route::Auto, 200);
+    assert_eq!(unsafe { roar_engine_route(eng) }, ROAR_ROUTE_NPU);
+    assert_eq!(state.npu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state.gpu_loads.load(Ordering::Acquire), 1);
+    assert_eq!(state.active_holds.load(Ordering::Acquire), 0);
+    assert_eq!(state.peak_holds.load(Ordering::Acquire), 0);
 
-        let (st, mut res) = run_clip(eng, &speech(1600));
-        assert_eq!(st, ROAR_OK);
-        assert_eq!(res.route, ROAR_ROUTE_NPU);
-        assert_eq!(state.npu_runs.load(Ordering::Acquire), 1);
-        assert_eq!(state.active_holds.load(Ordering::Acquire), 0);
-        unsafe {
-            roar_result_free(&mut res);
-            roar_unload(eng);
-        }
+    let rec = EventRecorder::new();
+    rec.install(eng);
+    let (st, mut res) = run_clip(eng, &speech(1600));
+    assert_eq!(st, ROAR_OK);
+    assert_eq!(res.route, ROAR_ROUTE_NPU);
+    assert_eq!(state.npu_loads.load(Ordering::Acquire), 2);
+    assert_eq!(state.npu_runs.load(Ordering::Acquire), 1);
+    assert_eq!(state.peak_live_models.load(Ordering::Acquire), 1);
+    assert_eq!(state.active_holds.load(Ordering::Acquire), 0);
+    let evs = rec.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_RETURNED),
+        Duration::from_millis(300),
+    );
+    assert!(evs.iter().any(|e| e.event_type == ROAR_EVENT_RETURNED));
+    unsafe {
+        roar_result_free(&mut res);
+        roar_unload(eng);
     }
+
+    // Pinned NPU: busy at load returns ROAR_ERR_NPU_BUSY cleanly.
+    let state_p = SimNpuState::new();
+    state_p.busy_at_load.store(true, Ordering::Release);
+    let err = engine_load_with_factory(
+        Arc::new(SimFactory { state: state_p }),
+        Path::new("/tmp/sim-whisper.gguf"),
+        Route::Npu,
+        2,
+        200,
+        -1,
+        None,
+    )
+    .err()
+    .expect("pinned NPU busy at load must return error");
+    assert_eq!(err.detail, DetailCode::NpuBusy);
 }
 
 #[test]
@@ -754,6 +796,98 @@ fn checklist_g_yield_idle_midjob_twice_and_inside_listener() {
     assert_eq!(state.npu_runs.load(Ordering::Acquire), 2);
     unsafe {
         roar_unload(eng);
+    }
+
+    // 3. External-thread roar_yield(1000) mid-job waits for safe point and returns OK with YIELDED.
+    let state3 = SimNpuState::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *state3.piece_started_tx.lock().unwrap() = Some(started_tx);
+    *state3.piece_gate_rx.lock().unwrap() = Some(gate_rx);
+    let eng3 = load_sim_engine(state3.clone(), Route::Auto, 200);
+    let rec3 = EventRecorder::new();
+    rec3.install(eng3);
+    let eng3_addr = eng3 as usize;
+    let pcm3 = speech(1600);
+    let job3 = thread::spawn(move || {
+        let mut tp = RoarTranscribeParams::default();
+        let mut res = RoarResult::default();
+        unsafe {
+            roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+            roar_result_init(&mut res, size_of::<RoarResult>());
+            tp.samples = pcm3.as_ptr();
+            tp.sample_count = pcm3.len();
+            let st = roar_transcribe(eng3_addr as *mut RoarEngine, &tp, &mut res);
+            roar_result_free(&mut res);
+            st
+        }
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).expect("job started");
+    let yield_thread = thread::spawn(move || unsafe { roar_yield(eng3_addr as *mut RoarEngine, 1000) });
+    thread::sleep(Duration::from_millis(25));
+    let _ = gate_tx.send(());
+    assert_eq!(yield_thread.join().unwrap(), ROAR_OK);
+    assert_eq!(unsafe { roar_is_hardware_yielded(eng3) }, 1);
+    let evs3 = rec3.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_YIELDED),
+        Duration::from_millis(300),
+    );
+    assert!(evs3.iter().any(|e| e.event_type == ROAR_EVENT_YIELDED));
+    // Resume so the yielded job finishes cleanly.
+    assert_eq!(unsafe { roar_resume(eng3) }, ROAR_OK);
+    assert_eq!(job3.join().unwrap(), ROAR_OK);
+    unsafe {
+        roar_unload(eng3);
+    }
+
+    // 4. Job cancelled while external roar_yield(1000) is waiting immediately emits YIELDED and unblocks yield (P1-1).
+    let state4 = SimNpuState::new();
+    let (started_tx4, started_rx4) = mpsc::channel();
+    let (gate_tx4, gate_rx4) = mpsc::channel();
+    *state4.piece_started_tx.lock().unwrap() = Some(started_tx4);
+    *state4.piece_gate_rx.lock().unwrap() = Some(gate_rx4);
+    let eng4 = load_sim_engine(state4, Route::Auto, 200);
+    let rec4 = EventRecorder::new();
+    rec4.install(eng4);
+    let cancel_id = unsafe { roar_next_job() };
+    let eng4_addr = eng4 as usize;
+    let pcm4 = speech(1600);
+    let job4 = thread::spawn(move || {
+        let mut tp = RoarTranscribeParams::default();
+        let mut res = RoarResult::default();
+        unsafe {
+            roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+            roar_result_init(&mut res, size_of::<RoarResult>());
+            tp.samples = pcm4.as_ptr();
+            tp.sample_count = pcm4.len();
+            tp.job = cancel_id;
+            let st = roar_transcribe(eng4_addr as *mut RoarEngine, &tp, &mut res);
+            roar_result_free(&mut res);
+            st
+        }
+    });
+    started_rx4.recv_timeout(Duration::from_secs(2)).expect("job 4 started");
+    let yield_t0 = Instant::now();
+    let yield_thread4 = thread::spawn(move || unsafe { roar_yield(eng4_addr as *mut RoarEngine, 1000) });
+    thread::sleep(Duration::from_millis(25));
+    unsafe {
+        roar_cancel(eng4, cancel_id);
+    }
+    let _ = gate_tx4.send(());
+    assert_eq!(yield_thread4.join().unwrap(), ROAR_OK);
+    assert!(yield_t0.elapsed() < Duration::from_millis(500), "yield waited for timeout instead of completing on cancel");
+    assert_eq!(job4.join().unwrap(), ROAR_ERR_CANCELLED);
+    assert_eq!(unsafe { roar_is_hardware_yielded(eng4) }, 1);
+    let evs4 = rec4.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_YIELDED),
+        Duration::from_millis(300),
+    );
+    assert_eq!(
+        evs4.iter().filter(|e| e.event_type == ROAR_EVENT_YIELDED).count(),
+        1
+    );
+    unsafe {
+        roar_unload(eng4);
     }
 }
 
@@ -953,6 +1087,367 @@ fn checklist_k_every_status_has_exact_name_and_log_set_is_race_free() {
     writer.join().unwrap();
     // Ensure counter is alive until after roar_log_set(None, null) returned above.
     let _ = counter.load(Ordering::Acquire);
+
+    // Exercise real engine error paths for core status codes.
+    unsafe {
+        // INVALID_USE
+        let bad_path = std::ffi::CString::new("").unwrap();
+        let mut opts = RoarOptions::default();
+        roar_options_init(&mut opts, size_of::<RoarOptions>());
+        opts.model_path = bad_path.as_ptr();
+        let mut out_eng: *mut RoarEngine = ptr::null_mut();
+        assert_eq!(roar_load(&opts, &mut out_eng), ROAR_ERR_INVALID_USE);
+        assert_eq!(roar_verify_model(ptr::null()), ROAR_ERR_INVALID_USE);
+
+        // MODEL_INVALID
+        let missing = std::ffi::CString::new("/tmp/roar-nonexistent-model-xyz.gguf").unwrap();
+        assert_eq!(roar_verify_model(missing.as_ptr()), ROAR_ERR_MODEL_INVALID);
+    }
+
+    // INPUT (empty audio)
+    let state_in = SimNpuState::new();
+    let eng_in = load_sim_engine(state_in, Route::Cpu, 100);
+    let (st_in, mut res_in) = run_clip(eng_in, &[]);
+    assert_eq!(st_in, ROAR_ERR_INPUT);
+    unsafe {
+        roar_result_free(&mut res_in);
+        roar_unload(eng_in);
+    }
+
+    // NPU_BUSY (pinned NPU exhausted wait)
+    let state_busy = SimNpuState::new();
+    for _ in 0..20 {
+        state_busy.push_outcomes([TakeOutcome::PartialLowVtcm]);
+    }
+    let eng_busy = load_sim_engine(state_busy, Route::Npu, 20);
+    let (st_busy, mut res_busy) = run_clip(eng_busy, &speech(1600));
+    assert_eq!(st_busy, ROAR_ERR_NPU_BUSY);
+    unsafe {
+        roar_result_free(&mut res_busy);
+        roar_unload(eng_busy);
+    }
+
+    // TIMEOUT followed by HARDWARE_FAILED on pinned NPU
+    let state_to = SimNpuState::new();
+    state_to.push_outcomes([TakeOutcome::Hung(Duration::from_millis(300))]);
+    let eng_to = load_sim_engine(state_to, Route::Npu, 100);
+    let (st_to, mut res_to) = run_clip(eng_to, &speech(1600));
+    assert_eq!(st_to, ROAR_ERR_TIMEOUT);
+    let (st_hf, mut res_hf) = run_clip(eng_to, &speech(1600));
+    assert_eq!(st_hf, ROAR_ERR_HARDWARE_FAILED);
+    unsafe {
+        roar_result_free(&mut res_to);
+        roar_result_free(&mut res_hf);
+        roar_unload(eng_to);
+    }
+
+    // ENGINE_BUSY + CANCELLED
+    let state_eb = SimNpuState::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *state_eb.piece_started_tx.lock().unwrap() = Some(started_tx);
+    *state_eb.piece_gate_rx.lock().unwrap() = Some(gate_rx);
+    let eng_eb = load_sim_engine(state_eb, Route::Cpu, 100);
+    let eb_job = unsafe { roar_next_job() };
+    let eb_addr = eng_eb as usize;
+    let eb_pcm = speech(1600);
+    let eb_t = thread::spawn(move || {
+        let mut tp = RoarTranscribeParams::default();
+        let mut res = RoarResult::default();
+        unsafe {
+            roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+            roar_result_init(&mut res, size_of::<RoarResult>());
+            tp.samples = eb_pcm.as_ptr();
+            tp.sample_count = eb_pcm.len();
+            tp.job = eb_job;
+            let st = roar_transcribe(eb_addr as *mut RoarEngine, &tp, &mut res);
+            roar_result_free(&mut res);
+            st
+        }
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (st_eb, mut res_eb) = run_clip(eng_eb, &speech(1600));
+    assert_eq!(st_eb, ROAR_ERR_ENGINE_BUSY);
+    unsafe {
+        roar_cancel(eng_eb, eb_job);
+    }
+    let _ = gate_tx.send(());
+    assert_eq!(eb_t.join().unwrap(), ROAR_ERR_CANCELLED);
+    unsafe {
+        roar_result_free(&mut res_eb);
+        roar_unload(eng_eb);
+    }
+}
+
+#[test]
+fn regression_p0_1_listener_self_update_inside_callback() {
+    struct SelfUpdateCtx {
+        engine: usize,
+        first_calls: AtomicUsize,
+        second_calls: AtomicUsize,
+        replace_with_second: bool,
+    }
+    unsafe extern "C" fn second_cb(_ev: *const RoarHardwareEvent, user: *mut c_void) {
+        let ctx = unsafe { &*(user as *const SelfUpdateCtx) };
+        ctx.second_calls.fetch_add(1, Ordering::AcqRel);
+    }
+    unsafe extern "C" fn first_cb(_ev: *const RoarHardwareEvent, user: *mut c_void) {
+        let ctx = unsafe { &*(user as *const SelfUpdateCtx) };
+        if ctx.first_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            let eng = ctx.engine as *mut RoarEngine;
+            if ctx.replace_with_second {
+                unsafe {
+                    roar_hardware_listener_set(eng, Some(second_cb), user);
+                }
+            } else {
+                unsafe {
+                    roar_hardware_listener_set(eng, None, ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    // 1. Replace self inside onEvent -> subsequent events route to new listener.
+    let eng = load_sim_engine(SimNpuState::new(), Route::Auto, 100);
+    let ctx = Arc::new(SelfUpdateCtx {
+        engine: eng as usize,
+        first_calls: AtomicUsize::new(0),
+        second_calls: AtomicUsize::new(0),
+        replace_with_second: true,
+    });
+    unsafe {
+        roar_hardware_listener_set(eng, Some(first_cb), Arc::as_ptr(&ctx) as *mut c_void);
+        assert_eq!(roar_yield(eng, 100), ROAR_OK);
+        assert_eq!(roar_resume(eng), ROAR_OK);
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while ctx.second_calls.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctx.first_calls.load(Ordering::Acquire), 1);
+    assert_eq!(ctx.second_calls.load(Ordering::Acquire), 1);
+    unsafe {
+        roar_unload(eng);
+    }
+
+    // 2. Clear self inside onEvent -> subsequent events invoke neither listener.
+    let eng2 = load_sim_engine(SimNpuState::new(), Route::Auto, 100);
+    let ctx2 = Arc::new(SelfUpdateCtx {
+        engine: eng2 as usize,
+        first_calls: AtomicUsize::new(0),
+        second_calls: AtomicUsize::new(0),
+        replace_with_second: false,
+    });
+    unsafe {
+        roar_hardware_listener_set(eng2, Some(first_cb), Arc::as_ptr(&ctx2) as *mut c_void);
+        assert_eq!(roar_yield(eng2, 100), ROAR_OK);
+        assert_eq!(roar_resume(eng2), ROAR_OK);
+    }
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(ctx2.first_calls.load(Ordering::Acquire), 1);
+    assert_eq!(ctx2.second_calls.load(Ordering::Acquire), 0);
+    unsafe {
+        roar_unload(eng2);
+    }
+}
+
+#[test]
+fn regression_p1_1_log_set_inside_log_callback_no_deadlock() {
+    struct LogCtx {
+        calls: AtomicUsize,
+    }
+    unsafe extern "C" fn self_clearing_log_cb(
+        _lvl: i32,
+        _line: *const c_char,
+        user: *mut c_void,
+    ) {
+        let ctx = unsafe { &*(user as *const LogCtx) };
+        ctx.calls.fetch_add(1, Ordering::AcqRel);
+        unsafe {
+            roar_log_set(None, ptr::null_mut());
+        }
+    }
+
+    let ctx = Arc::new(LogCtx {
+        calls: AtomicUsize::new(0),
+    });
+    unsafe {
+        roar_log_set(
+            Some(self_clearing_log_cb),
+            Arc::as_ptr(&ctx) as *mut c_void,
+        );
+    }
+    log_info("trigger self-clear");
+    log_info("must not invoke cleared callback");
+    assert_eq!(ctx.calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn regression_p1_2_rule8_per_job_across_auto_swaps() {
+    // Build a 3-piece recording (75 s with pauses at 20 s and 45 s).
+    let mut long_pcm = speech(75 * 16000);
+    for s in &mut long_pcm[20 * 16000..20 * 16000 + 9600] {
+        *s = 0.0;
+    }
+    for s in &mut long_pcm[45 * 16000..45 * 16000 + 9600] {
+        *s = 0.0;
+    }
+
+    // (a) Single 3-piece job on AUTO that retries NPU mid-job after cooldown (hitting AllFreeBusy
+    //     multiple times within the SAME public job) must count as 1 job and NOT drop NPU.
+    let state_single = SimNpuState::new();
+    for _ in 0..200 {
+        state_single.push_outcomes([TakeOutcome::AllFreeBusy]);
+    }
+    state_single
+        .gpu_piece_delays
+        .lock()
+        .unwrap()
+        .extend([Duration::from_millis(40), Duration::from_millis(40)]);
+    let eng_single = Box::into_raw(
+        engine_load_with_factory_and_cooldown(
+            Arc::new(SimFactory {
+                state: Arc::clone(&state_single),
+            }),
+            Path::new("/tmp/sim-rule8-single.gguf"),
+            Route::Auto,
+            2,
+            20,
+            Duration::from_millis(20),
+            -1,
+            None,
+        )
+        .expect("load sim engine"),
+    );
+    let rec_single = EventRecorder::new();
+    rec_single.install(eng_single);
+    let (st_s, mut res_s) = run_clip(eng_single, &long_pcm);
+    assert_eq!(st_s, ROAR_OK);
+    assert_eq!(res_s.route, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_engine_route(eng_single) }, ROAR_ROUTE_NPU);
+    assert!(
+        state_single.npu_loads.load(Ordering::Acquire) >= 2,
+        "expected mid-job retry to hit NPU again within the single job"
+    );
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        !rec_single
+            .snapshot()
+            .iter()
+            .any(|e| e.event_type == ROAR_EVENT_NPU_DROPPED),
+        "single job must not trigger Rule 8 NPU_DROPPED"
+    );
+    unsafe {
+        roar_result_free(&mut res_s);
+        roar_unload(eng_single);
+    }
+
+    // (b) 3 separate jobs on AUTO (with NPU->GPU->NPU model swaps between jobs!)
+    //     drop NPU on job 3 with NPU_DROPPED.
+    let state_auto = SimNpuState::new();
+    for _ in 0..500 {
+        state_auto.push_outcomes([TakeOutcome::AllFreeBusy]);
+    }
+    let eng_auto = load_sim_engine(state_auto.clone(), Route::Auto, 20);
+    let rec_auto = EventRecorder::new();
+    rec_auto.install(eng_auto);
+
+    // Job 1: all-free busy -> falls back to GPU (count = 1), NOT dropped.
+    let (st1, mut res1) = run_clip(eng_auto, &speech(1600));
+    assert_eq!(st1, ROAR_OK);
+    assert_eq!(res1.route, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_NPU);
+    // Job 2: swaps back to NPU, all-free busy -> falls back to GPU (count = 2), NOT dropped.
+    let (st2, mut res2) = run_clip(eng_auto, &speech(1600));
+    assert_eq!(st2, ROAR_OK);
+    assert_eq!(res2.route, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_NPU);
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        !rec_auto
+            .snapshot()
+            .iter()
+            .any(|e| e.event_type == ROAR_EVENT_NPU_DROPPED),
+        "must not drop after only 2 jobs"
+    );
+    // Job 3: swaps back to NPU, all-free busy -> count = 3 -> NPU_DROPPED!
+    let (st3, mut res3) = run_clip(eng_auto, &speech(1600));
+    assert_eq!(st3, ROAR_OK);
+    assert_eq!(res3.route, ROAR_ROUTE_GPU);
+    assert_eq!(unsafe { roar_engine_route(eng_auto) }, ROAR_ROUTE_GPU);
+    let evs = rec_auto.wait_for(
+        |e| e.iter().any(|x| x.event_type == ROAR_EVENT_NPU_DROPPED),
+        Duration::from_millis(300),
+    );
+    assert!(evs.iter().any(|e| e.event_type == ROAR_EVENT_NPU_DROPPED));
+    let npu_loads_after_drop = state_auto.npu_loads.load(Ordering::Acquire);
+    // Job 4: runs directly on GPU without reloading NPU.
+    let (st4, mut res4) = run_clip(eng_auto, &speech(1600));
+    assert_eq!(st4, ROAR_OK);
+    assert_eq!(res4.route, ROAR_ROUTE_GPU);
+    assert_eq!(state_auto.npu_loads.load(Ordering::Acquire), npu_loads_after_drop);
+    unsafe {
+        roar_result_free(&mut res1);
+        roar_result_free(&mut res2);
+        roar_result_free(&mut res3);
+        roar_result_free(&mut res4);
+        roar_unload(eng_auto);
+    }
+}
+
+#[test]
+fn regression_p1_5_stale_cancel_does_not_uncancel_active_job() {
+    let state = SimNpuState::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *state.piece_started_tx.lock().unwrap() = Some(started_tx);
+    *state.piece_gate_rx.lock().unwrap() = Some(gate_rx);
+    let eng = load_sim_engine(state, Route::Cpu, 100);
+    let active_job = unsafe { roar_next_job() };
+    let stale_job = unsafe { roar_next_job() };
+    let eng_addr = eng as usize;
+    let pcm = speech(1600);
+    let handle = thread::spawn(move || {
+        let mut tp = RoarTranscribeParams::default();
+        let mut res = RoarResult::default();
+        unsafe {
+            roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+            roar_result_init(&mut res, size_of::<RoarResult>());
+            tp.samples = pcm.as_ptr();
+            tp.sample_count = pcm.len();
+            tp.job = active_job;
+            let st = roar_transcribe(eng_addr as *mut RoarEngine, &tp, &mut res);
+            roar_result_free(&mut res);
+            st
+        }
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    unsafe {
+        roar_cancel(eng, active_job);
+        roar_cancel(eng, stale_job);
+    }
+    let _ = gate_tx.send(());
+    assert_eq!(handle.join().unwrap(), ROAR_ERR_CANCELLED);
+
+    // Reusing the same job ID in a later standalone job must NOT be pre-cancelled.
+    let mut tp = RoarTranscribeParams::default();
+    let mut res = RoarResult::default();
+    let st_reuse = unsafe {
+        roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+        roar_result_init(&mut res, size_of::<RoarResult>());
+        let pcm2 = speech(1600);
+        tp.samples = pcm2.as_ptr();
+        tp.sample_count = pcm2.len();
+        tp.job = active_job;
+        let st = roar_transcribe(eng, &tp, &mut res);
+        roar_result_free(&mut res);
+        st
+    };
+    assert_eq!(st_reuse, ROAR_OK);
+    unsafe {
+        roar_unload(eng);
+    }
 }
 
 #[test]

@@ -91,6 +91,10 @@ pub struct LeaseStats {
     pub hardware_wait_ms: f64,
     /// True if the NPU entered `BROKEN` state during this call and should be dropped for good.
     pub npu_dropped: bool,
+    /// True if every VTCM probe on every try reported full memory free for the full wait budget.
+    pub all_tries_free_full_wait: bool,
+    /// True if any VTCM probe reported contention (`avail < total`).
+    pub saw_contention: bool,
 }
 
 /// Capabilities advertised by a loaded speech model.
@@ -117,6 +121,9 @@ pub struct RunOptions<'a> {
     pub on_npu_waiting: Option<&'a mut (dyn FnMut() + Send)>,
     /// Optional output slot populated with NPU wait duration and drop status.
     pub lease_stats: Option<&'a mut LeaseStats>,
+    /// When `true`, `RoarEngine` owns the Rule 8 consecutive all-free busy-job counter across
+    /// pieces and `AUTO` model swaps, so the lease should not escalate per piece.
+    pub per_job_rule8_handled: bool,
 }
 
 impl Default for RunOptions<'_> {
@@ -131,6 +138,7 @@ impl Default for RunOptions<'_> {
             yield_requested: None,
             on_npu_waiting: None,
             lease_stats: None,
+            per_job_rule8_handled: false,
         }
     }
 }

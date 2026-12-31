@@ -491,42 +491,49 @@ cargo build --manifest-path engine/Cargo.toml --release -p roar-abi --features v
 This builds `engine/target/release/libroar.so` (or `roar.dll` on Windows), exporting only `roar_*` functions.
 
 ```c
-roar_engine_params ep;
-roar_engine_params_init(&ep);
-ep.model_path = "cohere-transcribe-2.0-nano-Q8_0.gguf";
-ep.backend = ROAR_BACKEND_AUTO;           /* or ROAR_BACKEND_VULKAN / ROAR_BACKEND_HEXAGON / ROAR_BACKEND_CPU */
-ep.decoder_backend = ROAR_BACKEND_VULKAN; /* when backend is ROAR_BACKEND_HEXAGON */
-ep.pipeline_cache_dir = "/path/to/app/cache/vulkan-pipelines";
-ep.dsp_lib_dir = "/path/to/app/files/dsp"; /* only needed for ROAR_BACKEND_HEXAGON */
+roar_options opts;
+roar_options_init(&opts, sizeof(opts));
+opts.model_path = "cohere-transcribe-2.0-nano-Q8_0.gguf";
+opts.route = ROAR_ROUTE_AUTO; /* or ROAR_ROUTE_NPU / ROAR_ROUTE_GPU / ROAR_ROUTE_CPU */
+opts.pipeline_cache_dir = "/path/to/app/cache/vulkan-pipelines";
+opts.dsp_lib_dir = "/path/to/app/files/dsp"; /* only needed for ROAR_ROUTE_NPU */
 
 roar_engine *engine = NULL;
-if (roar_engine_load(&ep, &engine, NULL) != ROAR_OK) return 1;
+if (roar_load(&opts, &engine) != ROAR_OK) return 1;
 
-roar_result *result = NULL;
-if (roar_transcribe_long(engine, samples, count, 1, NULL, &result) == ROAR_OK) {
-  /* use roar_result_text(result); don't log it */
+roar_transcribe_params tp;
+roar_transcribe_params_init(&tp, sizeof(tp));
+tp.samples = samples;
+tp.sample_count = count;
+
+roar_result result;
+roar_result_init(&result, sizeof(result));
+if (roar_transcribe(engine, &tp, &result) == ROAR_OK) {
+  /* use result.text; don't log it */
 }
-roar_result_free(result);
-roar_engine_free(engine);
+roar_result_free(&result);
+roar_unload(engine);
 ```
 
 [Live Text](#live-text), here on one thread. In an app, feed on the audio thread and step on another: feeding never waits for a transcription.
 
 ```c
 roar_live *live = roar_live_create(NULL);
+roar_live_fed fed;
+roar_live_fed_init(&fed, sizeof(fed));
 roar_live_update update;
-roar_live_update_init(&update);
+roar_live_update_init(&update, sizeof(update));
 
 while (read_microphone(pcm, &count)) {
-  roar_live_feed(live, pcm, count, NULL);
+  roar_live_feed(live, pcm, count, &fed);
   do {
-    if (roar_live_step(live, engine, NULL, 0, &update) != ROAR_OK) return 1;
+    if (roar_live_step(live, engine, 0, &update) != ROAR_OK) return 1;
     if (update.changed) show(update.committed, update.partial);
   } while (update.ran);
 }
 roar_live_finish(live, NULL, NULL);
 do {
-  if (roar_live_step(live, engine, NULL, 0, &update) != ROAR_OK) return 1;
+  if (roar_live_step(live, engine, 0, &update) != ROAR_OK) return 1;
 } while (!update.done);
 /* update.committed is the final text */
 roar_live_free(live);
@@ -538,7 +545,7 @@ A host that runs the engine itself can use `roar_live_next` and `roar_live_accep
 
 ### Known limits
 
-- **Whisper can end a piece early.** After a pause or a change of speaker inside one piece, Whisper sometimes ends its text and leaves out the rest, and the status is still `ok`. OpenAI's own `whisper-small` weights do the same on the same audio (seen with an 8 s sentence after another reader's), so this is the model, not the engine. Pieces longer than 30 s make it more likely: use `roar_transcribe_long`, not `roar_transcribe`, for them.
+- **Whisper can end a piece early.** After a pause or a change of speaker inside one piece, Whisper sometimes ends its text and leaves out the rest, and the status is still `ok`. OpenAI's own `whisper-small` weights do the same on the same audio (seen with an 8 s sentence after another reader's), so this is the model, not the engine. `roar_transcribe` splits recordings longer than 30 s automatically.
 - **Cancelling waits for the encoder.** `roar_cancel` stops a run between encoder and decoder steps, so on a slow CPU it can take a few seconds.
 
 ---

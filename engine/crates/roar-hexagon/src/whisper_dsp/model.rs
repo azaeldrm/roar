@@ -128,7 +128,7 @@ pub struct WhisperDspModel {
 
 impl Drop for WhisperDspModel {
     fn drop(&mut self) {
-        self.lease.force_shutdown(self.transport.as_ref());
+        self.lease.force_shutdown(&self.transport);
     }
 }
 
@@ -192,7 +192,7 @@ impl WhisperDspModel {
         let packed = match pack_whisper_weights(&gguf, &hp, eos_id, transport.as_ref()) {
             Ok(p) => p,
             Err(e) => {
-                lease.force_shutdown(transport.as_ref());
+                lease.force_shutdown(&transport);
                 return Err(e);
             }
         };
@@ -201,14 +201,14 @@ impl WhisperDspModel {
         let session_slab = match transport.alloc_slab(session_bytes) {
             Ok(s) => s,
             Err(e) => {
-                lease.force_shutdown(transport.as_ref());
+                lease.force_shutdown(&transport);
                 drop(packed);
                 return Err(e);
             }
         };
         let session_va = session_slab.dsp_va();
         if session_va == 0 {
-            lease.force_shutdown(transport.as_ref());
+            lease.force_shutdown(&transport);
             drop(session_slab);
             drop(packed);
             return Err(RoarError::backend(
@@ -599,6 +599,7 @@ impl SpeechModel for WhisperDspModel {
                                     cancel: opts.cancel,
                                     yield_requested: opts.yield_requested,
                                     on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                                    per_job_rule8_handled: opts.per_job_rule8_handled,
                                 };
                                 match self
                                     .lease
@@ -608,6 +609,7 @@ impl SpeechModel for WhisperDspModel {
                                         if let Some(stats) = opts.lease_stats.as_deref_mut() {
                                             stats.hardware_wait_ms += meta.hardware_wait_ms;
                                             stats.npu_dropped |= meta.npu_dropped;
+                                            stats.saw_contention |= meta.saw_contention;
                                         }
                                         _lease_guard = Some(guard);
                                     }
@@ -615,6 +617,10 @@ impl SpeechModel for WhisperDspModel {
                                         if let Some(stats) = opts.lease_stats.as_deref_mut() {
                                             stats.hardware_wait_ms += meta.hardware_wait_ms;
                                             stats.npu_dropped |= meta.npu_dropped;
+                                            stats.saw_contention |= meta.saw_contention;
+                                            stats.all_tries_free_full_wait =
+                                                meta.all_tries_free_full_wait
+                                                    && !stats.saw_contention;
                                         }
                                         return Err(err);
                                     }
@@ -896,6 +902,7 @@ impl SpeechModel for WhisperDspModel {
                     cancel: opts.cancel,
                     yield_requested: opts.yield_requested,
                     on_waiting: opts.on_npu_waiting.as_deref_mut(),
+                    per_job_rule8_handled: opts.per_job_rule8_handled,
                 };
                 match self
                     .lease
@@ -905,6 +912,7 @@ impl SpeechModel for WhisperDspModel {
                         if let Some(stats) = opts.lease_stats.as_deref_mut() {
                             stats.hardware_wait_ms += meta.hardware_wait_ms;
                             stats.npu_dropped |= meta.npu_dropped;
+                            stats.saw_contention |= meta.saw_contention;
                         }
                         _lease_guard = Some(guard);
                     }
@@ -912,6 +920,9 @@ impl SpeechModel for WhisperDspModel {
                         if let Some(stats) = opts.lease_stats.as_deref_mut() {
                             stats.hardware_wait_ms += meta.hardware_wait_ms;
                             stats.npu_dropped |= meta.npu_dropped;
+                            stats.saw_contention |= meta.saw_contention;
+                            stats.all_tries_free_full_wait =
+                                meta.all_tries_free_full_wait && !stats.saw_contention;
                         }
                         return Err(err);
                     }

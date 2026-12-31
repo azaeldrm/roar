@@ -5,15 +5,15 @@ use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{
-    roar_cancel, roar_engine_route, roar_hardware_listener_set, roar_is_hardware_yielded,
-    roar_is_supported, roar_load, roar_options_init, roar_result_free, roar_result_init,
-    roar_resume, roar_transcribe, roar_transcribe_params_init, roar_unload, roar_verify_model,
-    roar_yield, RoarEngine,
+    roar_cancel, roar_engine_route, roar_is_hardware_yielded, roar_is_supported, roar_load,
+    roar_options_init, roar_result_free, roar_result_init, roar_resume, roar_transcribe,
+    roar_transcribe_params_init, roar_unload, roar_verify_model, roar_yield, RoarEngine,
 };
-use crate::log::roar_log_set;
+use crate::log::swap_log_listener;
 use crate::types::{
     RoarHardwareEvent, RoarOptions, RoarResult, RoarTranscribeParams, ROAR_ERR_INTERNAL,
     ROAR_ERR_INVALID_USE, ROAR_OK,
@@ -51,13 +51,15 @@ impl Drop for GlobalCallback {
     }
 }
 
-fn logger_slot() -> &'static RwLock<Option<Arc<GlobalCallback>>> {
-    static SLOT: OnceLock<RwLock<Option<Arc<GlobalCallback>>>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new(None))
+static NEXT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn log_listeners() -> &'static Mutex<HashMap<u64, Arc<GlobalCallback>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<GlobalCallback>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn hw_listeners() -> &'static Mutex<HashMap<usize, Arc<GlobalCallback>>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, Arc<GlobalCallback>>>> = OnceLock::new();
+fn hw_listeners() -> &'static Mutex<HashMap<u64, Arc<GlobalCallback>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<GlobalCallback>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -73,7 +75,12 @@ unsafe fn resolve_callback(
     unsafe {
         let t = table(env);
         let cls = (t.GetObjectClass)(env, listener);
-        if cls.is_null() || exception_check(env) {
+        if cls.is_null() {
+            exception_clear(env);
+            return None;
+        }
+        if exception_check(env) {
+            (t.DeleteLocalRef)(env, cls);
             exception_clear(env);
             return None;
         }
@@ -94,11 +101,15 @@ unsafe fn resolve_callback(
     }
 }
 
-unsafe extern "C" fn jni_log_trampoline(level: i32, line: *const c_char, _user: *mut c_void) {
+unsafe extern "C" fn jni_log_trampoline(level: i32, line: *const c_char, user: *mut c_void) {
+    let id = user as usize as u64;
+    if id == 0 {
+        return;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let cb = {
-            let guard = logger_slot().read().unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().map(Arc::clone)
+            let guard = log_listeners().lock().unwrap_or_else(|p| p.into_inner());
+            guard.get(&id).cloned()
         };
         let Some(cb) = cb else {
             return;
@@ -110,7 +121,12 @@ unsafe extern "C" fn jni_log_trampoline(level: i32, line: *const c_char, _user: 
             let t = table(env);
             let msg = if line.is_null() { c"".as_ptr() } else { line };
             let jmsg = (t.NewStringUTF)(env, msg);
-            if jmsg.is_null() || exception_check(env) {
+            if jmsg.is_null() {
+                exception_clear(env);
+                return;
+            }
+            if exception_check(env) {
+                (t.DeleteLocalRef)(env, jmsg);
                 exception_clear(env);
                 return;
             }
@@ -129,8 +145,15 @@ unsafe extern "C" fn jni_hardware_event_trampoline(
     if event.is_null() || user.is_null() {
         return;
     }
+    let id = user as usize as u64;
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let cb = &*(user as *const GlobalCallback);
+        let cb = {
+            let guard = hw_listeners().lock().unwrap_or_else(|p| p.into_inner());
+            guard.get(&id).cloned()
+        };
+        let Some(cb) = cb else {
+            return;
+        };
         let Some(env) = get_env_for_thread() else {
             return;
         };
@@ -180,13 +203,24 @@ unsafe extern "C" fn jni_transcribe_trampoline(
             partial
         };
         let jc = (t.NewStringUTF)(ctx.env, c_ptr);
-        if jc.is_null() || exception_check(ctx.env) {
+        if jc.is_null() {
+            ctx.threw = true;
+            return 0;
+        }
+        if exception_check(ctx.env) {
+            (t.DeleteLocalRef)(ctx.env, jc);
             ctx.threw = true;
             return 0;
         }
         let jp = (t.NewStringUTF)(ctx.env, p_ptr);
-        if jp.is_null() || exception_check(ctx.env) {
+        if jp.is_null() {
             (t.DeleteLocalRef)(ctx.env, jc);
+            ctx.threw = true;
+            return 0;
+        }
+        if exception_check(ctx.env) {
+            (t.DeleteLocalRef)(ctx.env, jc);
+            (t.DeleteLocalRef)(ctx.env, jp);
             ctx.threw = true;
             return 0;
         }
@@ -223,12 +257,20 @@ unsafe fn set_opt_string_slot(env: JNIEnv, arr: jobjectArray, index: i32, s: *co
         return;
     }
     unsafe {
+        if exception_check(env) {
+            return;
+        }
         let t = table(env);
         let js = (t.NewStringUTF)(env, s);
-        if !js.is_null() {
-            (t.SetObjectArrayElement)(env, arr, index, js);
-            (t.DeleteLocalRef)(env, js);
+        if js.is_null() {
+            return;
         }
+        if exception_check(env) {
+            (t.DeleteLocalRef)(env, js);
+            return;
+        }
+        (t.SetObjectArrayElement)(env, arr, index, js);
+        (t.DeleteLocalRef)(env, js);
     }
 }
 
@@ -375,20 +417,33 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeSetLogger(
     unsafe {
         jni_guard(env, (), || {
             if listener.is_null() {
-                install_default_logger();
-                let mut slot = logger_slot().write().unwrap_or_else(|p| p.into_inner());
-                *slot = None;
+                let old_id = install_default_logger() as u64;
+                if old_id != 0 {
+                    let old = log_listeners()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&old_id);
+                    drop(old);
+                }
                 return;
             }
             let Some(cb) = resolve_callback(env, listener, c"onLog", c"(ILjava/lang/String;)V")
             else {
                 return;
             };
-            {
-                let mut slot = logger_slot().write().unwrap_or_else(|p| p.into_inner());
-                *slot = Some(Arc::new(cb));
+            let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
+            log_listeners()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id, Arc::new(cb));
+            let old_id = swap_log_listener(Some(jni_log_trampoline), id as usize as *mut c_void) as u64;
+            if old_id != 0 && old_id != id {
+                let old = log_listeners()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&old_id);
+                drop(old);
             }
-            roar_log_set(Some(jni_log_trampoline), ptr::null_mut());
         });
     }
 }
@@ -485,13 +540,16 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineUnload(
                 return;
             }
             let engine = handle as usize as *mut RoarEngine;
+            let old_id = (&*engine).swap_hardware_listener(None, ptr::null_mut()) as u64;
             roar_unload(engine);
             // Event thread is already joined by roar_unload; drop GlobalRef safely now.
-            let old = hw_listeners()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&(handle as usize));
-            drop(old);
+            if old_id != 0 {
+                let old = hw_listeners()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&old_id);
+                drop(old);
+            }
         });
     }
 }
@@ -643,7 +701,11 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
 
             let mut cb_ctx = if !listener.is_null() {
                 let cls = (t.GetObjectClass)(env, listener);
-                if cls.is_null() || exception_check(env) {
+                if cls.is_null() {
+                    exception_clear(env);
+                    None
+                } else if exception_check(env) {
+                    (t.DeleteLocalRef)(env, cls);
                     exception_clear(env);
                     None
                 } else {
@@ -699,8 +761,9 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
             let listener_threw = cb_ctx.as_ref().is_some_and(|c| c.threw);
             drop((lang_guard, hints_guard, elem_guard));
 
-            // If listener threw a Java exception, leave it pending and skip further JNI calls.
-            if listener_threw && exception_check(env) {
+            // If listener or any JNI call threw a Java exception, leave it pending and skip further JNI calls.
+            let _ = listener_threw;
+            if exception_check(env) {
                 return ROAR_ERR_INTERNAL;
             }
 
@@ -720,9 +783,15 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
             if !err_detail.is_empty() {
                 set_str_slot(env, out_strings, 3, &err_detail);
             }
+            if exception_check(env) {
+                return ROAR_ERR_INTERNAL;
+            }
 
             let longs: [jlong; 2] = [r.job, r.audio_ms];
             (t.SetLongArrayRegion)(env, out_longs, 0, 2, longs.as_ptr());
+            if exception_check(env) {
+                return ROAR_ERR_INTERNAL;
+            }
 
             let doubles: [jdouble; 6] = [
                 r.hardware_wait_ms,
@@ -733,6 +802,9 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
                 r.decode_ms,
             ];
             (t.SetDoubleArrayRegion)(env, out_doubles, 0, 6, doubles.as_ptr());
+            if exception_check(env) {
+                return ROAR_ERR_INTERNAL;
+            }
 
             let ints: [jint; 4] = [r.route, r.fell_back, r.fallback_reason, r.stopped];
             (t.SetIntArrayRegion)(env, out_ints, 0, 4, ints.as_ptr());
@@ -818,29 +890,39 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineSetHardwar
             if handle == 0 {
                 return;
             }
-            let engine = handle as usize as *mut RoarEngine;
+            let engine = &*(handle as usize as *mut RoarEngine);
             if listener.is_null() {
-                // First unregister under dispatcher write lock so no callback is mid-flight,
-                // then drop the Arc<GlobalCallback>.
-                roar_hardware_listener_set(engine, None, ptr::null_mut());
-                let old = hw_listeners()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&(handle as usize));
-                drop(old);
+                // Swap atomically under listener mutex; external threads wait for any in-flight
+                // callback, and trampolines hold their own Arc clone so dropping here is UAF-free.
+                let old_id = engine.swap_hardware_listener(None, ptr::null_mut()) as u64;
+                if old_id != 0 {
+                    let old = hw_listeners()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&old_id);
+                    drop(old);
+                }
                 return;
             }
             let Some(cb) = resolve_callback(env, listener, c"onEvent", c"(IIIJD)V") else {
                 return;
             };
-            let arc = Arc::new(cb);
-            let raw = Arc::as_ptr(&arc) as *mut c_void;
-            roar_hardware_listener_set(engine, Some(jni_hardware_event_trampoline), raw);
-            let old = hw_listeners()
+            let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
+            hw_listeners()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(handle as usize, arc);
-            drop(old);
+                .insert(id, Arc::new(cb));
+            let old_id = engine.swap_hardware_listener(
+                Some(jni_hardware_event_trampoline),
+                id as usize as *mut c_void,
+            ) as u64;
+            if old_id != 0 && old_id != id {
+                let old = hw_listeners()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&old_id);
+                drop(old);
+            }
         });
     }
 }

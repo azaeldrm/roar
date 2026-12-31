@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::types::{
     copy_field_if_present, init_sized_with_default, write_sized_struct, RoarHardwareEvent,
     RoarHardwareFn, RoarModelInfo, RoarOptions, RoarResult as CRoarResult, RoarTranscribeParams,
     ROAR_ERR_CANCELLED, ROAR_ERR_ENGINE_BUSY, ROAR_ERR_HARDWARE_FAILED, ROAR_ERR_INPUT,
-    ROAR_ERR_INTERNAL, ROAR_ERR_INVALID_USE, ROAR_ERR_MODEL_INVALID, ROAR_ERR_NPU_BUSY,
+    ROAR_ERR_INTERNAL, ROAR_ERR_INVALID_USE, ROAR_ERR_NPU_BUSY,
     ROAR_ERR_TIMEOUT, ROAR_EVENT_FELL_BACK, ROAR_EVENT_NPU_DROPPED, ROAR_EVENT_RESUMED,
     ROAR_EVENT_RETURNED, ROAR_EVENT_WAITING, ROAR_EVENT_YIELDED, ROAR_MAX_PIECE_SAMPLES, ROAR_OK,
     ROAR_REASON_APP_REQUEST, ROAR_REASON_NONE, ROAR_REASON_NOT_SUPPORTED, ROAR_REASON_NPU_BUSY,
@@ -111,14 +111,30 @@ impl ModelFactory for ProductionModelFactory {
             Route::Auto => Err(RoarError::invalid_use("ModelFactory::load called with Auto")),
         }
     }
+    fn is_npu_free(&self) -> bool {
+        #[cfg(feature = "hexagon")]
+        {
+            roar_hexagon::fastrpc::probe_npu_free(self.dsp_lib_dir.as_deref())
+        }
+        #[cfg(not(feature = "hexagon"))]
+        {
+            false
+        }
+    }
 }
 
 /* ---- Dedicated Hardware Event Dispatcher Thread (Section 4) ---- */
 
 #[derive(Default)]
-struct ListenerSlot {
+struct ListenerInner {
     func: Option<RoarHardwareFn>,
     user: usize,
+    in_callback: bool,
+}
+
+struct ListenerState {
+    inner: Mutex<ListenerInner>,
+    cv: Condvar,
 }
 
 struct EventQueue {
@@ -128,13 +144,23 @@ struct EventQueue {
 
 struct EventDispatcher {
     queue: Arc<(Mutex<EventQueue>, Condvar)>,
-    listener: Arc<RwLock<ListenerSlot>>,
+    listener: Arc<ListenerState>,
     thread_id: Arc<OnceLock<ThreadId>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+struct ListenerCallbackGuard<'a>(&'a ListenerState);
+
+impl Drop for ListenerCallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut lg = self.0.inner.lock().unwrap_or_else(|p| p.into_inner());
+        lg.in_callback = false;
+        self.0.cv.notify_all();
+    }
+}
+
 impl EventDispatcher {
-    fn new() -> Self {
+    fn new() -> RoarResult<Self> {
         let queue = Arc::new((
             Mutex::new(EventQueue {
                 items: VecDeque::new(),
@@ -142,7 +168,10 @@ impl EventDispatcher {
             }),
             Condvar::new(),
         ));
-        let listener = Arc::new(RwLock::new(ListenerSlot::default()));
+        let listener = Arc::new(ListenerState {
+            inner: Mutex::new(ListenerInner::default()),
+            cv: Condvar::new(),
+        });
         let thread_id = Arc::new(OnceLock::new());
 
         let q = Arc::clone(&queue);
@@ -167,38 +196,48 @@ impl EventDispatcher {
                     let Some(ev) = event else {
                         continue;
                     };
-                    let lg = l.read().unwrap_or_else(|p| p.into_inner());
-                    let Some(func) = lg.func else {
-                        continue;
+                    let (func, user) = {
+                        let mut lg = l.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        let Some(f) = lg.func else {
+                            continue;
+                        };
+                        lg.in_callback = true;
+                        (f, lg.user)
                     };
-                    let user = lg.user;
+                    let _cb_guard = ListenerCallbackGuard(&l);
                     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
                         func(&ev, user as *mut c_void);
                     }));
                 }
             })
-            .ok();
+            .map_err(|e| {
+                RoarError::internal(format!("failed to spawn hardware event thread: {e}"))
+            })?;
 
-        Self {
+        Ok(Self {
             queue,
             listener,
             thread_id,
-            handle: Mutex::new(handle),
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn swap_listener(&self, func: Option<RoarHardwareFn>, user: *mut c_void) -> usize {
+        let on_event_thread = self.thread_id.get() == Some(&thread::current().id());
+        let mut lg = self.listener.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_user = lg.user;
+        lg.func = func;
+        lg.user = user as usize;
+        if !on_event_thread {
+            while lg.in_callback {
+                lg = self.listener.cv.wait(lg).unwrap_or_else(|p| p.into_inner());
+            }
         }
+        prev_user
     }
 
     fn set_listener(&self, func: Option<RoarHardwareFn>, user: *mut c_void) {
-        if self.thread_id.get() == Some(&thread::current().id()) {
-            // Avoid self-deadlock if listener updates itself from the event thread.
-            if let Ok(mut lg) = self.listener.try_write() {
-                lg.func = func;
-                lg.user = user as usize;
-            }
-            return;
-        }
-        let mut lg = self.listener.write().unwrap_or_else(|p| p.into_inner());
-        lg.func = func;
-        lg.user = user as usize;
+        let _ = self.swap_listener(func, user);
     }
 
     fn emit(&self, event_type: i32, route: Route, reason: i32, job: i64, waited_ms: f64) {
@@ -352,6 +391,8 @@ impl OwnedModelInfo {
 
 /* ---- RoarEngine State Machine ---- */
 
+const ALL_FREE_BUSY_JOBS_TO_DROP: u32 = 3;
+
 struct EngineState {
     closing: bool,
     active_job: i64,
@@ -359,6 +400,8 @@ struct EngineState {
     active_route: Route,
     yield_requested: bool,
     hardware_yielded: bool,
+    in_flight_yields: u32,
+    consecutive_all_free_busy_jobs: u32,
     current_route: Route,
     was_fell_back: bool,
     npu_dropped: bool,
@@ -398,9 +441,34 @@ struct ActiveJobGuard<'a> {
 impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.engine.state.lock().unwrap_or_else(|p| p.into_inner());
+        let job = st.active_job;
+        let release_route = st.active_route;
         st.active_job = 0;
         st.active_holds_hw = false;
         st.listener_thread = None;
+        if st.yield_requested && !st.hardware_yielded && !st.closing {
+            st.hardware_yielded = true;
+            self.engine.events.emit(
+                ROAR_EVENT_YIELDED,
+                release_route,
+                ROAR_REASON_APP_REQUEST,
+                job,
+                0.0,
+            );
+        }
+        self.engine.canceller.clear(job);
+        self.engine.cv.notify_all();
+    }
+}
+
+struct YieldWaitGuard<'a> {
+    engine: &'a RoarEngine,
+}
+
+impl Drop for YieldWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.engine.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.in_flight_yields = st.in_flight_yields.saturating_sub(1);
         self.engine.cv.notify_all();
     }
 }
@@ -521,46 +589,48 @@ pub fn engine_load_with_factory_and_cooldown(
         threads.clamp(1, 8)
     };
 
-    let (current_route, loaded_model, npu_dropped) = match requested_route {
-        Route::Auto => {
-            match factory.load(Route::Npu, threads) {
-                Ok(m) => (Route::Npu, m, false),
+    let (current_route, loaded_route, loaded_model, npu_dropped, was_fell_back) =
+        match requested_route {
+            Route::Auto => match factory.load(Route::Npu, threads) {
+                Ok(m) => (Route::Npu, Route::Npu, m, false, false),
                 Err(err) => {
-                    let npu_dropped = err.detail != DetailCode::NpuBusy;
+                    let is_busy = err.detail == DetailCode::NpuBusy;
+                    let npu_dropped = !is_busy;
                     log_info(&format!(
                         "AUTO load: NPU unavailable ({:?}: {}); trying GPU/CPU",
                         err.detail, err.message
                     ));
-                    match factory.load(Route::Gpu, threads) {
-                        Ok(m) => (Route::Gpu, m, npu_dropped),
+                    let (fb_route, fb_model) = match factory.load(Route::Gpu, threads) {
+                        Ok(m) => (Route::Gpu, m),
                         Err(gpu_err) => {
                             log_info(&format!(
                                 "AUTO load: GPU unavailable ({}); trying CPU",
                                 gpu_err.message
                             ));
                             let m = factory.load(Route::Cpu, threads)?;
-                            (Route::Cpu, m, npu_dropped)
+                            (Route::Cpu, m)
                         }
-                    }
+                    };
+                    let cur = if is_busy { Route::Npu } else { fb_route };
+                    (cur, fb_route, fb_model, npu_dropped, is_busy)
                 }
+            },
+            Route::Npu => match factory.load(Route::Npu, threads) {
+                Ok(m) => (Route::Npu, Route::Npu, m, false, false),
+                Err(err) => {
+                    // On pinned NPU, NotSupported maps to HARDWARE_FAILED; Timeout stays TIMEOUT.
+                    return Err(err);
+                }
+            },
+            Route::Gpu => {
+                let m = factory.load(Route::Gpu, threads)?;
+                (Route::Gpu, Route::Gpu, m, false, false)
             }
-        }
-        Route::Npu => match factory.load(Route::Npu, threads) {
-            Ok(m) => (Route::Npu, m, false),
-            Err(err) => {
-                // On pinned NPU, NotSupported maps to HARDWARE_FAILED; Timeout stays TIMEOUT.
-                return Err(err);
+            Route::Cpu => {
+                let m = factory.load(Route::Cpu, threads)?;
+                (Route::Cpu, Route::Cpu, m, false, false)
             }
-        },
-        Route::Gpu => {
-            let m = factory.load(Route::Gpu, threads)?;
-            (Route::Gpu, m, false)
-        }
-        Route::Cpu => {
-            let m = factory.load(Route::Cpu, threads)?;
-            (Route::Cpu, m, false)
-        }
-    };
+        };
 
     let caps = loaded_model.capabilities();
     let use_vocab = !caps.is_whisper && caps.supports_vocabulary;
@@ -579,14 +649,17 @@ pub fn engine_load_with_factory_and_cooldown(
     };
 
     log_info(&format!(
-        "engine load: load_ms={:.1} requested={:?} route={:?} detail={} npu_dropped={} vocab={}",
+        "engine load: load_ms={:.1} requested={:?} route={:?} loaded={:?} detail={} npu_dropped={} vocab={}",
         elapsed_ms(t0),
         requested_route,
         current_route,
+        loaded_route,
         loaded_model.route_detail(),
         npu_dropped,
         i32::from(use_vocab)
     ));
+
+    let events = EventDispatcher::new()?;
 
     Ok(Box::new(RoarEngine {
         factory,
@@ -598,25 +671,27 @@ pub fn engine_load_with_factory_and_cooldown(
         use_vocab,
         model_info,
         model: Mutex::new(Some(LoadedModel {
-            route: current_route,
+            route: loaded_route,
             model: loaded_model,
         })),
         state: Mutex::new(EngineState {
             closing: false,
             active_job: 0,
             active_holds_hw: false,
-            active_route: current_route,
+            active_route: loaded_route,
             yield_requested: false,
             hardware_yielded: false,
+            in_flight_yields: 0,
+            consecutive_all_free_busy_jobs: 0,
             current_route,
-            was_fell_back: false,
+            was_fell_back,
             npu_dropped,
             listener_thread: None,
         }),
         cv: Condvar::new(),
         canceller: Canceller::new(),
         yield_flag: Arc::new(AtomicBool::new(false)),
-        events: EventDispatcher::new(),
+        events,
     }))
 }
 
@@ -723,11 +798,16 @@ impl RoarEngine {
                 yield_requested: Some(&self.yield_flag),
                 on_npu_waiting: Some(&mut on_waiting),
                 lease_stats: Some(&mut piece_stats),
+                per_job_rule8_handled: true,
             };
             let res = model.transcribe(samples, &mut opts);
 
             total_stats.hardware_wait_ms += piece_stats.hardware_wait_ms;
             total_stats.npu_dropped |= piece_stats.npu_dropped;
+            total_stats.saw_contention |= piece_stats.saw_contention;
+            total_stats.all_tries_free_full_wait =
+                (total_stats.all_tries_free_full_wait || piece_stats.all_tries_free_full_wait)
+                    && !total_stats.saw_contention;
 
             if self.canceller.is_cancelled(job) {
                 return (res, total_stats, hint_count);
@@ -868,6 +948,7 @@ impl RoarEngine {
         let mut last_npu_retry_at: Option<Instant> = None;
         let mut fallback_reason = ROAR_REASON_NONE;
         let mut stopped = false;
+        let mut job_counted_all_free = false;
 
         let mut model_guard = self.model.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -924,6 +1005,13 @@ impl RoarEngine {
                     }
                 };
                 if need_swap {
+                    // Re-check yield before touching hardware for model load/swap (P1-4).
+                    if let Err(st_code) = self.pause_if_yielded(job, want_route) {
+                        set_last_error("job cancelled");
+                        out.total_ms = elapsed_ms(t0);
+                        out.hardware_wait_ms = total_wait_ms;
+                        return (st_code, out);
+                    }
                     // Drop the old copy FIRST so two copies never coexist in RAM.
                     *model_guard = None;
                     if want_route == Route::Npu && npu_dropped && self.requested_route == Route::Npu
@@ -931,6 +1019,16 @@ impl RoarEngine {
                         set_last_error("NPU was dropped after a fatal error; reload the engine");
                         out.total_ms = elapsed_ms(t0);
                         return (ROAR_ERR_HARDWARE_FAILED, out);
+                    }
+                    // Mark hardware held BEFORE calling factory.load so yield_hardware never
+                    // acknowledges YIELDED while a model is actively loading onto NPU/GPU (P1-4).
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if st.yield_requested {
+                            continue;
+                        }
+                        st.active_route = want_route;
+                        st.active_holds_hw = want_route == Route::Npu || want_route == Route::Gpu;
                     }
                     match self.factory.load(want_route, self.threads) {
                         Ok(m) => {
@@ -1034,6 +1132,16 @@ impl RoarEngine {
                 let run_route_detail = lm.model.route_detail().to_string();
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.yield_requested {
+                        drop(st);
+                        if let Err(st_code) = self.pause_if_yielded(job, run_route) {
+                            set_last_error("job cancelled");
+                            out.total_ms = elapsed_ms(t0);
+                            out.hardware_wait_ms = total_wait_ms;
+                            return (st_code, out);
+                        }
+                        continue;
+                    }
                     st.active_route = run_route;
                     st.active_holds_hw = run_route != Route::Cpu;
                 }
@@ -1052,6 +1160,7 @@ impl RoarEngine {
                         if run_route == Route::Npu {
                             let emit_returned = {
                                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.consecutive_all_free_busy_jobs = 0;
                                 if st.was_fell_back {
                                     st.was_fell_back = false;
                                     true
@@ -1158,9 +1267,25 @@ impl RoarEngine {
                             continue;
                         }
 
-                        // NPU BROKEN / Timeout / NotSupported.
+                        // Rule 8 engine-level 3-job all-free busy tracker (once per public job).
+                        let mut rule8_escalated = false;
+                        if run_route == Route::Npu && err.detail == DetailCode::NpuBusy {
+                            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if stats.saw_contention {
+                                st.consecutive_all_free_busy_jobs = 0;
+                            } else if stats.all_tries_free_full_wait && !job_counted_all_free {
+                                job_counted_all_free = true;
+                                st.consecutive_all_free_busy_jobs += 1;
+                                if st.consecutive_all_free_busy_jobs >= ALL_FREE_BUSY_JOBS_TO_DROP {
+                                    rule8_escalated = true;
+                                }
+                            }
+                        }
+
+                        // NPU BROKEN / Timeout / NotSupported (or Rule 8 escalation).
                         if run_route == Route::Npu
                             && (stats.npu_dropped
+                                || rule8_escalated
                                 || matches!(
                                     err.detail,
                                     DetailCode::HardwareFailed
@@ -1405,11 +1530,10 @@ impl RoarEngine {
         st.yield_requested = true;
         self.yield_flag.store(true, Ordering::Release);
 
-        // Idle: free immediately.
+        // Idle: free immediately (emit under state lock to preserve YIELDED/RESUMED ordering).
         if st.active_job == 0 {
             st.hardware_yielded = true;
             let ev_route = st.current_route;
-            drop(st);
             self.events
                 .emit(ROAR_EVENT_YIELDED, ev_route, ROAR_REASON_APP_REQUEST, 0, 0.0);
             clear_last_error();
@@ -1421,7 +1545,6 @@ impl RoarEngine {
             st.hardware_yielded = true;
             let ev_route = st.active_route;
             let ev_job = st.active_job;
-            drop(st);
             self.events.emit(
                 ROAR_EVENT_YIELDED,
                 ev_route,
@@ -1438,7 +1561,12 @@ impl RoarEngine {
             return ROAR_ERR_TIMEOUT;
         }
 
+        st.in_flight_yields += 1;
+        drop(st);
+        let _yield_guard = YieldWaitGuard { engine: self };
+
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         while !st.hardware_yielded && !st.closing {
             let now = Instant::now();
             if now >= deadline {
@@ -1475,7 +1603,7 @@ impl RoarEngine {
         if was_requested || was_yielded {
             self.cv.notify_all();
         }
-        drop(st);
+        // Emit under state lock to preserve YIELDED/RESUMED ordering.
         if was_yielded {
             self.events.emit(
                 ROAR_EVENT_RESUMED,
@@ -1553,6 +1681,15 @@ impl RoarEngine {
         )
     }
 
+    #[cfg(feature = "jni")]
+    pub(crate) fn swap_hardware_listener(
+        &self,
+        func: Option<RoarHardwareFn>,
+        user: *mut c_void,
+    ) -> usize {
+        self.events.swap_listener(func, user)
+    }
+
     pub fn set_hardware_listener(&self, func: Option<RoarHardwareFn>, user: *mut c_void) {
         self.events.set_listener(func, user);
     }
@@ -1565,7 +1702,10 @@ impl RoarEngine {
                 self.canceller.cancel(st.active_job);
             }
             self.cv.notify_all();
-            while st.active_job != 0 {
+            let current = thread::current().id();
+            while (st.active_job != 0 || st.in_flight_yields > 0)
+                && st.listener_thread != Some(current)
+            {
                 st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
             }
         }
@@ -1801,7 +1941,7 @@ pub unsafe extern "C" fn roar_verify_model(model: *const c_char) -> i32 {
             }
             Err(err) => {
                 set_last_error(&err.message);
-                ROAR_ERR_MODEL_INVALID
+                err.status() as i32
             }
         }
     }))
@@ -1861,7 +2001,7 @@ pub unsafe extern "C" fn roar_load(
             Err(err) => {
                 log_warn(&format!("load failed: {}", err.detail.as_str()));
                 set_last_error(&err.message);
-                return ROAR_ERR_MODEL_INVALID;
+                return err.status() as i32;
             }
         };
 

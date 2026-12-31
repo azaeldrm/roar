@@ -7,6 +7,10 @@
 #ifndef ROAR_DSP_WORKERS_INC
 #define ROAR_DSP_WORKERS_INC
 
+#if defined(__hexagon__) && defined(ROAR_DSP_WORKERS_HOST_TEST)
+#error "ROAR_DSP_WORKERS_HOST_TEST must not be defined on Hexagon builds"
+#endif
+
 #define ROAR_HVX_IDLE_SETTLE_TICKS    1920u  /* 100 us at 19.2 MHz */
 #define ROAR_VTCM_ACQUIRE_TIMEOUT_US  10000u /* 10 ms fast VTCM-busy detection */
 
