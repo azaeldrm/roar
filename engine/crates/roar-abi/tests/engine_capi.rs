@@ -513,3 +513,75 @@ fn hint_language_retries_listener_stop_and_cancellation() {
         roar_unload(eng);
     }
 }
+
+#[test]
+fn multi_piece_emits_piece_info_logs_without_spoken_words() {
+    use roar::types::ROAR_LOG_INFO;
+
+    let _log_guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe extern "C" fn collect(lvl: i32, line: *const c_char, user: *mut c_void) {
+        let v = unsafe { &mut *(user as *mut Vec<(i32, String)>) };
+        v.push((lvl, unsafe { CStr::from_ptr(line).to_string_lossy().into_owned() }));
+    }
+
+    let mut logs: Vec<(i32, String)> = Vec::new();
+    let continuous = make_speech(45 * 16000);
+    unsafe {
+        roar_log_set(Some(collect), &mut logs as *mut Vec<(i32, String)> as *mut c_void);
+
+        let (eng, plans, calls) = make_fake_engine(true, true);
+        plans.lock().unwrap().push_back(Plan::ok(
+            "TOP_SECRET_PIECE_ONE",
+            Some("en"),
+            1.2,
+            10.3,
+            20.4,
+        ));
+        plans.lock().unwrap().push_back(Plan::ok(
+            "TOP_SECRET_PIECE_TWO",
+            Some("en"),
+            2.1,
+            15.5,
+            25.6,
+        ));
+
+        let mut tp = RoarTranscribeParams::default();
+        roar_transcribe_params_init(&mut tp, size_of::<RoarTranscribeParams>());
+        tp.samples = continuous.as_ptr();
+        tp.sample_count = continuous.len();
+        let mut res = RoarResult::default();
+        roar_result_init(&mut res, size_of::<RoarResult>());
+        assert_eq!(roar_transcribe(eng, &tp, &mut res), ROAR_OK);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        roar_result_free(&mut res);
+        roar_unload(eng);
+
+        // Also confirm roar_core::log forwards through the C log sink wired by roar_log_set.
+        roar_core::log::warn("vulkan_device_lost -> cpu_fallback: model=whisper reason=fence_timeout");
+
+        roar_log_set(None, ptr::null_mut());
+    }
+
+    assert!(logs.iter().any(|(lvl, msg)| {
+        *lvl == ROAR_LOG_INFO
+            && msg.starts_with("piece=1/2 route=")
+            && msg.contains("mel_ms=1.2")
+            && msg.contains("enc_ms=10.3")
+            && msg.contains("dec_ms=20.4")
+    }));
+    assert!(logs.iter().any(|(lvl, msg)| {
+        *lvl == ROAR_LOG_INFO
+            && msg.starts_with("piece=2/2 route=")
+            && msg.contains("mel_ms=2.1")
+            && msg.contains("enc_ms=15.5")
+            && msg.contains("dec_ms=25.6")
+    }));
+    assert!(logs.iter().any(|(lvl, msg)| {
+        *lvl == roar::types::ROAR_LOG_WARN
+            && msg.contains("vulkan_device_lost -> cpu_fallback: model=whisper reason=fence_timeout")
+    }));
+    for (_, msg) in &logs {
+        assert!(!msg.contains("TOP_SECRET_PIECE_ONE"));
+        assert!(!msg.contains("TOP_SECRET_PIECE_TWO"));
+    }
+}

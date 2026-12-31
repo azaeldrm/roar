@@ -1235,6 +1235,19 @@ impl RoarEngine {
                         enc_ms += piece_out.timings.encode_ms;
                         dec_ms += piece_out.timings.decode_ms;
 
+                        if !is_single {
+                            log_info(&format!(
+                                "piece={}/{} route={:?} detail={} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1}",
+                                piece_idx + 1,
+                                total_pieces,
+                                run_route,
+                                last_route_detail,
+                                piece_out.timings.mel_ms,
+                                piece_out.timings.encode_ms,
+                                piece_out.timings.decode_ms
+                            ));
+                        }
+
                         if let Some(ref l) = piece_out.language
                             && !l.is_empty()
                             && first_lang.is_empty()

@@ -85,6 +85,16 @@ impl<'a> CancelCheck<'a> {
             None => false,
         }
     }
+
+    #[inline]
+    pub fn canceller_ptr(&self) -> Option<*const Canceller> {
+        self.canceller.map(|c| c as *const Canceller)
+    }
+
+    #[inline]
+    pub fn job(&self) -> i64 {
+        self.job
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,7 @@ pub fn log_warn(msg: &str) {
 
 /// Atomically swaps the global log listener, returning the previous `user` token.
 pub(crate) fn swap_log_listener(func: Option<RoarLogFn>, user: *mut c_void) -> usize {
+    roar_core::log::register_sink(log_line);
     let st = log_state();
     let mut guard = st.inner.lock().unwrap_or_else(|p| p.into_inner());
     let prev_user = guard.user;

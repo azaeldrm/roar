@@ -24,7 +24,7 @@ use roar_cpu::whisper::weights::{
 };
 use roar_cpu::whisper::WhisperModel;
 
-use crate::vk::{VkContext, VkTier};
+use crate::vk::{VkContext, VkTier, VK_QUIESCE_WAIT};
 use crate::VulkanConfig;
 
 use decoder::GpuWhisperDecoderState;
@@ -155,17 +155,31 @@ impl WhisperVulkanModel {
     fn activate_cpu_fallback(&mut self) -> RoarResult<&mut WhisperModel> {
         if self.cpu_fallback.is_none() {
             self.hybrid_cpu_dec = None;
+            let mut reason = "device_lost";
             if let Some(ctx) = self.ctx.take() {
-                if let Some(ds) = self.dec_state.take() {
-                    ds.free(&ctx);
+                let quiesced = ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT);
+                reason = ctx.fallback_reason(quiesced);
+                if quiesced {
+                    if let Some(ds) = self.dec_state.take() {
+                        ds.free(&ctx);
+                    }
+                    if let Some(es) = self.enc_state.take() {
+                        es.free(&ctx);
+                    }
+                    if let Some(w) = self.gpu_weights.take() {
+                        w.free(&ctx);
+                    }
+                } else {
+                    // Abandon handles without freeing while GPU work may still be in flight.
+                    let _ = self.dec_state.take();
+                    let _ = self.enc_state.take();
+                    let _ = self.gpu_weights.take();
                 }
-                if let Some(es) = self.enc_state.take() {
-                    es.free(&ctx);
-                }
-                if let Some(w) = self.gpu_weights.take() {
-                    w.free(&ctx);
-                }
+                drop(ctx);
             }
+            roar_core::log::warn(&format!(
+                "vulkan_device_lost -> cpu_fallback: model=whisper reason={reason}"
+            ));
             let gguf = self.gguf.take().ok_or_else(|| {
                 RoarError::backend("VK_ERROR_DEVICE_LOST and no GGUF for CPU fallback")
             })?;
@@ -353,10 +367,19 @@ impl WhisperVulkanModel {
                 obs.observe("mel", &[n_mels, frames_per_chunk], &self.chunk_mel);
             }
 
+            let record_logits = is_first_chunk && opts.observer.is_some();
+            let mut accepted_ids: Vec<i32> = Vec::new();
+            let mut accepted_text_ids: Vec<i32> = Vec::new();
+            let mut accepted_hit_eos = false;
+            let mut accepted_logits_dump: Vec<Vec<f32>> = Vec::new();
+            let mut no_speech_fired = false;
+
+            let cancel = opts.cancel;
             let ctx = self.ctx.as_mut().expect("vk ctx alive");
             let gw = self.gpu_weights.as_ref().expect("gpu weights alive");
             let es = self.enc_state.as_mut().expect("enc state alive");
 
+            ctx.with_cancel(cancel, |ctx| -> RoarResult<()> {
             let t_enc0 = Instant::now();
             let enc_obs = if is_first_chunk {
                 opts.observer.as_deref_mut()
@@ -462,21 +485,15 @@ impl WhisperVulkanModel {
             let prompt_no_prev = &prompt_ids[sot_index..];
 
             let tiers = build_fallback_tiers(&self.fallback_cfg, !active_prev.is_empty());
-            let record_logits = is_first_chunk && opts.observer.is_some();
 
-            let mut accepted_ids: Vec<i32> = Vec::new();
-            let mut accepted_text_ids: Vec<i32> = Vec::new();
             let mut accepted_comp_ratio = f32::INFINITY;
             let mut accepted_avg_lp = f32::NEG_INFINITY;
             let mut accepted_comp_ok = false;
-            let mut accepted_hit_eos = false;
             let mut have_accepted = false;
-            let mut accepted_logits_dump: Vec<Vec<f32>> = Vec::new();
 
             let mut captured_no_speech_prob = 0.0f32;
             let mut no_speech_captured = false;
             let mut no_speech_from_drop_prev = false;
-            let mut no_speech_fired = false;
 
             for (ti, tier) in tiers.iter().enumerate() {
                 if opts.cancel.is_cancelled() {
@@ -761,6 +778,8 @@ impl WhisperVulkanModel {
             }
 
             decode_ms += t_dec0.elapsed().as_secs_f64() * 1000.0;
+            Ok(())
+            })?;
 
             if record_logits
                 && let Some(obs) = opts.observer.as_deref_mut()
@@ -813,17 +832,24 @@ impl WhisperVulkanModel {
 impl Drop for WhisperVulkanModel {
     fn drop(&mut self) {
         if let Some(mut ctx) = self.ctx.take() {
-            ctx.wait_idle();
-            if let Some(ds) = self.dec_state.take() {
-                ds.free(&ctx);
+            if ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT) {
+                ctx.wait_idle();
+                if let Some(ds) = self.dec_state.take() {
+                    ds.free(&ctx);
+                }
+                if let Some(es) = self.enc_state.take() {
+                    es.free(&ctx);
+                }
+                if let Some(w) = self.gpu_weights.take() {
+                    w.free(&ctx);
+                }
+                ctx.recycle();
+            } else {
+                let _ = self.dec_state.take();
+                let _ = self.enc_state.take();
+                let _ = self.gpu_weights.take();
+                drop(ctx);
             }
-            if let Some(es) = self.enc_state.take() {
-                es.free(&ctx);
-            }
-            if let Some(w) = self.gpu_weights.take() {
-                w.free(&ctx);
-            }
-            ctx.recycle();
         }
     }
 }
@@ -869,6 +895,9 @@ impl SpeechModel for WhisperVulkanModel {
         match self.transcribe_vk(samples, opts) {
             Ok(out) => Ok(out),
             Err(e) => {
+                if e.detail == DetailCode::Cancelled {
+                    return Err(e);
+                }
                 if self.ctx.as_ref().is_some_and(VkContext::is_device_lost) {
                     let cpu = self.activate_cpu_fallback()?;
                     cpu.transcribe(samples, opts)

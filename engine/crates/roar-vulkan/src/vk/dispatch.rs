@@ -1,28 +1,123 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use roar_core::{RoarError, RoarResult};
 
 use super::ffi::{
     VkBuffer, VkCommandBufferBeginInfo, VkDescriptorBufferInfo, VkDescriptorSet,
-    VkDescriptorSetAllocateInfo, VkMemoryBarrier, VkPipeline, VkSubmitInfo,
+    VkDescriptorSetAllocateInfo, VkMemoryBarrier, VkPipeline, VkResult, VkSubmitInfo,
     VkWriteDescriptorSet, VK_ACCESS_HOST_READ_BIT, VK_ACCESS_HOST_WRITE_BIT,
     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_ERROR_DEVICE_LOST, VK_NULL_HANDLE,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, VK_SUCCESS,
-    VK_WHOLE_SIZE,
+    VK_TIMEOUT, VK_WHOLE_SIZE,
 };
-use super::{VkContext, CMD_BUF_RING, MAX_DESC_BINDINGS};
+use super::{VkContext, CMD_BUF_RING, MAX_DESC_BINDINGS, VK_FENCE_POLL_SLICE};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wait_fence_loop(
+    op: &str,
+    timeout: Duration,
+    poll_slice: Duration,
+    submission_in_flight: &AtomicBool,
+    timed_out: &AtomicBool,
+    device_lost: &AtomicBool,
+    mut wait_slice: impl FnMut(Duration) -> VkResult,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> RoarResult<()> {
+    let start = Instant::now();
+    let slice_cap = if poll_slice.is_zero() {
+        VK_FENCE_POLL_SLICE
+    } else {
+        poll_slice
+    };
+
+    loop {
+        if is_cancelled() {
+            device_lost.store(true, Ordering::Release);
+            // Leave submission_in_flight = true for strict zero-UAF.
+            return Err(RoarError::cancelled());
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            timed_out.store(true, Ordering::Release);
+            device_lost.store(true, Ordering::Release);
+            // Leave submission_in_flight = true for strict zero-UAF.
+            return Err(RoarError::timeout(format!(
+                "vulkan: {op} timed out after {} ms",
+                timeout.as_millis()
+            )));
+        }
+
+        let remaining = timeout - elapsed;
+        let slice = remaining.min(slice_cap);
+        match wait_slice(slice) {
+            VK_SUCCESS => {
+                submission_in_flight.store(false, Ordering::Release);
+                return Ok(());
+            }
+            VK_TIMEOUT => continue,
+            VK_ERROR_DEVICE_LOST => {
+                submission_in_flight.store(false, Ordering::Release);
+                device_lost.store(true, Ordering::Release);
+                return Err(RoarError::backend(format!(
+                    "vulkan: device lost during {op}"
+                )));
+            }
+            other => {
+                device_lost.store(true, Ordering::Release);
+                // Conservative zero-UAF: leave submission_in_flight = true.
+                return Err(RoarError::backend(format!("{op} failed: {other}")));
+            }
+        }
+    }
+}
 
 impl VkContext {
+    pub(crate) fn wait_for_fence_sliced(&mut self, op: &str) -> RoarResult<()> {
+        let device = self.device;
+        let fence = self.fence;
+        let wait_fn = self.fns.wait_for_fences;
+        let cancel_ptr = self.active_cancel_ptr.load(Ordering::Acquire);
+        let cancel_job = self.active_cancel_job.load(Ordering::Acquire);
+        wait_fence_loop(
+            op,
+            self.fence_timeout,
+            VK_FENCE_POLL_SLICE,
+            &self.submission_in_flight,
+            &self.timed_out,
+            &self.device_lost,
+            |slice| {
+                let slice_ns = slice.as_nanos().min(u64::MAX as u128) as u64;
+                unsafe { wait_fn(device, 1, &fence, 1, slice_ns) }
+            },
+            || {
+                if cancel_ptr.is_null() {
+                    false
+                } else {
+                    // SAFETY: `active_cancel_ptr` is scoped to `with_cancel`.
+                    unsafe { (*cancel_ptr).is_cancelled(cancel_job) }
+                }
+            },
+        )
+    }
+
     /// Start a new command batch. Resets the transient descriptor pool (safe because the
     /// previous batch has finished before `begin_batch()` is called).
     pub fn begin_batch(&mut self) -> RoarResult<()> {
         self.check_not_lost()?;
+        if self.is_submission_in_flight() {
+            return Err(RoarError::backend(
+                "vulkan: previous submission still in flight",
+            ));
+        }
         if self.batch_open {
             return Ok(());
         }
@@ -144,6 +239,11 @@ impl VkContext {
     /// each queue submission well under mobile GPU watchdog limits.
     pub fn split_submit(&mut self) -> RoarResult<()> {
         self.check_not_lost()?;
+        if self.is_submission_in_flight() {
+            return Err(RoarError::backend(
+                "vulkan: previous submission still in flight",
+            ));
+        }
         if !self.batch_open {
             return Ok(());
         }
@@ -167,15 +267,16 @@ impl VkContext {
             signal_semaphore_count: 0,
             p_signal_semaphores: std::ptr::null(),
         };
+        self.submission_in_flight.store(true, Ordering::Release);
         let rc2 = unsafe { (self.fns.queue_submit)(self.queue, 1, &si, self.fence) };
         if rc2 != VK_SUCCESS {
+            self.submission_in_flight.store(false, Ordering::Release);
             self.batch_open = false;
             return self.check_vk_rc("vkQueueSubmit(split)", rc2);
         }
-        let wrc = unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
-        if wrc != VK_SUCCESS {
+        if let Err(err) = self.wait_for_fence_sliced("vkWaitForFences(split)") {
             self.batch_open = false;
-            return self.check_vk_rc("vkWaitForFences(split)", wrc);
+            return Err(err);
         }
 
         // All prior CBs on the queue have completed; safely advance CB index and reset next CB.
@@ -337,6 +438,12 @@ impl VkContext {
         if !self.batch_open {
             return Ok(());
         }
+        if self.is_submission_in_flight() {
+            self.batch_open = false;
+            return Err(RoarError::backend(
+                "vulkan: previous submission still in flight",
+            ));
+        }
         let cb = self.active_cb();
         let barrier = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -380,11 +487,14 @@ impl VkContext {
             signal_semaphore_count: 0,
             p_signal_semaphores: std::ptr::null(),
         };
+        self.submission_in_flight.store(true, Ordering::Release);
         let rc2 = unsafe { (self.fns.queue_submit)(self.queue, 1, &si, self.fence) };
-        self.check_vk_rc("vkQueueSubmit", rc2)?;
+        if rc2 != VK_SUCCESS {
+            self.submission_in_flight.store(false, Ordering::Release);
+            return self.check_vk_rc("vkQueueSubmit", rc2);
+        }
 
-        let wrc = unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
-        self.check_vk_rc("vkWaitForFences", wrc)?;
+        self.wait_for_fence_sliced("vkWaitForFences")?;
 
         self.pending_macs = 0;
         self.last_pipeline = VK_NULL_HANDLE;

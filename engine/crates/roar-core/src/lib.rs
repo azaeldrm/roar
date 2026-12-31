@@ -4,6 +4,7 @@ pub mod cancel;
 pub mod catalog;
 pub mod error;
 pub mod gguf;
+pub mod log;
 pub mod raw_thread;
 pub mod text;
 

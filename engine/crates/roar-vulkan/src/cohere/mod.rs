@@ -17,7 +17,7 @@ use roar_cpu::cohere::weights::{read_hparams, subsample_length, CohereWeights as
 use roar_cpu::cohere::{is_cjk_dominant, strip_unicode_space, CohereV2Model};
 use roar_cpu::pool::CpuPool;
 
-use crate::vk::{VkContext, VkTier};
+use crate::vk::{VkContext, VkTier, VK_QUIESCE_WAIT};
 use crate::VulkanConfig;
 
 use decoder::{decode_gpu, GpuDecoderState};
@@ -223,17 +223,31 @@ impl CohereVulkanModel {
         if self.cpu_fallback.is_none() {
             // Release GPU resources before bringing up CPU model.
             self.hybrid_cpu_dec = None;
+            let mut reason = "device_lost";
             if let Some(ctx) = self.ctx.take() {
-                if let Some(ds) = self.dec_state.take() {
-                    ds.free(&ctx);
+                let quiesced = ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT);
+                reason = ctx.fallback_reason(quiesced);
+                if quiesced {
+                    if let Some(ds) = self.dec_state.take() {
+                        ds.free(&ctx);
+                    }
+                    if let Some(es) = self.enc_state.take() {
+                        es.free(&ctx);
+                    }
+                    if let Some(w) = self.gpu_weights.take() {
+                        w.free(&ctx);
+                    }
+                } else {
+                    // Abandon handles without freeing while GPU work may still be in flight.
+                    let _ = self.dec_state.take();
+                    let _ = self.enc_state.take();
+                    let _ = self.gpu_weights.take();
                 }
-                if let Some(es) = self.enc_state.take() {
-                    es.free(&ctx);
-                }
-                if let Some(w) = self.gpu_weights.take() {
-                    w.free(&ctx);
-                }
+                drop(ctx);
             }
+            roar_core::log::warn(&format!(
+                "vulkan_device_lost -> cpu_fallback: model=cohere_v2 reason={reason}"
+            ));
             let gguf = self
                 .gguf
                 .take()
@@ -362,77 +376,81 @@ impl CohereVulkanModel {
                 obs.observe("mel", &[self.hp.n_mels, n_mel_valid], &valid_mel);
             }
 
+            let cancel = opts.cancel;
             let ctx = self.ctx.as_mut().expect("vk ctx alive");
             let gw = self.gpu_weights.as_ref().expect("gpu weights alive");
             let es = self.enc_state.as_mut().expect("enc state alive");
 
-            let t_enc0 = Instant::now();
-            let enc_res = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
-                run_encoder_gpu(
-                    ctx,
-                    &self.hp,
-                    gw,
-                    &self.mel_buf.data,
-                    self.mel_buf.n_frames,
-                    n_mel_valid,
-                    es,
-                    Some(&mut hc.enc_buf),
-                    opts.cancel,
-                    opts.observer.as_deref_mut(),
-                )
-            } else {
-                run_encoder_gpu(
-                    ctx,
-                    &self.hp,
-                    gw,
-                    &self.mel_buf.data,
-                    self.mel_buf.n_frames,
-                    n_mel_valid,
-                    es,
-                    None,
-                    opts.cancel,
-                    opts.observer.as_deref_mut(),
-                )
-            };
-            timings.encode_ms += t_enc0.elapsed().as_secs_f64() * 1000.0;
-            let t_valid = enc_res?;
+            let dr = ctx.with_cancel(cancel, |ctx| -> RoarResult<_> {
+                let t_enc0 = Instant::now();
+                let enc_res = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
+                    run_encoder_gpu(
+                        ctx,
+                        &self.hp,
+                        gw,
+                        &self.mel_buf.data,
+                        self.mel_buf.n_frames,
+                        n_mel_valid,
+                        es,
+                        Some(&mut hc.enc_buf),
+                        opts.cancel,
+                        opts.observer.as_deref_mut(),
+                    )
+                } else {
+                    run_encoder_gpu(
+                        ctx,
+                        &self.hp,
+                        gw,
+                        &self.mel_buf.data,
+                        self.mel_buf.n_frames,
+                        n_mel_valid,
+                        es,
+                        None,
+                        opts.cancel,
+                        opts.observer.as_deref_mut(),
+                    )
+                };
+                timings.encode_ms += t_enc0.elapsed().as_secs_f64() * 1000.0;
+                let t_valid = enc_res?;
 
-            if opts.cancel.is_cancelled() {
-                return Err(RoarError::cancelled());
-            }
+                if opts.cancel.is_cancelled() {
+                    return Err(RoarError::cancelled());
+                }
 
-            let t_dec0 = Instant::now();
-            let dr = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
-                let gguf = self.gguf.as_ref().expect("gguf alive for hybrid cpu dec");
-                cpu_decode(
-                    gguf,
-                    &hc.pool,
-                    &self.hp,
-                    &hc.weights,
-                    &hc.enc_buf,
-                    t_valid,
-                    &prompt,
-                    boost.as_ref(),
-                    &mut hc.state,
-                    opts.cancel,
-                    opts.observer.as_deref_mut(),
-                )?
-            } else {
-                let ds = self.dec_state.as_mut().expect("gpu dec state alive");
-                decode_gpu(
-                    ctx,
-                    &self.hp,
-                    gw,
-                    es.enc_out_buf(),
-                    t_valid,
-                    &prompt,
-                    boost.as_ref(),
-                    ds,
-                    opts.cancel,
-                    opts.observer.as_deref_mut(),
-                )?
-            };
-            timings.decode_ms += t_dec0.elapsed().as_secs_f64() * 1000.0;
+                let t_dec0 = Instant::now();
+                let dr = if let Some(hc) = self.hybrid_cpu_dec.as_mut() {
+                    let gguf = self.gguf.as_ref().expect("gguf alive for hybrid cpu dec");
+                    cpu_decode(
+                        gguf,
+                        &hc.pool,
+                        &self.hp,
+                        &hc.weights,
+                        &hc.enc_buf,
+                        t_valid,
+                        &prompt,
+                        boost.as_ref(),
+                        &mut hc.state,
+                        opts.cancel,
+                        opts.observer.as_deref_mut(),
+                    )?
+                } else {
+                    let ds = self.dec_state.as_mut().expect("gpu dec state alive");
+                    decode_gpu(
+                        ctx,
+                        &self.hp,
+                        gw,
+                        es.enc_out_buf(),
+                        t_valid,
+                        &prompt,
+                        boost.as_ref(),
+                        ds,
+                        opts.cancel,
+                        opts.observer.as_deref_mut(),
+                    )?
+                };
+                timings.decode_ms += t_dec0.elapsed().as_secs_f64() * 1000.0;
+                Ok(dr)
+            })?;
 
             if dr.truncated {
                 any_truncated = true;
@@ -486,17 +504,24 @@ impl CohereVulkanModel {
 impl Drop for CohereVulkanModel {
     fn drop(&mut self) {
         if let Some(mut ctx) = self.ctx.take() {
-            ctx.wait_idle();
-            if let Some(ds) = self.dec_state.take() {
-                ds.free(&ctx);
+            if ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT) {
+                ctx.wait_idle();
+                if let Some(ds) = self.dec_state.take() {
+                    ds.free(&ctx);
+                }
+                if let Some(es) = self.enc_state.take() {
+                    es.free(&ctx);
+                }
+                if let Some(w) = self.gpu_weights.take() {
+                    w.free(&ctx);
+                }
+                ctx.recycle();
+            } else {
+                let _ = self.dec_state.take();
+                let _ = self.enc_state.take();
+                let _ = self.gpu_weights.take();
+                drop(ctx);
             }
-            if let Some(es) = self.enc_state.take() {
-                es.free(&ctx);
-            }
-            if let Some(w) = self.gpu_weights.take() {
-                w.free(&ctx);
-            }
-            ctx.recycle();
         }
     }
 }
@@ -542,6 +567,9 @@ impl SpeechModel for CohereVulkanModel {
         match self.transcribe_vk(samples, opts) {
             Ok(out) => Ok(out),
             Err(e) => {
+                if e.detail == DetailCode::Cancelled {
+                    return Err(e);
+                }
                 if self.ctx.as_ref().is_some_and(VkContext::is_device_lost) {
                     let cpu = self.activate_cpu_fallback()?;
                     cpu.transcribe(samples, opts)

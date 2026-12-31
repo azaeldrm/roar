@@ -10,10 +10,12 @@ pub mod sync;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use roar_core::{RoarError, RoarResult};
+use roar_core::cancel::CancelCheck;
+use roar_core::{Canceller, RoarError, RoarResult};
 
 use self::buffer::{alloc_buffer_raw, free_buffer, BufKind, VkBuf};
 use self::cache::{cache_path, create_pipeline_cache, load_cache_bytes, persist_pipeline_cache};
@@ -494,6 +496,96 @@ impl Default for Pipelines {
 pub const MAX_DESC_BINDINGS: usize = 8;
 pub const CMD_BUF_RING: usize = 16;
 
+pub const VK_FENCE_TIMEOUT_MS_DEFAULT: u64 = 30_000;
+pub const VK_FENCE_POLL_SLICE: Duration = Duration::from_millis(25);
+pub const VK_QUIESCE_WAIT: Duration = Duration::from_millis(250);
+
+/// Selects the max MACs per queue submission before issuing a watchdog-safe `split_submit`.
+/// Only discrete desktop GPUs get 250 GMACs; all integrated/mobile GPUs (including Qualcomm
+/// Adreno `Dp4aVk13`, Mali, and `BaselineVk11`) default to 60 GMACs.
+pub fn select_max_submit_macs(device_type: u32, env_override: Option<&str>) -> u64 {
+    let default_max_macs = if device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+        VK_MAX_SUBMIT_MACS_DEFAULT
+    } else {
+        VK_MAX_SUBMIT_MACS_MOBILE_DEFAULT
+    };
+    env_override
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_max_macs)
+}
+
+/// Selects the wall-clock fence wait timeout (`ROAR_VK_FENCE_TIMEOUT_MS` positive ms override).
+pub fn select_fence_timeout(env_override: Option<&str>) -> Duration {
+    let ms = env_override
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(VK_FENCE_TIMEOUT_MS_DEFAULT);
+    Duration::from_millis(ms)
+}
+
+/// Bounded wait loop for an abandoned in-flight submission.
+/// Returns `true` only when GPU work is known to have finished (`!submission_in_flight`,
+/// `VK_SUCCESS`, or `VK_ERROR_DEVICE_LOST`). Otherwise marks `abandoned = true` and returns `false`.
+pub(crate) fn quiesce_in_flight_loop(
+    wait: Duration,
+    submission_in_flight: &AtomicBool,
+    abandoned: &AtomicBool,
+    mut wait_slice: impl FnMut(Duration) -> VkResult,
+) -> bool {
+    if !submission_in_flight.load(Ordering::Acquire) {
+        return true;
+    }
+    if abandoned.load(Ordering::Acquire) {
+        return false;
+    }
+    let start = Instant::now();
+    loop {
+        let remaining = wait.saturating_sub(start.elapsed());
+        match wait_slice(remaining) {
+            VK_SUCCESS | VK_ERROR_DEVICE_LOST => {
+                submission_in_flight.store(false, Ordering::Release);
+                return true;
+            }
+            VK_TIMEOUT => {
+                if start.elapsed() >= wait {
+                    abandoned.store(true, Ordering::Release);
+                    return false;
+                }
+            }
+            _ => {
+                abandoned.store(true, Ordering::Release);
+                return false;
+            }
+        }
+    }
+}
+
+pub(crate) fn fallback_reason(quiesced: bool, timed_out: bool) -> &'static str {
+    if !quiesced {
+        "abandoned_in_flight"
+    } else if timed_out {
+        "fence_timeout"
+    } else {
+        "device_lost"
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn quiesce_and_teardown(
+    quiesced: bool,
+    free_buffers: impl FnOnce(),
+    recycle: impl FnOnce(),
+) -> bool {
+    if quiesced {
+        free_buffers();
+        recycle();
+        true
+    } else {
+        false
+    }
+}
+
 /// Single-slot idle pool that drops displaced or mismatched entries outside the mutex lock.
 struct IdleSlot<T> {
     slot: Mutex<Option<T>>,
@@ -575,6 +667,12 @@ pub struct VkContext {
     pub tier: VkTier,
 
     pub device_lost: AtomicBool,
+    pub submission_in_flight: AtomicBool,
+    pub timed_out: AtomicBool,
+    pub abandoned: AtomicBool,
+    pub fence_timeout: Duration,
+    active_cancel_ptr: AtomicPtr<Canceller>,
+    active_cancel_job: AtomicI64,
     pub max_submit_macs: u64,
     pub pending_macs: u64,
 
@@ -1238,18 +1336,13 @@ impl VkContext {
             env_tier.as_deref(),
         );
 
-        let default_max_macs = if tier == VkTier::Dp4aVk13
-            || chosen_props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-        {
-            VK_MAX_SUBMIT_MACS_DEFAULT
-        } else {
-            VK_MAX_SUBMIT_MACS_MOBILE_BASELINE
-        };
-        let max_submit_macs = std::env::var("ROAR_VK_MAX_SUBMIT_MACS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(default_max_macs);
+        let max_submit_macs = select_max_submit_macs(
+            chosen_props.device_type,
+            std::env::var("ROAR_VK_MAX_SUBMIT_MACS").ok().as_deref(),
+        );
+        let fence_timeout = select_fence_timeout(
+            std::env::var("ROAR_VK_FENCE_TIMEOUT_MS").ok().as_deref(),
+        );
 
         let env_flag = |key: &str| -> bool {
             std::env::var(key)
@@ -1411,6 +1504,12 @@ impl VkContext {
             has_dp4a,
             tier,
             device_lost: AtomicBool::new(false),
+            submission_in_flight: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            fence_timeout,
+            active_cancel_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            active_cancel_job: AtomicI64::new(0),
             max_submit_macs,
             pending_macs: 0,
             pipeline_cache,
@@ -1438,6 +1537,8 @@ impl VkContext {
     pub fn acquire(pipeline_cache_dir: Option<PathBuf>, low_priority: bool) -> RoarResult<Self> {
         if let Some(ctx) = vk_context_pool().take_matching(|ctx| {
             !ctx.is_device_lost()
+                && !ctx.is_submission_in_flight()
+                && !ctx.is_abandoned()
                 && ctx.low_priority == low_priority
                 && ctx.pipeline_cache_dir == pipeline_cache_dir
         }) {
@@ -1460,10 +1561,14 @@ impl VkContext {
     }
 
     /// Resets transient pools/command buffers and parks this context in the idle pool.
-    /// Evicts (drops) the context if device is lost or any reset call fails.
+    /// Evicts (drops) the context if device is lost, submission is still in flight, abandoned,
+    /// or any reset call fails.
     pub fn recycle(self) {
+        if self.is_device_lost() || self.is_submission_in_flight() || self.is_abandoned() {
+            return;
+        }
         vk_context_pool().put_if_ready(self, |ctx| {
-            if ctx.is_device_lost() {
+            if ctx.is_device_lost() || ctx.is_submission_in_flight() || ctx.is_abandoned() {
                 return false;
             }
             let rc = unsafe { (ctx.fns.device_wait_idle)(ctx.device) };
@@ -1514,6 +1619,80 @@ impl VkContext {
     }
 
     #[inline]
+    pub fn is_submission_in_flight(&self) -> bool {
+        self.submission_in_flight.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn fallback_reason(&self, quiesced: bool) -> &'static str {
+        fallback_reason(quiesced, self.is_timed_out())
+    }
+
+    /// Scopes an active `CancelCheck` to this context for sliced fence waits.
+    /// An RAII guard unconditionally restores the previous cancel pointer on return or unwind.
+    pub fn with_cancel<R>(&mut self, cancel: CancelCheck<'_>, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct RestoreCancel {
+            ptr_slot: *const AtomicPtr<Canceller>,
+            job_slot: *const AtomicI64,
+            prev_ptr: *mut Canceller,
+            prev_job: i64,
+        }
+        impl Drop for RestoreCancel {
+            fn drop(&mut self) {
+                // Clear/restore pointer before job id so readers never observe a mismatched pair.
+                unsafe {
+                    (*self.ptr_slot).store(self.prev_ptr, Ordering::Release);
+                    (*self.job_slot).store(self.prev_job, Ordering::Release);
+                }
+            }
+        }
+        let prev_job = self
+            .active_cancel_job
+            .swap(cancel.job(), Ordering::AcqRel);
+        let prev_ptr = self.active_cancel_ptr.swap(
+            cancel
+                .canceller_ptr()
+                .map_or(std::ptr::null_mut(), |p| p.cast_mut()),
+            Ordering::AcqRel,
+        );
+        let _guard = RestoreCancel {
+            ptr_slot: &self.active_cancel_ptr,
+            job_slot: &self.active_cancel_job,
+            prev_ptr,
+            prev_job,
+        };
+        f(self)
+    }
+
+    /// Bounded wait for an abandoned in-flight submission to finish.
+    /// Returns `true` when safe to destroy/free GPU resources, or `false` if GPU work may
+    /// still be executing (sets `abandoned = true` so subsequent `Drop` skips waiting again).
+    pub fn try_quiesce_in_flight(&self, wait: Duration) -> bool {
+        let device = self.device;
+        let fence = self.fence;
+        let wait_fn = self.fns.wait_for_fences;
+        quiesce_in_flight_loop(
+            wait,
+            &self.submission_in_flight,
+            &self.abandoned,
+            |slice| {
+                let ns = slice.as_nanos().min(u64::MAX as u128) as u64;
+                unsafe { wait_fn(device, 1, &fence, 1, ns) }
+            },
+        )
+    }
+
+    #[inline]
     pub fn latch_device_lost(&self) {
         self.device_lost.store(true, Ordering::Release);
     }
@@ -1547,6 +1726,12 @@ impl VkContext {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
+        if !self.try_quiesce_in_flight(VK_QUIESCE_WAIT) {
+            // An abandoned GPU submission is still executing after timeout/cancel.
+            // Skip freeing dummy_buf, persisting cache, destroying handles, and dlclose
+            // rather than risking a GPU use-after-free.
+            return;
+        }
         if !self.is_device_lost() {
             unsafe {
                 let _ = (self.fns.device_wait_idle)(self.device);
@@ -1935,5 +2120,277 @@ mod tests {
 
         assert!(slot.take_matching(|e| e.low_priority).is_none());
         assert!(saw_unlocked_take.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn select_max_submit_macs_rules() {
+        // Discrete desktop GPUs keep 250 GMACs.
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, None),
+            250_000_000_000
+        );
+        // All non-discrete/mobile GPUs default to 60 GMACs (regardless of Dp4aVk13 tier).
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, None),
+            60_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU, None),
+            60_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_CPU, None),
+            60_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_OTHER, None),
+            60_000_000_000
+        );
+        // Valid positive override applies to both discrete and mobile.
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, Some("42000")),
+            42_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, Some(" 90000 ")),
+            90_000
+        );
+        // Invalid / zero / negative overrides fall back to device-type default.
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, Some("0")),
+            60_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, Some("-1")),
+            60_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, Some("nope")),
+            250_000_000_000
+        );
+        assert_eq!(
+            select_max_submit_macs(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, Some("")),
+            250_000_000_000
+        );
+    }
+
+    #[test]
+    fn select_fence_timeout_rules() {
+        assert_eq!(select_fence_timeout(None), Duration::from_millis(30_000));
+        assert_eq!(
+            select_fence_timeout(Some("1234")),
+            Duration::from_millis(1234)
+        );
+        assert_eq!(
+            select_fence_timeout(Some(" 500 ")),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            select_fence_timeout(Some("0")),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            select_fence_timeout(Some("-5")),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            select_fence_timeout(Some("bad")),
+            Duration::from_millis(30_000)
+        );
+    }
+
+    #[test]
+    fn sliced_fence_wait_state_machine() {
+        use roar_core::DetailCode;
+
+        // 1. Completes after several VK_TIMEOUT slices -> clears submission_in_flight, returns Ok.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let mut calls = 0u32;
+        let res = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |slice| {
+                assert!(slice <= Duration::from_millis(25));
+                calls += 1;
+                if calls < 4 { VK_TIMEOUT } else { VK_SUCCESS }
+            },
+            || false,
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, 4);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!timed_out.load(Ordering::Acquire));
+        assert!(!lost.load(Ordering::Acquire));
+
+        // 2. Times out after deadline -> latches device_lost + timed_out, leaves submission_in_flight = true.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let err = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |slice| {
+                std::thread::sleep(slice.min(Duration::from_millis(5)));
+                VK_TIMEOUT
+            },
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.detail, DetailCode::Timeout);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(timed_out.load(Ordering::Acquire));
+        assert!(lost.load(Ordering::Acquire));
+
+        // 3. Cancelled mid-wait -> latches device_lost, leaves submission_in_flight = true, returns Cancelled.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let mut polls = 0u32;
+        let err = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |_| VK_TIMEOUT,
+            || {
+                polls += 1;
+                polls >= 3
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.detail, DetailCode::Cancelled);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(!timed_out.load(Ordering::Acquire));
+        assert!(lost.load(Ordering::Acquire));
+
+        // 4. VK_ERROR_DEVICE_LOST -> clears submission_in_flight, latches device_lost.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let err = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |_| VK_ERROR_DEVICE_LOST,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.detail, DetailCode::HardwareFailed);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!timed_out.load(Ordering::Acquire));
+        assert!(lost.load(Ordering::Acquire));
+
+        // 5. Other driver error -> latches device_lost, leaves submission_in_flight = true.
+        let in_flight = AtomicBool::new(true);
+        let timed_out = AtomicBool::new(false);
+        let lost = AtomicBool::new(false);
+        let err = dispatch::wait_fence_loop(
+            "vkWaitForFences",
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            &in_flight,
+            &timed_out,
+            &lost,
+            |_| VK_ERROR_OUT_OF_DEVICE_MEMORY,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.detail, DetailCode::HardwareFailed);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(!timed_out.load(Ordering::Acquire));
+        assert!(lost.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn quiesce_and_abandon_state_machine() {
+        // Signals VK_SUCCESS -> returns true, clears submission_in_flight, frees & recycles.
+        let in_flight = AtomicBool::new(true);
+        let abandoned = AtomicBool::new(false);
+        let ok = quiesce_in_flight_loop(
+            Duration::from_millis(25),
+            &in_flight,
+            &abandoned,
+            |_| VK_SUCCESS,
+        );
+        assert!(ok);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!abandoned.load(Ordering::Acquire));
+        let mut freed = false;
+        let mut recycled = false;
+        assert!(quiesce_and_teardown(ok, || freed = true, || recycled = true));
+        assert!(freed && recycled);
+
+        // Signals VK_ERROR_DEVICE_LOST -> returns true, clears submission_in_flight.
+        let in_flight = AtomicBool::new(true);
+        let abandoned = AtomicBool::new(false);
+        let ok = quiesce_in_flight_loop(
+            Duration::from_millis(25),
+            &in_flight,
+            &abandoned,
+            |_| VK_ERROR_DEVICE_LOST,
+        );
+        assert!(ok);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!abandoned.load(Ordering::Acquire));
+
+        // Stays VK_TIMEOUT -> retries early returns until deadline, sets abandoned, skips free & recycle.
+        let in_flight = AtomicBool::new(true);
+        let abandoned = AtomicBool::new(false);
+        let mut wait_calls = 0u32;
+        let ok = quiesce_in_flight_loop(
+            Duration::from_millis(10),
+            &in_flight,
+            &abandoned,
+            |_| {
+                wait_calls += 1;
+                std::thread::sleep(Duration::from_millis(4));
+                VK_TIMEOUT
+            },
+        );
+        assert!(!ok);
+        assert!(wait_calls >= 2);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(abandoned.load(Ordering::Acquire));
+        assert_eq!(fallback_reason(ok, true), "abandoned_in_flight");
+        assert_eq!(fallback_reason(true, true), "fence_timeout");
+        assert_eq!(fallback_reason(true, false), "device_lost");
+
+        let mut freed2 = false;
+        let mut recycled2 = false;
+        assert!(!quiesce_and_teardown(
+            ok,
+            || freed2 = true,
+            || recycled2 = true
+        ));
+        assert!(!freed2 && !recycled2);
+
+        // Subsequent quiesce sees abandoned=true and returns false immediately without waiting.
+        let mut second_wait_calls = 0u32;
+        let ok2 = quiesce_in_flight_loop(
+            Duration::from_millis(250),
+            &in_flight,
+            &abandoned,
+            |_| {
+                second_wait_calls += 1;
+                VK_SUCCESS
+            },
+        );
+        assert!(!ok2);
+        assert_eq!(second_wait_calls, 0);
     }
 }
