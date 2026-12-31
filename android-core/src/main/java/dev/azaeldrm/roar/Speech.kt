@@ -275,16 +275,20 @@ internal class LiveSession(
     return Job(finalPhrase, start, end, pcm, hints, language)
   }
 
-  /** Reports the outcome of the current job. [text] null means it failed. */
-  fun accept(text: String?, language: String?, ms: Double, processor: String) {
+  /** Reports the outcome of the current job. [text] null means it failed. [route] is `roar_route` (0=AUTO, 1=NPU, 2=GPU, 3=CPU). */
+  fun accept(text: String?, language: String?, ms: Double, route: Int) {
     val textBytes = text?.toByteArray(Charsets.UTF_8)
     val langBytes = language?.toByteArray(Charsets.UTF_8)
-    val backend = backendCode(processor)
     synchronized(lock) {
       val h = handle
       if (h == 0L) return
-      Core.liveAccept(h, textBytes, langBytes, ms, backend)
+      Core.liveAccept(h, textBytes, langBytes, ms, route)
     }
+  }
+
+  /** Reports the outcome of the current job using a [Route]. */
+  fun accept(text: String?, language: String?, ms: Double, route: Route) {
+    accept(text, language, ms, route.ordinal)
   }
 
   /** Returns the current `{ committed, partial }` text and flags, or null when closed. */
@@ -313,11 +317,5 @@ internal class LiveSession(
 
   companion object {
     const val FINISH_SILENT = 0
-
-    fun backendCode(processor: String): Int = when (processor) {
-      "NPU" -> 2  // ROAR_BACKEND_HEXAGON
-      "GPU" -> 4  // ROAR_BACKEND_VULKAN
-      else -> 0   // ROAR_BACKEND_CPU
-    }
   }
 }

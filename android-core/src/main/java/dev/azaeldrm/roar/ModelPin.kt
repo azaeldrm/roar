@@ -2,7 +2,7 @@ package dev.azaeldrm.roar
 
 import java.net.URL
 
-/** Ordered execution route for a model inside [Session]. */
+/** Ordered execution route for a model. */
 internal enum class RouteKind(
   val processor: String,
   val routeName: String,
@@ -21,8 +21,7 @@ internal data class ContentRange(val start: Long, val end: Long, val total: Long
  * A speech model roar can run (either a pinned built-in catalog model or a user-registered custom model), plus the
  * pure routing and URL/download checks shared between Android and JVM tests.
  *
- * Value equality (`data class`) gives custom and built-in pins stable identity across [Session], [SpeechWorker],
- * [RoarCoordinator], and model stores.
+ * Value equality (`data class`) gives custom and built-in pins stable identity across model stores and registries.
  */
 internal data class ModelPin(
   val id: String,

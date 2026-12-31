@@ -86,8 +86,8 @@ internal class LocalPathModel(val pin: ModelPin) {
     if (!Files.exists(path)) return null
     try {
       ModelValidation.validateGgufFile(file)
-    } catch (e: CoordinatorError) {
-      throw EngineError(e.code, e.message ?: "Invalid model file")
+    } catch (e: ModelStoreException) {
+      throw ModelStoreException(e.code, e.message ?: "Invalid model file")
     }
     val expected = pin.sha256
     if (expected.isEmpty()) return file
@@ -97,14 +97,14 @@ internal class LocalPathModel(val pin: ModelPin) {
     val prev = cachedHash
     if (prev != null && prev.length == len && prev.lastModified == mtime) {
       if (prev.matched) return file
-      throw EngineError("badModel", "Model file SHA-256 does not match")
+      throw ModelStoreException("badModel", "Model file SHA-256 does not match")
     }
 
-    val actual = sha256(file) ?: throw EngineError("badModel", "Model file is unreadable")
+    val actual = sha256(file) ?: throw ModelStoreException("badModel", "Model file is unreadable")
     val matched = ModelPin.hex(actual) == expected.lowercase()
     cachedHash = HashCheck(len, mtime, matched)
     if (!matched) {
-      throw EngineError("badModel", "Model file SHA-256 does not match")
+      throw ModelStoreException("badModel", "Model file SHA-256 does not match")
     }
     return file
   }
@@ -169,7 +169,7 @@ internal class ModelRegistry(
     val pin = ModelValidation.toPin(model)
     while (true) {
       val waitLatch: CountDownLatch? = synchronized(lock) {
-        if (closed) throw CoordinatorError("failed", "Roar is closed")
+        if (closed) throw ModelStoreException("failed", "Roar is closed")
         val pending = removing[pin.id]
         if (pending != null) {
           pending
@@ -177,7 +177,7 @@ internal class ModelRegistry(
           val existing = custom[pin.id]
           if (existing != null) {
             if (existing.pin == pin) return describe(existing)
-            throw CoordinatorError("duplicateModel", "Model '${pin.id}' is already registered with different settings")
+            throw ModelStoreException("duplicateModel", "Model '${pin.id}' is already registered with different settings")
           }
           null
         }
@@ -187,7 +187,7 @@ internal class ModelRegistry(
           waitLatch.await()
         } catch (e: InterruptedException) {
           Thread.currentThread().interrupt()
-          throw CoordinatorError("failed", "Interrupted while registering model", e)
+          throw ModelStoreException("failed", "Interrupted while registering model", e)
         }
         continue
       }
@@ -212,7 +212,7 @@ internal class ModelRegistry(
       val raceWinner: ModelSnapshot? = synchronized(lock) {
         if (closed) {
           if (entry is Entry.Managed) entry.store.close()
-          throw CoordinatorError("failed", "Roar is closed")
+          throw ModelStoreException("failed", "Roar is closed")
         }
         if (removing.containsKey(pin.id)) {
           if (entry is Entry.Managed) entry.store.close()
@@ -222,7 +222,7 @@ internal class ModelRegistry(
         if (existing != null) {
           if (entry is Entry.Managed) entry.store.close()
           if (existing.pin == pin) return@synchronized describe(existing)
-          throw CoordinatorError("duplicateModel", "Model '${pin.id}' is already registered with different settings")
+          throw ModelStoreException("duplicateModel", "Model '${pin.id}' is already registered with different settings")
         }
         custom[pin.id] = entry
         describe(entry)
@@ -237,7 +237,7 @@ internal class ModelRegistry(
    */
   fun unregister(id: String, stopAndUnload: (ModelPin, () -> Unit) -> Unit) {
     if (builtins.containsKey(id)) {
-      throw CoordinatorError("badModel", "Cannot unregister built-in catalog model: $id")
+      throw ModelStoreException("badModel", "Cannot unregister built-in catalog model: $id")
     }
     while (true) {
       val existingLatch: CountDownLatch?
@@ -287,7 +287,7 @@ internal class ModelRegistry(
   fun setMirror(id: String, url: String?) {
     val entry = requireEntry(id)
     if (entry is Entry.Local) {
-      throw CoordinatorError("badModel", "Local path model cannot use a download mirror")
+      throw ModelStoreException("badModel", "Local path model cannot use a download mirror")
     }
     val managed = entry as Entry.Managed
     if (url != null) ModelValidation.parseSafeUrl(url)
@@ -303,13 +303,13 @@ internal class ModelRegistry(
   fun downloadModel(id: String, mobileData: Boolean = false, url: String? = null, sha256: String? = null) {
     val entry = requireEntry(id)
     if (entry is Entry.Local) {
-      throw CoordinatorError("badModel", "Local path model cannot be downloaded")
+      throw ModelStoreException("badModel", "Local path model cannot be downloaded")
     }
     val managed = entry as Entry.Managed
     if (sha256 != null) {
       val normalized = ModelValidation.validateSha256(sha256)
       if (normalized != entry.pin.sha256.lowercase()) {
-        throw CoordinatorError("badModel", "SHA-256 does not match the pinned model")
+        throw ModelStoreException("badModel", "SHA-256 does not match the pinned model")
       }
     }
     if (url != null) {
@@ -331,14 +331,14 @@ internal class ModelRegistry(
     return when (entry) {
       is Entry.Local -> {
         if (entry.local.quickFile() == null) {
-          throw CoordinatorError("noModel", "The speech model isn't ready on this phone")
+          throw ModelStoreException("noModel", "The speech model isn't ready on this phone")
         }
         entry.pin
       }
       is Entry.Managed -> {
         entry.store.refresh()
         if (entry.store.installed() == null) {
-          throw CoordinatorError("noModel", "The speech model isn't ready on this phone")
+          throw ModelStoreException("noModel", "The speech model isn't ready on this phone")
         }
         entry.pin
       }
@@ -349,7 +349,7 @@ internal class ModelRegistry(
   fun requireDeletablePin(id: String): ModelPin {
     val entry = requireEntry(id)
     if (entry is Entry.Local) {
-      throw CoordinatorError("badModel", "Cannot delete a local path model")
+      throw ModelStoreException("badModel", "Cannot delete a local path model")
     }
     return entry.pin
   }
@@ -388,7 +388,7 @@ internal class ModelRegistry(
   }
 
   private fun requireEntry(id: String): Entry = synchronized(lock) {
-    builtins[id] ?: custom[id] ?: throw CoordinatorError("noModel", "Unknown speech model: $id")
+    builtins[id] ?: custom[id] ?: throw ModelStoreException("noModel", "Unknown speech model: $id")
   }
 
   internal fun describe(entry: Entry): ModelSnapshot = when (entry) {

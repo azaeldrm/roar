@@ -21,31 +21,25 @@ class JniAndBuildRegressionTest {
     error("Could not locate repo root from ${System.getProperty("user.dir")}")
   }
 
-  @Test fun librariesKtLoadsOnlyUnifiedLibroarSoWithoutGgmlEnvVars() {
+  @Test fun coreKtAndConsumerRulesUseUnifiedLibroarSoAndDraft7Callbacks() {
     val root = repoRoot()
-    val libsKt = File(root, "android-core/src/main/java/dev/azaeldrm/roar/Libraries.kt").readText()
+    val coreKt = File(root, "android-core/src/main/java/dev/azaeldrm/roar/Core.kt").readText()
     val guardKt = File(root, "android-core/src/main/java/dev/azaeldrm/roar/VulkanCrashGuard.kt").readText()
     val rules = File(root, "android-core/consumer-rules.pro").readText()
 
-    assertTrue(libsKt.contains("System.loadLibrary(\"roar\")"))
-    assertFalse("Libraries.kt must not load libroar_vulkan.so", libsKt.contains("roar_vulkan"))
-    assertFalse("Libraries.kt must not load libroar_hexagon.so", libsKt.contains("roar_hexagon"))
-    assertFalse("Libraries.kt must not set GGML_VK_* env vars", libsKt.contains("GGML_VK_"))
+    assertTrue(coreKt.contains("System.loadLibrary(\"roar\")"))
+    assertFalse("Core.kt must not load libroar_vulkan.so", coreKt.contains("roar_vulkan"))
+    assertFalse("Core.kt must not load libroar_hexagon.so", coreKt.contains("roar_hexagon"))
+    assertFalse("Core.kt must not set GGML_VK_* env vars", coreKt.contains("GGML_VK_"))
     assertFalse("VulkanCrashGuard.kt must not reference GGML_VK_* env vars", guardKt.contains("GGML_VK_"))
-    assertTrue(
-      "SpeechVulkan must pass pipelineCacheDir and lowPriority directly to nativeLoad",
-      libsKt.contains("nativeLoad(file: String, threads: Int, pipelineCacheDir: String?, lowPriority: Boolean): Long"),
-    )
-    assertTrue(
-      "SpeechHexagon must keep gpuDecoder and dspLibDir parameters in nativeLoad",
-      libsKt.contains("nativeLoad(file: String, threads: Int, gpuDecoder: Boolean, dspLibDir: String?): Long"),
-    )
+    assertFalse("Legacy Libraries.kt must be removed", File(root, "android-core/src/main/java/dev/azaeldrm/roar/Libraries.kt").exists())
 
-    for (cls in listOf("Core", "SpeechCpu", "SpeechVulkan", "SpeechHexagon")) {
-      assertTrue("consumer-rules.pro must keep $cls native methods", rules.contains("dev.azaeldrm.roar.$cls"))
+    for (cls in listOf("Core", "NativeLogBridge", "NativeHardwareBridge", "TranscribeListener")) {
+      assertTrue("consumer-rules.pro must keep $cls", rules.contains("dev.azaeldrm.roar.$cls"))
     }
-    assertFalse("consumer-rules.pro must not mention libroar_vulkan.so", rules.contains("libroar_vulkan.so"))
-    assertFalse("consumer-rules.pro must not mention libroar_hexagon.so", rules.contains("libroar_hexagon.so"))
+    for (legacy in listOf("SpeechCpu", "SpeechVulkan", "SpeechHexagon", "libroar_vulkan.so", "libroar_hexagon.so")) {
+      assertFalse("consumer-rules.pro must not mention $legacy", rules.contains(legacy))
+    }
   }
 
   @Test fun dspAssetsUseMultiGenSkeletonsWithWorldReadablePermissions() {

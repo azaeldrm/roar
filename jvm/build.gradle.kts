@@ -11,11 +11,14 @@ kotlin {
   compilerOptions { allWarningsAsErrors = true }
 }
 
-// The files with no Android in them: generated catalog, JNI core bridge, model pins, DSP asset helper,
-// what Settings shows, WAV/speech wrappers, model session, and pure lifecycle coordinators.
+// Pure-Kotlin files with zero android.* imports (shared engine contract, JNI bridge, model stores, audio helpers).
 val pure = listOf(
   "Catalog.kt",
+  "Contract.kt",
   "Core.kt",
+  "RoarEngine.kt",
+  "RoarWav.kt",
+  "LiveSessionRunner.kt",
   "ModelPin.kt",
   "VulkanCrashGuard.kt",
   "VulkanGpu.kt",
@@ -23,14 +26,11 @@ val pure = listOf(
   "Shown.kt",
   "Wav.kt",
   "Speech.kt",
-  "Session.kt",
   "ModelDownload.kt",
   "CustomModel.kt",
   "ModelValidation.kt",
   "ModelRegistry.kt",
-  "SpeechWorker.kt",
   "RecorderLoop.kt",
-  "RoarLifecycle.kt",
 )
 
 sourceSets {

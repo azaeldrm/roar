@@ -80,22 +80,22 @@ class CustomModelsAndMirrorsTest {
   // ─── 1. GGUF checks ───
 
   @Test fun ggufValidationRejectsMissingDirectorySmallAndBadMagicAndAcceptsValidGguf() = withTempDir { dir ->
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.validateGgufFile(File(dir, "missing.gguf"))
     }.code)
 
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.validateGgufFile(dir)
     }.code)
 
     val empty = File(dir, "empty.gguf").apply { writeBytes(ByteArray(0)) }
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.validateGgufFile(empty)
     }.code)
 
     // Exactly 24 bytes is rejected ("longer than 24 bytes").
     val exactly24 = File(dir, "len24.gguf").apply { writeBytes(ggufBytes(24)) }
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.validateGgufFile(exactly24)
     }.code)
 
@@ -105,7 +105,7 @@ class CustomModelsAndMirrorsTest {
 
     // Wrong magic fails.
     val badMagic = File(dir, "bad.gguf").apply { writeBytes("NOTG".toByteArray() + ByteArray(40)) }
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.validateGgufFile(badMagic)
     }.code)
   }
@@ -119,14 +119,14 @@ class CustomModelsAndMirrorsTest {
 
     // Catalog ID collisions -> duplicateModel
     for (catId in Catalog.models) {
-      assertEquals("duplicateModel", assertThrows(CoordinatorError::class.java) {
+      assertEquals("duplicateModel", assertThrows(ModelStoreException::class.java) {
         registry.register(CustomModel(catId, "whisper", path = validFile.path))
       }.code)
     }
 
     // Invalid IDs -> badModel
     for (badId in listOf("", "1startsWithDigit", "-dash", "has space", "a/b", "a" + "b".repeat(64))) {
-      assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+      assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
         registry.register(CustomModel(badId, "whisper", path = validFile.path))
       }.code)
     }
@@ -140,25 +140,25 @@ class CustomModelsAndMirrorsTest {
     assertEquals(listOf(longId), registry.registeredIds())
 
     // Bad family / gpu / neither path nor url / both path and url / missing url sha256 / bad sha256 / non-positive size
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m1", "moonshine", path = validFile.path))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m2", "whisper", path = validFile.path, gpu = "metal"))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m3", "whisper"))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m4", "whisper", path = validFile.path, url = "https://example.com/m.gguf", sha256 = hash))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m5", "whisper", url = "https://example.com/m.gguf", sha256 = null))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m6", "whisper", url = "https://example.com/m.gguf", sha256 = "short"))
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       registry.register(CustomModel("m7", "whisper", url = "https://example.com/m.gguf", sha256 = hash, size = 0L))
     }.code)
 
@@ -171,7 +171,7 @@ class CustomModelsAndMirrorsTest {
       "file:///tmp/m.gguf",
       "not a url",
     )) {
-      assertEquals("badUrl", assertThrows(CoordinatorError::class.java) {
+      assertEquals("badUrl", assertThrows(ModelStoreException::class.java) {
         registry.register(CustomModel("m-url", "whisper", url = badUrl, sha256 = hash))
       }.code)
     }
@@ -209,7 +209,7 @@ class CustomModelsAndMirrorsTest {
     assertEquals("js-m", parsed.name)
 
     // Non-integer Double size rejected
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       ModelValidation.fromMap(mapOf("id" to "bad-sz", "family" to "whisper", "url" to "https://example.com/a.gguf", "sha256" to hash, "size" to 12.5))
     }.code)
     registry.close()
@@ -230,7 +230,7 @@ class CustomModelsAndMirrorsTest {
     assertEquals(listOf("my-custom"), registry.registeredIds())
 
     // Different settings with same ID -> duplicateModel
-    assertEquals("duplicateModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("duplicateModel", assertThrows(ModelStoreException::class.java) {
       registry.register(m1.copy(npu = false))
     }.code)
     registry.close()
@@ -253,15 +253,15 @@ class CustomModelsAndMirrorsTest {
     assertEquals(128L, snapBad.size)
     // requireReadyForStart also does not hash on caller thread.
     val badPin = registry.requireReadyForStart("bad-hash")
-    // Background worker verification catches the hash mismatch with EngineError("badModel") without deleting the file!
-    val err = assertThrows(EngineError::class.java) { registry.fileProvider(badPin).invoke() }
+    // Background worker verification catches the hash mismatch with ModelStoreException("badModel") without deleting the file!
+    val err = assertThrows(ModelStoreException::class.java) { registry.fileProvider(badPin).invoke() }
     assertEquals("badModel", err.code)
     assertTrue("Caller's file must NEVER be deleted on hash mismatch", callerFile.isFile)
 
     // deleteModel / downloadModel / setModelMirror reject with badModel on path models.
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) { registry.requireDeletablePin("bad-hash") }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) { registry.downloadModel("bad-hash") }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) { registry.setMirror("bad-hash", "https://example.com/m.gguf") }.code)
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) { registry.requireDeletablePin("bad-hash") }.code)
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) { registry.downloadModel("bad-hash") }.code)
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) { registry.setMirror("bad-hash", "https://example.com/m.gguf") }.code)
 
     // Unregistering NEVER deletes caller's file.
     registry.unregister("bad-hash") { _, afterUnload -> afterUnload() }
@@ -279,7 +279,7 @@ class CustomModelsAndMirrorsTest {
     assertEquals("absent", afterGone.status)
     assertEquals(0L, afterGone.bytes)
     assertEquals(0L, afterGone.size)
-    assertEquals("noModel", assertThrows(CoordinatorError::class.java) { registry.requireReadyForStart("good-local") }.code)
+    assertEquals("noModel", assertThrows(ModelStoreException::class.java) { registry.requireReadyForStart("good-local") }.code)
     registry.close()
   }
 
@@ -390,16 +390,16 @@ class CustomModelsAndMirrorsTest {
 
     // Part D: Built-in sha256 validation in ModelRegistry rejects mismatched sha256 and bad mirror URLs.
     val reg = ModelRegistry({ pin -> DownloadStoreAdapter(ModelDownload(pin, FakeDownloadHost(dir) { _, _ -> conn(404) })) })
-    assertEquals("badUrl", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badUrl", assertThrows(ModelStoreException::class.java) {
       reg.setMirror("whisper", "http://mirror.example.com/w.gguf")
     }.code)
-    assertEquals("badUrl", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badUrl", assertThrows(ModelStoreException::class.java) {
       reg.setMirror("whisper", "https://mirror.example.com:8443/w.gguf")
     }.code)
-    assertEquals("badUrl", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badUrl", assertThrows(ModelStoreException::class.java) {
       reg.setMirror("whisper", "https://user@mirror.example.com/w.gguf")
     }.code)
-    assertEquals("badModel", assertThrows(CoordinatorError::class.java) {
+    assertEquals("badModel", assertThrows(ModelStoreException::class.java) {
       reg.downloadModel("whisper", mobileData = false, url = "https://mirror.example.com/w.gguf", sha256 = "0".repeat(64))
     }.code)
     // Clearing mirror with null succeeds.
@@ -488,161 +488,4 @@ class CustomModelsAndMirrorsTest {
     dl3.close()
   }
 
-  // ─── 6. Unregister ordering (stop work -> unload -> cleanup) & concurrency stress ───
-
-  private class StubSpeech : SpeechLib {
-    override val processor = "CPU"
-    val unloaded = AtomicInteger(0)
-    @Volatile var onTranscribe: ((Long) -> ByteArray?)? = null
-    private var next = 0L
-    override fun load(file: String, threads: Int): Long = ++next
-    override fun outOfMemory() = false
-    override fun free(handle: Long) { unloaded.incrementAndGet() }
-    override fun transcribe(handle: Long, pcm: FloatBuffer, count: Int, hints: ByteArray?, job: Long): ByteArray? =
-      onTranscribe?.invoke(job) ?: "ok".toByteArray()
-    override fun abort(job: Long) {}
-    override fun lastStatus() = "ok"
-  }
-
-  private class SimpleTake(override val pin: ModelPin) : RecordingTake {
-    @Volatile override var wasCancelled = false
-    override val streamNote: String? = null
-    override fun start() {}
-    override fun requestFinish() {}
-    override fun finish(): Take = if (wasCancelled) Take.Cancelled else Take.Speech(directFloats(RATE), 1000L)
-    override fun awaitRelease(timeoutMs: Long) {}
-    override fun cancel(awaitReleaseMs: Long) { wasCancelled = true }
-  }
-
-  @Test fun unregisterStopsWorkUnloadsDeletesDownloadedFileAndNeverDeletesCallerPathFile() = withTempDir { dir ->
-    val payload = ggufBytes(128, fill = 0x44)
-    val hash = sha256Hex(payload)
-    val callerPath = File(dir, "user-model.gguf").apply { writeBytes(payload) }
-
-    val lib = StubSpeech()
-    val session = Session({ listOf(lib) }, { 4 }) {}
-    val worker = SpeechWorker(session, { System.nanoTime() / 1_000_000L }, {})
-    val registry = ModelRegistry({ pin -> DownloadStoreAdapter(ModelDownload(pin, FakeDownloadHost(dir) { _, _ -> conn(200, payload) })) })
-    val coord = RoarCoordinator(
-      engine = worker,
-      stopQueue = StopQueue(),
-      createTake = { pin, _ -> SimpleTake(pin) },
-      fileFor = registry::fileProvider,
-      readWav = { directFloats(RATE) },
-      log = {},
-      onDeleteAfterUnload = registry::deleteStoreFiles,
-      onCloseExtras = { registry.close() },
-      resolvePin = registry::resolvePin,
-      isPinValid = registry::isPinValid,
-    )
-    try {
-      // 1. Custom URL model: place downloaded file on disk, re-register -> immediately ready, run transcribeFile, then unregister -> unloaded & deleted!
-      val urlModel = CustomModel("dl-custom", "whisper", url = "https://example.com/m.gguf", sha256 = hash)
-      val urlPin = ModelValidation.toPin(urlModel)
-      val downloadedFile = File(dir, urlPin.fileName).apply { writeBytes(payload) }
-      val snap = registry.register(urlModel)
-      assertEquals("ready", snap.status)
-
-      val cb = CountDownLatch(1)
-      val got = AtomicReference<CoordinatorHeard?>()
-      coord.transcribeFile("dl-custom", "a.wav", null, object : CoordinatorCallback {
-        override fun onResult(heard: CoordinatorHeard?) { got.set(heard); cb.countDown() }
-        override fun onError(error: CoordinatorError) { cb.countDown() }
-      })
-      assertTrue(cb.await(5, TimeUnit.SECONDS))
-      assertEquals("ok", got.get()?.text)
-      assertEquals(urlPin, worker.loadedPin)
-
-      registry.unregister("dl-custom") { pin, afterUnload -> coord.deleteModel(pin, afterUnload) }
-      assertNull("Model must be unloaded by unregisterModel", worker.loadedPin)
-      assertFalse("Roar-downloaded custom file must be deleted by unregisterModel", downloadedFile.exists())
-      assertNull(registry.resolvePin("dl-custom"))
-
-      // 2. Custom path model: run transcribeFile, then unregister -> unloaded, caller's file untouched!
-      registry.register(CustomModel("local-custom", "cohere", path = callerPath.path, sha256 = hash))
-      val cb2 = CountDownLatch(1)
-      coord.transcribeFile("local-custom", "b.wav", null, object : CoordinatorCallback {
-        override fun onResult(heard: CoordinatorHeard?) { cb2.countDown() }
-        override fun onError(error: CoordinatorError) { cb2.countDown() }
-      })
-      assertTrue(cb2.await(5, TimeUnit.SECONDS))
-      assertNotNull(worker.loadedPin)
-
-      registry.unregister("local-custom") { pin, afterUnload -> coord.deleteModel(pin, afterUnload) }
-      assertNull(worker.loadedPin)
-      assertTrue("Caller's local path file must NEVER be deleted by unregisterModel", callerPath.isFile)
-    } finally {
-      coord.close()
-      worker.shutdown()
-    }
-  }
-
-  @Test fun concurrentRegisterUnregisterStartStopTranscribeFileAndCloseNeverDeadlock() = withTempDir { dir ->
-    val payload = ggufBytes(64)
-    val callerFile = File(dir, "race.gguf").apply { writeBytes(payload) }
-    val lib = StubSpeech()
-    val session = Session({ listOf(lib) }, { 4 }) {}
-    val worker = SpeechWorker(session, { System.nanoTime() / 1_000_000L }, {})
-    val registry = ModelRegistry({ pin -> DownloadStoreAdapter(ModelDownload(pin, FakeDownloadHost(dir) { _, _ -> conn(404) })) })
-    val coord = RoarCoordinator(
-      engine = worker,
-      stopQueue = StopQueue(),
-      createTake = { pin, _ -> SimpleTake(pin) },
-      fileFor = registry::fileProvider,
-      readWav = { directFloats(RATE) },
-      log = {},
-      onDeleteAfterUnload = registry::deleteStoreFiles,
-      onCloseExtras = { registry.close() },
-      resolvePin = registry::resolvePin,
-      isPinValid = registry::isPinValid,
-    )
-    val pool = Executors.newFixedThreadPool(4)
-    val callbacksPending = AtomicInteger(0)
-    val errors = CopyOnWriteArrayList<Throwable>()
-    try {
-      val f1 = pool.submit {
-        repeat(40) {
-          runCatching {
-            registry.register(CustomModel("racer", "whisper", path = callerFile.path))
-            registry.unregister("racer") { pin, afterUnload -> coord.deleteModel(pin, afterUnload) }
-          }.onFailure { if (it !is CoordinatorError) errors += it }
-        }
-      }
-      val f2 = pool.submit {
-        repeat(40) {
-          runCatching {
-            val pin = registry.resolvePin("racer") ?: return@runCatching
-            coord.start(pin, null)
-            callbacksPending.incrementAndGet()
-            coord.stop(null, object : CoordinatorCallback {
-              override fun onResult(heard: CoordinatorHeard?) { callbacksPending.decrementAndGet() }
-              override fun onError(error: CoordinatorError) { callbacksPending.decrementAndGet() }
-            })
-          }.onFailure { if (it !is CoordinatorError) errors += it }
-        }
-      }
-      val f3 = pool.submit {
-        repeat(40) {
-          callbacksPending.incrementAndGet()
-          coord.transcribeFile("racer", "x.wav", null, object : CoordinatorCallback {
-            override fun onResult(heard: CoordinatorHeard?) { callbacksPending.decrementAndGet() }
-            override fun onError(error: CoordinatorError) { callbacksPending.decrementAndGet() }
-          })
-        }
-      }
-      f1.get(10, TimeUnit.SECONDS)
-      f2.get(10, TimeUnit.SECONDS)
-      f3.get(10, TimeUnit.SECONDS)
-      coord.close()
-      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-      while (callbacksPending.get() > 0 && System.nanoTime() < deadline) Thread.sleep(10)
-      assertEquals("All callbacks must settle cleanly", 0, callbacksPending.get())
-      assertEquals("No unexpected exceptions during race stress", emptyList<Throwable>(), errors)
-      assertTrue("Caller's file must remain intact", callerFile.isFile)
-    } finally {
-      pool.shutdownNow()
-      coord.close()
-      worker.shutdown()
-    }
-  }
 }

@@ -18,7 +18,7 @@ internal class Recorder(
   cpuOnly: Boolean = false,
   live: LiveSession? = null,
   onReady: () -> Unit = {},
-) : RecordingTake {
+) {
   private val runner = RecorderRunner(
     pin = pin,
     openAudio = ::openAndroidAudio,
@@ -30,15 +30,15 @@ internal class Recorder(
     onReady = onReady,
   )
 
-  override val pin: ModelPin get() = runner.pin
-  override val wasCancelled: Boolean get() = runner.wasCancelled
-  override val streamNote: String? get() = runner.streamNote
+  val pin: ModelPin get() = runner.pin
+  val wasCancelled: Boolean get() = runner.wasCancelled
+  val streamNote: String? get() = runner.streamNote
 
-  override fun start() = runner.start()
-  override fun requestFinish() = runner.requestFinish()
-  override fun finish(): Take = runner.finish()
-  override fun awaitRelease(timeoutMs: Long) = runner.awaitRelease(timeoutMs)
-  override fun cancel(awaitReleaseMs: Long) = runner.cancel(awaitReleaseMs)
+  fun start() = runner.start()
+  fun requestFinish() = runner.requestFinish()
+  fun finish(): Take = runner.finish()
+  fun awaitRelease(timeoutMs: Long) = runner.awaitRelease(timeoutMs)
+  fun cancel(awaitReleaseMs: Long = 0L) = runner.cancel(awaitReleaseMs)
 
   @SuppressLint("MissingPermission")
   private fun openAndroidAudio(): AudioInput {

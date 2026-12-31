@@ -40,7 +40,7 @@ internal interface AudioInput {
  * waits briefly for release.
  */
 internal class RecorderRunner(
-  override val pin: ModelPin,
+  val pin: ModelPin,
   private val openAudio: () -> AudioInput,
   private val onLevel: (Float, Long) -> Unit,
   private val onPiece: (AudioPiece) -> Unit,
@@ -53,11 +53,11 @@ internal class RecorderRunner(
   private val maxZeroReads: Int = 200,
   private val live: LiveSession? = null,
   private val onReady: () -> Unit = {},
-) : RecordingTake {
+) {
   @Volatile private var finishing = false
   @Volatile private var cancelled = false
   /** After [finish]: the chunker's one-line account of its cuts (or why there were none). */
-  @Volatile override var streamNote: String? = null
+  @Volatile var streamNote: String? = null
     private set
   @Volatile private var thread: Thread? = null
   private var take: Take? = null
@@ -66,7 +66,7 @@ internal class RecorderRunner(
   private val released = CountDownLatch(1)
 
   /** Opens the audio input and starts the recording thread, releasing the input if any startup step fails. */
-  override fun start() {
+  fun start() {
     val record = openAudio()
     var handoffToThread = false
     try {
@@ -87,12 +87,12 @@ internal class RecorderRunner(
   }
 
   /** Tells the recording loop to exit immediately without waiting for `stopper`. */
-  override fun requestFinish() {
+  fun requestFinish() {
     finishing = true
   }
 
   /** Stops recording and gives what was heard; blocks until the recorder has stopped. */
-  override fun finish(): Take {
+  fun finish(): Take {
     finishing = true
     synchronized(lock) { while (take == null) lock.wait() }
     failure?.let { throw it }
@@ -100,7 +100,7 @@ internal class RecorderRunner(
   }
 
   /** Waits up to [timeoutMs] for the recording thread to release the audio input. */
-  override fun awaitRelease(timeoutMs: Long) {
+  fun awaitRelease(timeoutMs: Long) {
     if (timeoutMs <= 0L) return
     val t = thread ?: return
     if (t === Thread.currentThread()) return
@@ -112,13 +112,13 @@ internal class RecorderRunner(
   }
 
   /** Stops recording and keeps nothing, optionally waiting up to [awaitReleaseMs] for the audio input to release. */
-  override fun cancel(awaitReleaseMs: Long) {
+  fun cancel(awaitReleaseMs: Long = 0L) {
     cancelled = true
     awaitRelease(awaitReleaseMs)
   }
 
   /** Whether [cancel] came, even after the recording had already stopped. */
-  override val wasCancelled: Boolean get() = cancelled
+  val wasCancelled: Boolean get() = cancelled
 
   private fun stopAndRelease(record: AudioInput) {
     try {
