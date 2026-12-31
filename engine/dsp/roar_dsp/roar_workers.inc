@@ -33,7 +33,7 @@ typedef struct {
 static roar_worker_pool_t g_pool __attribute__((aligned(64)));
 
 static inline void roar_thread_handoff_sync(void) {
-#ifdef __hexagon__
+#if defined(__hexagon__) && !defined(ROAR_DSP_WORKERS_HOST_TEST)
     __asm__ volatile("syncht" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -85,9 +85,14 @@ static void roar_exec_worker_job(uint32_t tid, uint32_t kind) {
     }
 }
 
-#ifdef __hexagon__
+#if defined(__hexagon__) || defined(ROAR_DSP_WORKERS_HOST_TEST)
 #include <HAP_compute_res.h>
+#ifndef ROAR_DSP_WORKERS_HOST_TEST
 #include <HAP_perf.h>
+#else
+extern uint64_t HAP_perf_get_qtimer_count(void);
+extern uint64_t HAP_perf_qtimer_count_to_us(uint64_t count);
+#endif
 #include <HAP_power.h>
 #include <qurt_hvx.h>
 #include <qurt_thread.h>
@@ -105,7 +110,11 @@ static uint32_t roar_qtimer_us(uint64_t dt_ticks) {
 }
 
 static void roar_pause_spin(void) {
+#ifndef ROAR_DSP_WORKERS_HOST_TEST
     __asm__ volatile("pause(#32)" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 static void roar_worker_entry(void *arg) {
@@ -169,7 +178,11 @@ static void roar_dispatch_pool(uint32_t kind, uint32_t total, roar_par_fn_t fn, 
 
     for (uint32_t t = 1u; t < n; t++) {
         while (__atomic_load_n(&g_pool.done[t], __ATOMIC_ACQUIRE) != next_ep) {
+#ifndef ROAR_DSP_WORKERS_HOST_TEST
             __asm__ volatile("pause(#16)" ::: "memory");
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
         }
     }
     roar_thread_handoff_sync();
@@ -397,6 +410,7 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
     if (g_ctx.initialized) {
         roar_op_shutdown();
     }
+    roar_memset_zero(&g_ctx, sizeof(g_ctx));
 
     uint32_t req_vtcm = (in && in->req_vtcm_bytes) ? in->req_vtcm_bytes : VTCM_TOTAL_BYTES;
     if (req_vtcm > VTCM_TOTAL_BYTES) req_vtcm = VTCM_TOTAL_BYTES;
@@ -405,75 +419,110 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
     int disable_attn = (in != NULL) && ((in->hmx_flags & ROAR_INIT_HMX_DISABLE_ATTN) != 0u);
     uint32_t udma_mode = in ? in->udma_mode : 1u;
 
-    /* Fast VTCM-busy pre-check before voting DCVS/HVX/HMX clocks */
+    /* Fast VTCM pre-check before voting DCVS/HVX/HMX clocks */
     unsigned total_vtcm = 0u, avail_vtcm = 0u;
     compute_res_vtcm_page_t max_page, avail_page;
     roar_memset_zero(&max_page, sizeof(max_page));
     roar_memset_zero(&avail_page, sizeof(avail_page));
-    if (HAP_compute_res_query_VTCM(0u, &total_vtcm, &max_page, &avail_vtcm, &avail_page) == 0 &&
-        avail_vtcm < req_vtcm) {
-        out->pwr_mask = 0u;
-        out->status = 1; /* busy / retry without HAP power vote churn */
-        return 0;
+    if (HAP_compute_res_query_VTCM(0u, &total_vtcm, &max_page, &avail_vtcm, &avail_page) == 0) {
+        if (total_vtcm > 0u && total_vtcm < req_vtcm) {
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->status     = -4; /* permanently unsupported total VTCM (Rule 8) */
+            return -4;
+        }
+        if (avail_vtcm < req_vtcm) {
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->status     = 1; /* busy / retry without HAP power vote churn */
+            return 0;
+        }
     }
 
     g_ctx.pwr_mask = roar_power_up_clean(want_hmx);
-    out->pwr_mask  = g_ctx.pwr_mask;
+    if (!(g_ctx.pwr_mask & (1u << 1))) {
+        roar_power_down_clean();
+        roar_memset_zero(&g_ctx, sizeof(g_ctx));
+        out->pwr_mask   = 0u;
+        out->vtcm_bytes = 0u;
+        out->hmx_ok     = 0u;
+        out->status     = 1; /* busy / retry (HVX power-up failed; votes released) */
+        return 0;
+    }
+    if (want_hmx && !(g_ctx.pwr_mask & (1u << 3))) {
+        roar_power_down_clean();
+        roar_memset_zero(&g_ctx, sizeof(g_ctx));
+        out->pwr_mask   = 0u;
+        out->vtcm_bytes = 0u;
+        out->hmx_ok     = 0u;
+        out->hmx_step   = 5u;
+        out->hmx_rc     = -1;
+        out->status     = 1; /* busy / retry (HMX power-up failed; never VTCM-only fallback) */
+        return 0;
+    }
+    out->pwr_mask = g_ctx.pwr_mask;
 
-    /* Unified VTCM + HMX acquisition */
+    /* Unified VTCM + HMX acquisition (never fall back to VTCM-only when want_hmx != 0) */
     compute_res_attr_t attr;
     unsigned rctx = 0u;
     int got_hmx = 0;
-    int hmx_acquire_failed = 0;
     uint32_t hmx_step = 0u;
     int32_t hmx_rc = 0;
 
-    if (want_hmx && (g_ctx.pwr_mask & (1u << 3))) {
-        roar_memset_zero(&attr, sizeof(attr));
-        if (HAP_compute_res_attr_init(&attr) == 0 &&
-            HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) == 0 &&
-            HAP_compute_res_attr_set_hmx_param(&attr, 1) == 0) {
-            rctx = HAP_compute_res_acquire(&attr, ROAR_VTCM_ACQUIRE_TIMEOUT_US);
-            if (rctx != 0u) {
-                got_hmx = 1;
-            } else {
-                hmx_acquire_failed = 1;
-                hmx_step = 8u;
-                hmx_rc = -1;
-            }
-        } else {
-            hmx_step = 6u;
-            hmx_rc = -1;
-        }
-    } else if (want_hmx) {
-        hmx_step = 5u;
-        hmx_rc = -1;
-    } else {
-        hmx_step = 1u;
-    }
-
-    if (rctx == 0u) {
-        if (hmx_acquire_failed) {
-            roar_power_down_clean();
-            out->pwr_mask = 0u;
-            out->status = 1; /* busy / retry (HMX or VTCM contended) */
-            return 0;
-        }
-
-        /* Fallback: VTCM-only acquire */
+    if (want_hmx) {
         roar_memset_zero(&attr, sizeof(attr));
         if (HAP_compute_res_attr_init(&attr) != 0 ||
-            HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) != 0) {
+            HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) != 0 ||
+            HAP_compute_res_attr_set_hmx_param(&attr, 1) != 0) {
             roar_power_down_clean();
-            out->pwr_mask = 0u;
-            out->status = -2;
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->hmx_step   = 6u;
+            out->hmx_rc     = -1;
+            out->status     = -2;
             return -2;
         }
         rctx = HAP_compute_res_acquire(&attr, ROAR_VTCM_ACQUIRE_TIMEOUT_US);
         if (rctx == 0u) {
             roar_power_down_clean();
-            out->pwr_mask = 0u;
-            out->status = 1; /* busy / retry */
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->hmx_step   = 8u;
+            out->hmx_rc     = -1;
+            out->status     = 1; /* busy / retry (HMX or VTCM contended) */
+            return 0;
+        }
+        got_hmx = 1;
+    } else {
+        /* Explicit VTCM-only acquire (want_hmx == 0) */
+        hmx_step = 1u;
+        roar_memset_zero(&attr, sizeof(attr));
+        if (HAP_compute_res_attr_init(&attr) != 0 ||
+            HAP_compute_res_attr_set_vtcm_param_v2(&attr, req_vtcm, min_vtcm, 1u) != 0) {
+            roar_power_down_clean();
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->status     = -2;
+            return -2;
+        }
+        rctx = HAP_compute_res_acquire(&attr, ROAR_VTCM_ACQUIRE_TIMEOUT_US);
+        if (rctx == 0u) {
+            roar_power_down_clean();
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->status     = 1; /* busy / retry */
             return 0;
         }
     }
@@ -483,15 +532,21 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
     if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vtcm_ptr, &vtcm_sz) != 0) {
         (void)HAP_compute_res_release(rctx);
         roar_power_down_clean();
-        out->pwr_mask = 0u;
-        out->status = -3;
+        roar_memset_zero(&g_ctx, sizeof(g_ctx));
+        out->pwr_mask   = 0u;
+        out->vtcm_bytes = 0u;
+        out->hmx_ok     = 0u;
+        out->status     = -3;
         return -3;
     }
     if (!vtcm_ptr || vtcm_sz < req_vtcm) {
         (void)HAP_compute_res_release(rctx);
         roar_power_down_clean();
-        out->pwr_mask = 0u;
-        out->status = 1; /* busy / retry (reject partial VTCM grant) */
+        roar_memset_zero(&g_ctx, sizeof(g_ctx));
+        out->pwr_mask   = 0u;
+        out->vtcm_bytes = 0u;
+        out->hmx_ok     = 0u;
+        out->status     = 1; /* busy / retry (reject partial VTCM grant) */
         return 0;
     }
 
@@ -505,18 +560,24 @@ static int32_t roar_op_init(const RoarDspInitIn *in, RoarDspInitOut *out) {
 
     if (got_hmx) {
         int lrc = HAP_compute_res_hmx_lock(rctx);
-        if (lrc == 0) {
-            roar_init_hmx_bias_tile();
-            (void)HAP_compute_res_hmx_unlock(rctx);
-            g_ctx.hmx_locked = 0;
-            g_ctx.hmx_ok     = 1;
-            g_ctx.hmx_step   = 0u;
-            g_ctx.hmx_rc     = 0;
-        } else {
-            g_ctx.hmx_ok   = 0;
-            g_ctx.hmx_step = 8u;
-            g_ctx.hmx_rc   = lrc;
+        if (lrc != 0) {
+            (void)HAP_compute_res_release(rctx);
+            roar_power_down_clean();
+            roar_memset_zero(&g_ctx, sizeof(g_ctx));
+            out->pwr_mask   = 0u;
+            out->vtcm_bytes = 0u;
+            out->hmx_ok     = 0u;
+            out->hmx_step   = 8u;
+            out->hmx_rc     = lrc;
+            out->status     = 1; /* busy / retry (HMX lock failed; zero leaked resources) */
+            return 0;
         }
+        roar_init_hmx_bias_tile();
+        (void)HAP_compute_res_hmx_unlock(rctx);
+        g_ctx.hmx_locked = 0;
+        g_ctx.hmx_ok     = 1;
+        g_ctx.hmx_step   = 0u;
+        g_ctx.hmx_rc     = 0;
     }
 
     roar_fill_f16_lut();

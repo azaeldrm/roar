@@ -32,7 +32,9 @@ typedef struct {
     uint32_t extra;
 } qurt_thread_attr_t;
 
+#ifdef __hexagon__
 _Static_assert(sizeof(qurt_thread_attr_t) == 36, "qurt_thread_attr_t size");
+#endif
 
 static inline void qurt_thread_attr_init(qurt_thread_attr_t *a) {
     *a = (qurt_thread_attr_t){ .affinity = 255, .timetest = 0xfffe };
