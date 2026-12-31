@@ -522,9 +522,73 @@ fn format_whisper_prompt(hints: &str) -> Option<String> {
     }
 }
 
-fn default_threads() -> usize {
-    thread::available_parallelism()
-        .map_or(4, |n| n.get().clamp(2, 6))
+const SYSFS_CPU_METRICS: &[(&str, &str)] = &[
+    ("cpuinfo_max_freq", "cpufreq/cpuinfo_max_freq"),
+    ("scaling_max_freq", "cpufreq/scaling_max_freq"),
+    ("cpu_capacity", "cpu_capacity"),
+];
+
+/// Probes Linux/Android sysfs per-core topology metrics directly (`cpu0..cpu{cores-1}`,
+/// never listing `/sys/devices/system/cpu`) in priority order so metrics are never mixed:
+///   1. `cpufreq/cpuinfo_max_freq`
+///   2. `cpufreq/scaling_max_freq`
+///   3. `cpu_capacity` (world-readable ARM EAS capacity)
+pub fn probe_cpu_topology_from(cpu_root: &Path, cores: usize) -> (Vec<i64>, &'static str) {
+    if cores == 0 {
+        return (Vec::new(), "none");
+    }
+    for &(source, rel_path) in SYSFS_CPU_METRICS {
+        let mut vals = Vec::with_capacity(cores);
+        let mut all_ok = true;
+        for i in 0..cores {
+            let path = cpu_root.join(format!("cpu{i}")).join(rel_path);
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0);
+            if let Some(v) = parsed {
+                vals.push(v);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok && vals.len() == cores {
+            return (vals, source);
+        }
+    }
+    (Vec::new(), "none")
+}
+
+/// Resolves default thread count from a sysfs CPU directory, falling back to
+/// `cores.clamp(2, 6)` when no consistent per-core metric source is readable.
+pub fn default_threads_from(cpu_root: &Path, cores: usize) -> (usize, &'static str) {
+    if cores == 0 {
+        return (4, "fallback");
+    }
+    let (metrics, source) = probe_cpu_topology_from(cpu_root, cores);
+    if !metrics.is_empty() {
+        let t = roar_core::audio::threads_for(&metrics, cores as i32);
+        (t.max(1) as usize, source)
+    } else {
+        (cores.clamp(2, 6), "fallback")
+    }
+}
+
+fn default_threads() -> (usize, &'static str) {
+    let cores = thread::available_parallelism().map_or(0, |n| n.get());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        default_threads_from(Path::new("/sys/devices/system/cpu"), cores)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if cores == 0 {
+            (4, "fallback")
+        } else {
+            (cores.clamp(2, 6), "fallback")
+        }
+    }
 }
 
 fn load_fallback_chain(
@@ -585,10 +649,10 @@ pub fn engine_load_with_factory_and_cooldown(
     summary: Option<GgufSummary>,
 ) -> RoarResult<Box<RoarEngine>> {
     let t0 = Instant::now();
-    let threads = if threads == 0 {
+    let (threads, thread_source) = if threads == 0 {
         default_threads()
     } else {
-        threads.clamp(1, 8)
+        (threads.clamp(1, 8), "explicit")
     };
 
     let (current_route, loaded_route, loaded_model, npu_dropped, was_fell_back) =
@@ -650,13 +714,19 @@ pub fn engine_load_with_factory_and_cooldown(
         _ => model_info.strict != 0,
     };
 
+    let cpu_simd = roar_cpu::active_simd_name();
     log_info(&format!(
-        "engine load: load_ms={:.1} requested={:?} route={:?} loaded={:?} detail={} npu_dropped={} vocab={}",
+        "engine load: load_ms={:.1} model={} family={} requested={:?} route={:?} loaded={:?} detail={} threads={} topology={} cpu_simd={} npu_dropped={} vocab={}",
         elapsed_ms(t0),
+        model_info.id.to_str().unwrap_or(""),
+        model_info.family.to_str().unwrap_or(""),
         requested_route,
         current_route,
         loaded_route,
         loaded_model.route_detail(),
+        threads,
+        thread_source,
+        cpu_simd,
         npu_dropped,
         i32::from(use_vocab)
     ));
@@ -1550,10 +1620,11 @@ impl RoarEngine {
         };
 
         log_info(&format!(
-            "transcribe: audio={:.2}s route={:?} detail={} fell_back={} wait_ms={:.1} swap_ms={:.1} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} stopped={}",
+            "transcribe: audio={:.2}s route={:?} detail={} threads={} fell_back={} wait_ms={:.1} swap_ms={:.1} mel_ms={:.1} enc_ms={:.1} dec_ms={:.1} total_ms={:.1} stopped={}",
             audio_ms as f64 / 1000.0,
             last_route,
             last_route_detail,
+            self.threads,
             i32::from(fell_back),
             total_wait_ms,
             swap_ms,

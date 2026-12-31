@@ -16,6 +16,7 @@ val pure = listOf(
   "Catalog.kt",
   "Contract.kt",
   "Core.kt",
+  "CpuTopology.kt",
   "RoarEngine.kt",
   "RoarWav.kt",
   "LiveSessionRunner.kt",

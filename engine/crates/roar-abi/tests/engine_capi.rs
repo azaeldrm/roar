@@ -564,6 +564,17 @@ fn multi_piece_emits_piece_info_logs_without_spoken_words() {
 
     assert!(logs.iter().any(|(lvl, msg)| {
         *lvl == ROAR_LOG_INFO
+            && msg.starts_with("engine load:")
+            && msg.contains("threads=")
+            && msg.contains("cpu_simd=")
+            && msg.contains("model=")
+            && msg.contains("family=")
+    }));
+    assert!(logs.iter().any(|(lvl, msg)| {
+        *lvl == ROAR_LOG_INFO && msg.starts_with("transcribe:") && msg.contains("threads=")
+    }));
+    assert!(logs.iter().any(|(lvl, msg)| {
+        *lvl == ROAR_LOG_INFO
             && msg.starts_with("piece=1/2 route=")
             && msg.contains("mel_ms=1.2")
             && msg.contains("enc_ms=10.3")
@@ -584,4 +595,75 @@ fn multi_piece_emits_piece_info_logs_without_spoken_words() {
         assert!(!msg.contains("TOP_SECRET_PIECE_ONE"));
         assert!(!msg.contains("TOP_SECRET_PIECE_TWO"));
     }
+}
+
+#[test]
+fn sysfs_cpu_topology_probe_priority_and_fallback() {
+    use roar::engine::{default_threads_from, probe_cpu_topology_from};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("roar_sysfs_test_{}_{}", std::process::id(), nonce));
+    let _ = fs::remove_dir_all(&base);
+
+    let write_metric = |root: &Path, rel: &str, vals: &[i64]| {
+        for (i, &v) in vals.iter().enumerate() {
+            let p = root.join(format!("cpu{i}")).join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, format!("{v}\n")).unwrap();
+        }
+    };
+
+    // 1. cpuinfo_max_freq takes top priority (Snapdragon 8 Gen 3: 2 little + 5 mid + 1 prime -> 6).
+    let d1 = base.join("case1");
+    let freqs = [2265600, 2265600, 2956800, 2956800, 3148800, 3148800, 3148800, 3398400];
+    let caps = [256, 256, 512, 512, 512, 512, 512, 1024];
+    write_metric(&d1, "cpufreq/cpuinfo_max_freq", &freqs);
+    write_metric(&d1, "cpu_capacity", &caps);
+    let (m1, src1) = probe_cpu_topology_from(&d1, 8);
+    assert_eq!(src1, "cpuinfo_max_freq");
+    assert_eq!(m1, freqs);
+    assert_eq!(default_threads_from(&d1, 8), (6, "cpuinfo_max_freq"));
+
+    // 2. Partial/denied cpuinfo_max_freq falls back cleanly to scaling_max_freq without mixing.
+    let d2 = base.join("case2");
+    write_metric(&d2, "cpufreq/cpuinfo_max_freq", &freqs[..4]); // incomplete!
+    let scaling = [1800000, 1800000, 2400000, 2400000, 2400000, 2400000, 2400000, 3000000];
+    write_metric(&d2, "cpufreq/scaling_max_freq", &scaling);
+    write_metric(&d2, "cpu_capacity", &caps);
+    let (m2, src2) = probe_cpu_topology_from(&d2, 8);
+    assert_eq!(src2, "scaling_max_freq");
+    assert_eq!(m2, scaling);
+    assert_eq!(default_threads_from(&d2, 8), (6, "scaling_max_freq"));
+
+    // 3. Both cpufreq files unavailable -> falls back to world-readable cpu_capacity -> 6 threads.
+    let d3 = base.join("case3");
+    write_metric(&d3, "cpu_capacity", &caps);
+    let (m3, src3) = probe_cpu_topology_from(&d3, 8);
+    assert_eq!(src3, "cpu_capacity");
+    assert_eq!(m3, caps);
+    assert_eq!(default_threads_from(&d3, 8), (6, "cpu_capacity"));
+
+    // 4. Zero/invalid value in cpu_capacity rejects that source -> falls back cleanly.
+    let d4 = base.join("case4");
+    let bad_caps = [0, 256, 512, 512, 512, 512, 512, 1024];
+    write_metric(&d4, "cpu_capacity", &bad_caps);
+    assert_eq!(probe_cpu_topology_from(&d4, 8), (Vec::new(), "none"));
+    assert_eq!(default_threads_from(&d4, 8), (6, "fallback"));
+
+    // 5. All sysfs sources absent -> fallback clamps available cores to 2..=6.
+    let d5 = base.join("case5_missing");
+    assert_eq!(probe_cpu_topology_from(&d5, 8), (Vec::new(), "none"));
+    assert_eq!(default_threads_from(&d5, 8), (6, "fallback"));
+    assert_eq!(default_threads_from(&d5, 4), (4, "fallback"));
+
+    // 6. Active SIMD tier is one of the known non-empty identifiers.
+    let simd = roar_cpu::active_simd_name();
+    assert!(matches!(simd, "i8mm" | "dotprod" | "neon" | "avx2" | "scalar"));
+
+    let _ = fs::remove_dir_all(&base);
 }

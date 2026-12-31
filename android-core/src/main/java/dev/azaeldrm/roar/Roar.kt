@@ -56,7 +56,8 @@ class Roar internal constructor(
         (crashGuard?.isDisabled() == true) || !vulkanTierUsable(app)
       }
       val resolvedThreads = if (options.threads == 0) {
-        Core.threadsFor(readCpuMaxFreqs(), Runtime.getRuntime().availableProcessors())
+        val cores = Runtime.getRuntime().availableProcessors()
+        Core.threadsFor(readCpuMaxFreqs(cores), cores)
       } else {
         options.threads
       }
@@ -142,14 +143,8 @@ class Roar internal constructor(
       return tier != VulkanTier.NONE
     }
 
-    private fun readCpuMaxFreqs(): LongArray = runCatching {
-      val cpuDir = File("/sys/devices/system/cpu")
-      val cpus = cpuDir.listFiles { f -> f.isDirectory && f.name.matches(Regex("cpu\\d+")) }.orEmpty()
-      cpus.mapNotNull { cpu ->
-        val freqFile = File(cpu, "cpufreq/cpuinfo_max_freq")
-        runCatching { freqFile.readText().trim().toLong() }.getOrNull()
-      }.toLongArray()
-    }.getOrDefault(LongArray(0))
+    private fun readCpuMaxFreqs(cores: Int = Runtime.getRuntime().availableProcessors()): LongArray =
+      CpuTopology.probe(cores).metrics
 
     private fun appVersionTag(app: Context): String = runCatching {
       val info = app.packageManager.getPackageInfo(app.packageName, 0)
