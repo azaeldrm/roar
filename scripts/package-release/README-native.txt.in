@@ -23,31 +23,29 @@ Unified Library Design
 ----------------------
 Roar ships a single pure-Rust shared library `libroar.so` per ABI exporting the
 full roar_* C ABI declared in include/roar.h (with internal symbol binding via
--Bsymbolic and zero libc++_shared.so dependency). Select the backend at runtime
-through roar_engine_params.backend:
+-Bsymbolic and zero libc++_shared.so dependency). Select the route at runtime
+through roar_options.route:
 
-  - ROAR_BACKEND_CPU     — CPU engine. Needs only standard Android NDK libraries
-                           (libandroid.so, liblog.so, libm.so, libdl.so, libc.so).
+  - ROAR_ROUTE_CPU  — CPU engine. Needs only standard Android NDK libraries
+                      (libandroid.so, liblog.so, libm.so, libdl.so, libc.so).
 
-  - ROAR_BACKEND_VULKAN  — Vulkan GPU + CPU engine. Loads Android's system
-                           libvulkan.so at runtime via allowlisted dlopen (no
-                           <uses-native-library> needed, and NEVER package
-                           libvulkan.so). Set ep.pipeline_cache_dir to a writable
-                           app cache folder so warm loads reuse compiled pipelines.
+  - ROAR_ROUTE_GPU  — Vulkan GPU + CPU engine. Loads Android's system
+                      libvulkan.so at runtime via allowlisted dlopen (no
+                      <uses-native-library> needed, and NEVER package
+                      libvulkan.so). Set opts.pipeline_cache_dir to a writable
+                      app cache folder so warm loads reuse compiled pipelines.
 
-  - ROAR_BACKEND_HEXAGON — Hexagon v73/v75/v79 NPU + Vulkan GPU + CPU engine.
-                           Needs:
-                             - Android's system libvulkan.so (never packaged)
-                             - The device's libcdsprpc.so: declare
-                               <uses-native-library android:name="libcdsprpc.so" android:required="false" />
-                               in AndroidManifest.xml (never package libcdsprpc.so)
-                             - dsp/libroar_dsp_skel_v{73,75,79}.so extracted to an
-                               app-private directory (never in jniLibs/, verified
-                               against their .sha256 sidecars) and passed in
-                               ep.dsp_lib_dir
-                             - ep.pipeline_cache_dir set to a writable app cache folder
+  - ROAR_ROUTE_NPU  — Hexagon v73/v75/v79 NPU engine. Needs:
+                        - The device's libcdsprpc.so: declare
+                          <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+                          in AndroidManifest.xml (never package libcdsprpc.so)
+                        - dsp/libroar_dsp_skel_v{73,75,79}.so extracted to an
+                          app-private directory (never in jniLibs/, verified
+                          against their .sha256 sidecars) and passed in
+                          opts.dsp_lib_dir
+                        - opts.pipeline_cache_dir set to a writable app cache folder
 
-  - ROAR_BACKEND_AUTO    — Tries Hexagon -> Vulkan GPU -> CPU automatically.
+  - ROAR_ROUTE_AUTO — Tries Hexagon NPU -> Vulkan GPU -> CPU automatically.
 
 Linking from C / C++ (CMake)
 ----------------------------
@@ -72,32 +70,32 @@ C Example (Vulkan and Hexagon)
 
   int transcribe_pcm(const char *model_path, const char *cache_dir,
                      const char *dsp_dir, const float *samples, size_t count) {
-    roar_engine_params ep;
-    roar_engine_params_init(&ep);
-    ep.model_path = model_path;
-    ep.threads = 4;
-    ep.pipeline_cache_dir = cache_dir;
-
-    /* Select backend at runtime (no separate library to link): */
-    ep.backend = ROAR_BACKEND_AUTO; /* tries Hexagon -> Vulkan -> CPU */
-    /* Or force ROAR_BACKEND_VULKAN or ROAR_BACKEND_HEXAGON: */
-    /* ep.backend = ROAR_BACKEND_HEXAGON;                    */
-    /* ep.decoder_backend = ROAR_BACKEND_VULKAN;             */
-    /* ep.dsp_lib_dir = dsp_dir;                             */
+    roar_options opts;
+    roar_options_init(&opts, sizeof(opts));
+    opts.model_path = model_path;
+    opts.route = ROAR_ROUTE_AUTO; /* tries NPU -> GPU -> CPU */
+    opts.threads = 0;             /* 0: engine picks */
+    opts.pipeline_cache_dir = cache_dir;
+    opts.dsp_lib_dir = dsp_dir;
 
     roar_engine *engine = NULL;
-    const char *detail = NULL;
-    if (roar_engine_load(&ep, &engine, &detail) != ROAR_OK) {
-      fprintf(stderr, "roar load failed: %s\n", detail ? detail : "unknown");
+    if (roar_load(&opts, &engine) != ROAR_OK) {
+      fprintf(stderr, "roar load failed: %s\n", roar_last_error());
       return 1;
     }
 
-    roar_result *result = NULL;
-    if (roar_transcribe_long(engine, samples, count, 1, NULL, &result) == ROAR_OK) {
-      puts(roar_result_text(result));
+    roar_transcribe_params tp;
+    roar_transcribe_params_init(&tp, sizeof(tp));
+    tp.samples = samples;
+    tp.sample_count = count;
+
+    roar_result result;
+    roar_result_init(&result, sizeof(result));
+    if (roar_transcribe(engine, &tp, &result) == ROAR_OK && result.text) {
+      puts(result.text);
     }
-    roar_result_free(result);
-    roar_engine_free(engine);
+    roar_result_free(&result);
+    roar_unload(engine);
     return 0;
   }
 

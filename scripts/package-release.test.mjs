@@ -66,9 +66,9 @@ function makeSyntheticAar({ valid = true, includeOpencl = false } = {}) {
       name: "proguard.txt",
       data: [
         "-keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }",
-        "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }",
-        "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }",
-        "-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }",
+        "-keepclassmembers class dev.azaeldrm.roar.NativeLogBridge { void onLog(int, java.lang.String); }",
+        "-keepclassmembers class dev.azaeldrm.roar.NativeHardwareBridge { void onEvent(int, int, int, long, double); }",
+        "-keepclassmembers class dev.azaeldrm.roar.TranscribeListener { boolean onText(java.lang.String, java.lang.String); }",
       ].join("\n") + "\n",
     });
   }
@@ -198,8 +198,9 @@ test("packages all 5 release artifacts with verified layout, checksums, README-n
     assert.match(readmeNative, /libroar_dsp_skel_v75\.so/);
     assert.match(readmeNative, /libroar_dsp_skel_v79\.so/);
     assert.doesNotMatch(readmeNative, /libroar_opencl|SpeechOpencl|libroar_vulkan|libroar_hexagon|libggml-htp/);
-    assert.match(readmeNative, /ROAR_BACKEND_VULKAN/);
-    assert.match(readmeNative, /ROAR_BACKEND_HEXAGON/);
+    assert.match(readmeNative, /ROAR_ROUTE_GPU/);
+    assert.match(readmeNative, /ROAR_ROUTE_NPU/);
+    assert.match(readmeNative, /ROAR_ROUTE_AUTO/);
     assert.match(readmeNative, /pipeline_cache_dir/);
     assert.match(readmeNative, /dsp_lib_dir/);
     assert.match(readmeNative, /-ProarPrebuiltDir/);

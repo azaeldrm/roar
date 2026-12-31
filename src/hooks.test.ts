@@ -198,7 +198,7 @@ describe("barrel import safety (`src/index.ts`)", () => {
     expect(afterStart.status).toBe("idle");
     expect(afterStart.error).toBeInstanceOf(roar.VoiceError);
     expect(afterStart.error?.code).toBe("noModel");
-    expect(() => roar.RoarVoice.npuSupported()).toThrow(/not available/);
+    expect(() => roar.RoarVoice.isSupported("NPU")).toThrow(/not available/);
   });
 });
 
@@ -209,7 +209,7 @@ describe("React hooks (`useModelStates` and `useVoiceEngine`)", () => {
     jest.clearAllMocks();
     clearListeners();
     RoarVoice.modelState.mockImplementation(withReady());
-    RoarVoice.npuSupported.mockReturnValue(true);
+    RoarVoice.isSupported.mockReturnValue(true);
   });
 
   afterEach(() => {
@@ -356,7 +356,7 @@ describe("useRoarDictation", () => {
     const errored = rerenderCurrent<roar.RoarDictation<"whisper">>();
     expect(errored.status).toBe("idle");
     expect(errored.error).toBeInstanceOf(roar.VoiceError);
-    expect(errored.error?.code).toBe("silent");
+    expect(errored.error?.code).toBe("input");
 
     RoarVoice.start.mockResolvedValueOnce(undefined);
     await errored.start();
@@ -370,7 +370,7 @@ describe("useRoarDictation", () => {
       model: "whisper",
       hints: "first-hint",
       onHeard: onHeard1,
-      errorLines: { silent: "First silent" },
+      errorLines: { input: "First input" },
     };
 
     const first = renderHook(() => roar.useRoarDictation(props));
@@ -382,7 +382,7 @@ describe("useRoarDictation", () => {
       hints: () => "latest-hint",
       onHeard: onHeard2,
       postProcess: (s) => s.toUpperCase(),
-      errorLines: { silent: "Latest silent" },
+      errorLines: { input: "Latest input" },
     };
     RoarVoice.modelState.mockImplementation(withReady("whisper", "nano"));
     const second = rerenderCurrent<roar.RoarDictation<roar.AnyModelId>>();
@@ -410,8 +410,8 @@ describe("useRoarDictation", () => {
     RoarVoice.stop.mockResolvedValueOnce(heard("   ", "nano"));
     await expect(stop()).resolves.toBeNull();
     expect(rerenderCurrent<roar.RoarDictation<roar.AnyModelId>>().error).toMatchObject({
-      code: "silent",
-      message: "Latest silent",
+      code: "input",
+      message: "Latest input",
     });
   });
 
@@ -623,7 +623,7 @@ describe("useRoarDictation", () => {
     await startEntered;
     unmountHook();
     expect(RoarVoice.cancel).toHaveBeenCalledTimes(1);
-    rejectStart(Object.assign(new Error("mic failed"), { code: "mic" }));
+    rejectStart(Object.assign(new Error("mic failed"), { code: "hardwareFailed" }));
     await expect(startP).resolves.toBeUndefined();
     expect(setStateAfterUnmountCount).toBe(0);
   });

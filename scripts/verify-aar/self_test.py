@@ -340,38 +340,39 @@ add_case(
     r"Missing proguard\.txt",
 )
 
-# 19. proguard.txt missing SpeechHexagon keep rule
+# 19. proguard.txt missing NativeHardwareBridge keep rule
 add_case(
-    "proguard_missing_class",
+    "proguard_missing_hardware_bridge",
     lambda e: e.__setitem__(
         "proguard.txt",
-        "\n".join(l for l in e["proguard.txt"].decode("utf-8").splitlines() if "SpeechHexagon" not in l).encode("utf-8"),
+        "\n".join(l for l in e["proguard.txt"].decode("utf-8").splitlines() if "NativeHardwareBridge" not in l).encode("utf-8"),
     ),
-    r"proguard\.txt does not keep dev\.azaeldrm\.roar\.SpeechHexagon",
+    r"proguard\.txt does not keep dev\.azaeldrm\.roar\.NativeHardwareBridge",
 )
 
-# 19b. proguard.txt missing SpeechVulkan keep rule
+# 19b. proguard.txt missing TranscribeListener keep rule
 add_case(
-    "proguard_missing_vulkan",
+    "proguard_missing_transcribe_listener",
     lambda e: e.__setitem__(
         "proguard.txt",
-        "\n".join(l for l in e["proguard.txt"].decode("utf-8").splitlines() if "SpeechVulkan" not in l).encode("utf-8"),
+        "\n".join(l for l in e["proguard.txt"].decode("utf-8").splitlines() if "TranscribeListener" not in l).encode("utf-8"),
     ),
-    r"proguard\.txt does not keep dev\.azaeldrm\.roar\.SpeechVulkan",
+    r"proguard\.txt does not keep dev\.azaeldrm\.roar\.TranscribeListener",
 )
 
-# 19c. proguard.txt retaining stale SpeechOpencl keep rule
-add_case(
-    "proguard_stale_opencl",
-    lambda e: e.__setitem__(
-        "proguard.txt",
-        (
-            e["proguard.txt"].decode("utf-8").rstrip("\n")
-            + "\n-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }\n"
-        ).encode("utf-8"),
-    ),
-    r"proguard\.txt must not keep retired dev\.azaeldrm\.roar\.SpeechOpencl",
-)
+# 19c. proguard.txt retaining stale legacy keep rules
+for stale_cls in ("SpeechOpencl", "SpeechCpu", "SpeechVulkan", "SpeechHexagon"):
+    add_case(
+        f"proguard_stale_{stale_cls.lower()}",
+        lambda e, cls=stale_cls: e.__setitem__(
+            "proguard.txt",
+            (
+                e["proguard.txt"].decode("utf-8").rstrip("\n")
+                + f"\n-keepclasseswithmembernames class dev.azaeldrm.roar.{cls} {{ native <methods>; }}\n"
+            ).encode("utf-8"),
+        ),
+        rf"proguard\.txt must not keep retired dev\.azaeldrm\.roar\.{stale_cls}",
+    )
 
 # 20. Missing attribution file in classes.jar
 add_case(

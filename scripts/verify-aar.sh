@@ -34,8 +34,8 @@ Verifies a Roar Android AAR against all release invariants:
      path leaks (or zero assets/dsp/ entries with --no-hexagon)
   8. AndroidManifest.xml declares libcdsprpc.so with required="false" and does not
      declare retired libOpenCL.so
-  9. proguard.txt keeps Core, SpeechCpu, SpeechVulkan, and SpeechHexagon (and does not
-     keep retired SpeechOpencl)
+  9. proguard.txt keeps Core, NativeLogBridge, NativeHardwareBridge, and
+     TranscribeListener (and does not keep retired SpeechOpencl/SpeechCpu/SpeechVulkan/SpeechHexagon)
  10. classes.jar present and contains non-empty META-INF/roar/{LICENSE,NOTICE,LICENSES.md}
  11. Both libroar.so libraries export exactly the roar_* functions from roar.h plus
      JNI symbols

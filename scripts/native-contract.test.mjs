@@ -1,6 +1,7 @@
 // Verifies that Roar's Kotlin native module (RoarVoiceModule.kt + android-core), its TypeScript declaration (src/native.ts),
 // its generated catalog (src/catalog.ts), its exported test mock (src/testing/mock.ts), and core/models.json agree on every
-// Function, AsyncFunction, Event, error code, payload map key, ModelId, and model byte size.
+// Function, AsyncFunction, Event, error code (including all 12 Draft 7 camelCase ErrorKind codes), payload map key
+// (including onHardwareEvent, ModelInfo, Heard, TranscribeFileResult), ModelId, and model byte size.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -10,6 +11,21 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (p) => readFileSync(join(root, p), "utf8");
 const sorted = (xs) => [...new Set(xs)].sort();
+
+const DRAFT7_ERROR_CODES = sorted([
+  "invalidUse",
+  "outOfMemory",
+  "modelInvalid",
+  "hardwareFailed",
+  "npuBusy",
+  "engineBusy",
+  "cancelled",
+  "timeout",
+  "input",
+  "inputTooLong",
+  "permission",
+  "internal",
+]);
 
 function readKotlin() {
   const dirs = ["android/src/main/java", "android-core/src/main/java"];
@@ -60,6 +76,16 @@ function parseKotlinMapKeys(moduleKt, anchorRegex, label) {
   return keys;
 }
 
+function parseErrorKindCamelCase(contractKt) {
+  const m = /enum\s+class\s+ErrorKind[\s\S]*?val\s+camelCase:\s*String\s*get\(\)\s*=\s*when\s*\(this\)\s*\{([\s\S]*?)\}/.exec(
+    contractKt,
+  );
+  assert.ok(m, "could not locate ErrorKind.camelCase block in Contract.kt");
+  const codes = sorted([...m[1].matchAll(/->\s*"(\w+)"/g)].map((x) => x[1]));
+  assert.ok(codes.length > 0, "parsed 0 ErrorKind camelCase codes from Contract.kt");
+  return codes;
+}
+
 function parseTsObjectKeys(ts, typeName) {
   const m = new RegExp(`export\\s+type\\s+${typeName}(?:\\s*<[^>{};]+>)?\\s*=\\s*\\{([\\s\\S]*?)\\};`).exec(ts);
   assert.ok(m, `could not locate 'export type ${typeName} = { ... };' in src/native.ts`);
@@ -74,7 +100,7 @@ function parseTsObjectKeys(ts, typeName) {
   return keys;
 }
 
-function parseNativeContract(kt, moduleKt) {
+function parseNativeContract(kt, moduleKt, contractKt) {
   const fns = Object.fromEntries(
     [...kt.matchAll(/\b(Async)?Function\("(\w+)"\)/g)].map(([, a, n]) => [n, a ? "async" : "sync"]),
   );
@@ -85,25 +111,31 @@ function parseNativeContract(kt, moduleKt) {
   );
   assert.ok(events.length > 0, "parsed 0 native events from Kotlin sources");
 
-  const codes = sorted(
-    [
-      ...kt.matchAll(
-        /\b(?:CodedException|CoordinatorError|EngineError|RoarException|reject)\((?:if \([^)]*\)\s*)?"(\w+)"(?:\s*else\s*"(\w+)")?/g,
-      ),
-    ].flatMap(([, a, b]) => (b ? [a, b] : [a])),
-  );
+  const errorKindCodes = parseErrorKindCamelCase(contractKt);
+  const literalCodes = [
+    ...kt.matchAll(
+      /\b(?:CodedException|ModelStoreException)\((?:if \([^)]*\)\s*)?"(\w+)"(?:\s*else\s*"(\w+)")?/g,
+    ),
+  ].flatMap(([, a, b]) => (b ? [a, b] : [a]));
+  const codes = sorted([...errorKindCodes, ...literalCodes]);
   assert.ok(codes.length > 0, "parsed 0 native error codes from Kotlin sources");
 
   const payloads = {
     ModelState: parseKotlinMapKeys(moduleKt, /fun\s+ModelState\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/, "ModelState.toMap"),
-    Heard: parseKotlinMapKeys(moduleKt, /fun\s+Heard\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/, "Heard.toMap"),
+    ModelInfo: parseKotlinMapKeys(moduleKt, /fun\s+ModelInfo\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/, "ModelInfo.toMap"),
+    Heard: parseKotlinMapKeys(moduleKt, /fun\s+TranscribeResult\.toHeardMap\([^)]*\)[^{=]*=\s*mapOf\(/, "TranscribeResult.toHeardMap"),
     transcribeFile: parseKotlinMapKeys(
       moduleKt,
-      /AsyncFunction\("transcribeFile"\)[\s\S]*?promise\.resolve\(\s*mapOf\(/,
-      "transcribeFile",
+      /fun\s+TranscribeResult\.toFileMap\([^)]*\)[^{=]*=\s*mapOf\(/,
+      "TranscribeResult.toFileMap",
     ),
     onLevel: parseKotlinMapKeys(moduleKt, /sendEvent\("onLevel"\s*,\s*mapOf\(/, "onLevel"),
     onTranscript: parseKotlinMapKeys(moduleKt, /sendEvent\("onTranscript"\s*,\s*mapOf\(/, "onTranscript"),
+    onHardwareEvent: parseKotlinMapKeys(
+      moduleKt,
+      /fun\s+HardwareEvent\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/,
+      "HardwareEvent.toMap",
+    ),
   };
 
   const startMatch = /AsyncFunction\("start"\)\s*\{([^>]*?)->/.exec(moduleKt);
@@ -111,9 +143,9 @@ function parseNativeContract(kt, moduleKt) {
   const startParams = startMatch[1]
     .split(",")
     .map((p) => p.trim().split(":")[0]?.trim())
-    .filter(Boolean);
+    .filter((p) => p && p !== "promise");
 
-  return { fns, events, codes, payloads, startParams };
+  return { fns, events, errorKindCodes, codes, payloads, startParams };
 }
 
 function parseWrapperContract(ts) {
@@ -131,11 +163,15 @@ function parseWrapperContract(ts) {
   const events = sorted([...body.matchAll(/addListener\(event: "(\w+)"/g)].map((x) => x[1]));
   assert.ok(events.length > 0, "parsed 0 wrapper events from src/native.ts");
 
-  const codes = sorted(
-    [...ts.matchAll(/export type \w*ErrorCode\w*\s*=\s*([\s\S]*?);/g)].flatMap(([, u]) =>
-      [...u.matchAll(/"(\w+)"/g)].map((x) => x[1]),
-    ),
-  );
+  const coreCodesMatch = /export type CoreErrorCode\s*=\s*([\s\S]*?);/.exec(ts);
+  assert.ok(coreCodesMatch, "could not locate 'export type CoreErrorCode = ...;' in src/native.ts");
+  const coreCodes = sorted([...coreCodesMatch[1].matchAll(/"(\w+)"/g)].map((x) => x[1]));
+
+  const storeCodesMatch = /export type ModelStoreErrorCode\s*=\s*([\s\S]*?);/.exec(ts);
+  assert.ok(storeCodesMatch, "could not locate 'export type ModelStoreErrorCode = ...;' in src/native.ts");
+  const storeCodes = sorted([...storeCodesMatch[1].matchAll(/"(\w+)"/g)].map((x) => x[1]));
+
+  const codes = sorted([...coreCodes, ...storeCodes]);
   assert.ok(codes.length > 0, "parsed 0 error codes from src/native.ts");
 
   const modelIdsMatch = /export type ModelId\s*=\s*([\s\S]*?);/.exec(ts);
@@ -145,10 +181,12 @@ function parseWrapperContract(ts) {
 
   const payloads = {
     ModelState: parseTsObjectKeys(ts, "ModelState"),
+    ModelInfo: parseTsObjectKeys(ts, "ModelInfo"),
     Heard: parseTsObjectKeys(ts, "Heard"),
     transcribeFile: parseTsObjectKeys(ts, "TranscribeFileResult"),
     onLevel: parseTsObjectKeys(ts, "LevelEvent"),
     onTranscript: parseTsObjectKeys(ts, "TranscriptEvent"),
+    onHardwareEvent: parseTsObjectKeys(ts, "HardwareEvent"),
   };
 
   const startMatch = /^ {2}start\(([^)]*)\):\s*Promise</m.exec(body);
@@ -158,7 +196,7 @@ function parseWrapperContract(ts) {
     .map((p) => p.trim().split(/[?:]/)[0]?.trim())
     .filter(Boolean);
 
-  return { fns, events, codes, modelIds, payloads, startParams };
+  return { fns, events, coreCodes, storeCodes, codes, modelIds, payloads, startParams };
 }
 
 function parseNumericRecord(body, label) {
@@ -214,7 +252,11 @@ function parseModelsJsonContract(jsonText) {
 }
 
 const nativeContract = () =>
-  parseNativeContract(readKotlin(), read("android/src/main/java/dev/azaeldrm/roar/RoarVoiceModule.kt"));
+  parseNativeContract(
+    readKotlin(),
+    read("android/src/main/java/dev/azaeldrm/roar/RoarVoiceModule.kt"),
+    read("android-core/src/main/java/dev/azaeldrm/roar/Contract.kt"),
+  );
 const wrapperContract = () => parseWrapperContract(read("src/native.ts"));
 const mockContract = () => parseMockContract(read("src/testing/mock.ts"), read("src/catalog.ts"));
 const modelsJsonContract = () => parseModelsJsonContract(read("core/models.json"));
@@ -224,6 +266,7 @@ test("RoarVoice: Kotlin module, TypeScript wrapper, and mock expose identical fu
   const w = wrapperContract();
   assert.deepEqual(w.fns, k.fns, "src/native.ts must list every Function (sync) and AsyncFunction (Promise) in RoarVoiceModule.kt");
   assert.deepEqual(w.events, k.events, "src/native.ts must declare an addListener overload for every Event in RoarVoiceModule.kt");
+  assert.ok(w.events.includes("onHardwareEvent"), "RoarVoice must expose onHardwareEvent");
   assert.deepEqual(
     mockContract().keys,
     sorted([...Object.keys(k.fns), ...(k.events.length ? ["addListener"] : [])]),
@@ -231,31 +274,39 @@ test("RoarVoice: Kotlin module, TypeScript wrapper, and mock expose identical fu
   );
 });
 
-test("RoarVoice: Kotlin error codes and TypeScript VoiceErrorCode match in both directions", () => {
+test("RoarVoice: Kotlin error codes and TypeScript CoreErrorCode + ModelStoreErrorCode match Draft 7 in both directions", () => {
   const k = nativeContract();
   const w = wrapperContract();
+  assert.deepEqual(k.errorKindCodes, DRAFT7_ERROR_CODES, "Contract.kt ErrorKind.camelCase must match Draft 7 error codes");
+  assert.deepEqual(w.coreCodes, DRAFT7_ERROR_CODES, "src/native.ts CoreErrorCode must match Draft 7 error codes");
   assert.deepEqual(
     w.codes,
     k.codes,
-    "VoiceErrorCode in src/native.ts must match the exact set of error codes rejected by Kotlin (both ways)",
+    "CoreErrorCode | ModelStoreErrorCode in src/native.ts must match the exact set of error codes rejected by Kotlin (both ways)",
   );
 });
 
-test("RoarVoice: RoarVoiceModule.kt payload map keys match TypeScript types", () => {
+test("RoarVoice: RoarVoiceModule.kt payload map keys match TypeScript types (incl. Draft 7 fields & onHardwareEvent)", () => {
   const k = nativeContract();
   const w = wrapperContract();
   assert.deepEqual(k.payloads.ModelState, w.payloads.ModelState, "ModelState.toMap() keys must match TS ModelState");
-  assert.deepEqual(k.payloads.Heard, w.payloads.Heard, "Heard.toMap() keys must match TS Heard");
+  assert.deepEqual(k.payloads.ModelInfo, w.payloads.ModelInfo, "ModelInfo.toMap() keys must match TS ModelInfo");
+  assert.deepEqual(k.payloads.Heard, w.payloads.Heard, "TranscribeResult.toHeardMap() keys must match TS Heard");
   assert.deepEqual(
     k.payloads.transcribeFile,
     w.payloads.transcribeFile,
-    "transcribeFile map keys must match TS TranscribeFileResult",
+    "TranscribeResult.toFileMap() keys must match TS TranscribeFileResult",
   );
   assert.deepEqual(k.payloads.onLevel, w.payloads.onLevel, "onLevel map keys must match TS LevelEvent");
   assert.deepEqual(
     k.payloads.onTranscript,
     w.payloads.onTranscript,
     "onTranscript map keys must match TS TranscriptEvent",
+  );
+  assert.deepEqual(
+    k.payloads.onHardwareEvent,
+    w.payloads.onHardwareEvent,
+    "HardwareEvent.toMap() keys must match TS HardwareEvent",
   );
   assert.deepEqual(w.startParams, k.startParams, "src/native.ts start() params must match RoarVoiceModule.kt");
   assert.deepEqual(mockContract().startParams, k.startParams, "src/testing/mock.ts start() params must match RoarVoiceModule.kt");
@@ -268,7 +319,8 @@ test("RoarVoice: ModelId union and mock SIZES match core/models.json", () => {
 });
 
 test("contract parsers fail loudly when declarations are missing or empty", () => {
-  assert.throws(() => parseNativeContract("", ""), /parsed 0 native functions/);
+  assert.throws(() => parseNativeContract("", "", ""), /parsed 0 native functions/);
+  assert.throws(() => parseErrorKindCamelCase(""), /could not locate ErrorKind\.camelCase/);
   assert.throws(() => parseKotlinMapKeys("", /mapOf\(/, "ModelState"), /could not locate/);
   assert.throws(() => parseKotlinMapKeys("mapOf()", /mapOf\(/, "ModelState"), /parsed 0 payload keys/);
   assert.throws(() => parseWrapperContract(""), /could not locate 'type Native/);

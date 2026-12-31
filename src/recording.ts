@@ -290,6 +290,7 @@ export function createRecorder<M extends AnyModelId = ModelId>(
         heard = (await requireNative().stop(expected || null)) as Heard<M> | null;
       } catch (e) {
         if (hadLive && liveOp === myLiveOp) resetLive();
+        if ((e as { code?: unknown })?.code === "cancelled") return null;
         throw toVoiceError(e, options.errorLines);
       } finally {
         if (nativeOwner === stopOp) nativeOwner = null;
@@ -303,7 +304,7 @@ export function createRecorder<M extends AnyModelId = ModelId>(
       if (hadLive && liveOp === myLiveOp) resetLive();
       if (heard == null) return null;
       const said = heard.text.trim();
-      if (!said) throw new VoiceError("silent", lines.silent);
+      if (!said) throw new VoiceError("input", lines.input);
       // Run consumer callbacks outside the native catch so app bugs are never disguised as transcription failures.
       options.onHeard?.(heard);
       if (!hadLive) return postProcess(said, expected, heard);

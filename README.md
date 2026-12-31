@@ -1,6 +1,6 @@
 # roar
 
-On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-2, 62 `roar_*` exports), a unified **`2.44 MiB` (`2.56 MB`) Android AAR** (`android-core/`, `~1.8 MiB` with `-ProarHexagon=false`, `2.3 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
+On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-1, 62 `roar_*` exports implementing the shared Draft 7 engine contract), a unified **`2.44 MiB` (`2.56 MB`) Android AAR** (`android-core/`, `~1.8 MiB` with `-ProarHexagon=false`, `2.3 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
 
 Everything runs **100% locally on the device**. No audio or transcript text ever leaves the device or is written to Android logs.
 
@@ -130,7 +130,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete file map.
 | Folder | What it is | Depends on |
 |---|---|---|
 | [`engine/`](engine/) | 100% pure-Rust Cargo workspace (zero external Cargo dependencies): `roar-core` (GGUF, mel, chunker, merging, live text, tokenizer, PhraseBoost, catalog), `roar-cpu`, `roar-vulkan` (custom mobile Vulkan 1.1+ compute shaders), `roar-hexagon` (zero-SDK FastRPC host), `roar-abi` (unified `libroar.so` + optional zero-dep `jni` feature), plus `engine/shaders/` and `engine/dsp/roar_dsp/`. | None (std only; NDK `glslc` for shaders, LLVM Hexagon for DSP skeletons) |
-| [`core/`](core/) | Public C ABI header ([`core/include/roar.h`](core/include/roar.h), ABI-2, 62 `roar_*` functions including `roar_live_*`) and single catalog source [`core/models.json`](core/models.json). | — |
+| [`core/`](core/) | Public C ABI header ([`core/include/roar.h`](core/include/roar.h), ABI-1, 62 `roar_*` functions implementing the shared Draft 7 engine contract) and single catalog source [`core/models.json`](core/models.json). | — |
 | [`android-core/`](android-core/) | Plain Android library (no Expo, no React): Kotlin `Roar` API, microphone, downloads, DSP asset extraction, NPU/GPU/CPU routing and fallback, and Gradle Rust/DSP build (`gradle/roar-native.gradle`). | `engine/`, `core/include/roar.h` |
 | [`android/`](android/) + `src/` | Expo module `RoarVoice` and the TypeScript SDK: a thin adapter over `Roar`. | `android-core/` |
 | [`bindings/`](bindings/) | Language connectors: Go, Rust, Dart/Flutter, and Blood. See [Language Connectors](#language-connectors). | C ABI (`core/include/roar.h`); the Flutter plugin also uses `android-core/` |
@@ -149,7 +149,7 @@ Expo autolinking sees only `android/`, which compiles `android-core/`'s sources 
   - **Custom mobile Vulkan 1.1+ compute shaders** (`engine/shaders/`) compiled to SPIR-V at build time with the Android NDK's bundled `glslc` (no external Vulkan SDK or header archives needed).
   - **Multi-gen zero-SDK Hexagon DSP skeletons** (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so` + `.sha256` sidecars, Snapdragon 8 Gen 2 / Gen 3 / Elite) compiled with the pinned upstream Apache-2.0 LLVM Hexagon toolchain and unpacked and SHA-256 verified into app private storage on first load. No proprietary Qualcomm SDK or runtime is linked or packaged.
   - Every library is checked by `scripts/verify-aar.sh` and `scripts/release-apk-check.sh` for 16 KB `PT_LOAD` alignment, exact `DT_NEEDED`, exact symbol exports, forbidden imports (`fork`, `execlp`, `execve`, `prctl`, `system`), and zero build-machine path leaks (`--remap-path-prefix` / `-ffile-prefix-map`).
-- **Transcribe while talking & Live Text** (`engine/crates/roar-core/src/audio/`, `Session.kt`, `Recorder.kt`):
+- **Transcribe while talking & Live Text** (`engine/crates/roar-core/src/audio/`, `LiveSessionRunner.kt`, `Recorder.kt`):
   - The causal 50 ms chunker (`roar_chunker`) cuts at natural pauses (>= 350 ms below adaptive noise floor after 12 s) or 30 s lowest-energy safety valve (with 1 s overlap), while keeping a fixed speech threshold (RMS 0.004) for leading/trailing speech edge preservation.
   - Carries detected language from piece 0 across subsequent pieces (Whisper), merges overlap cuts and mid-sentence thinking pauses (`roar_merge_texts`), and performs automatic route fallback (NPU → GPU → CPU) on the same model without losing or duplicating audio.
   - [Live Text](#live-text) (`engine/crates/roar-core/src/audio/live.rs`) is one engine-free state machine shared by every layer: it uses `LocalAgreement-2` to lock words early, retries blank results, and guarantees that committed text never changes.
@@ -647,8 +647,8 @@ off();
 | Import | Contents |
 |---|---|
 | `roar` | Full SDK barrel (native bridge, models, custom registration/mirrors, hints, spelling, recorder, hooks) |
-| `roar/native` | Raw Expo native module (`RoarVoice`) and TypeScript types (`ModelId`, `CustomModelId`, `AnyModelId`, `CustomModel`, `DownloadOptions`, `ModelState`, `Heard`, `VoiceErrorCode`) |
-| `roar/models` | Capability probes (`npuSupported`, `vulkanSupported`, `gpuSupported`), catalog helpers, `registerModel`, `unregisterModel`, `registeredModels`, `setModelMirror`, `downloadModel`, `deleteModel`, formatting helpers |
+| `roar/native` | Raw Expo native module (`RoarVoice`) and TypeScript types (`ModelId`, `CustomModelId`, `AnyModelId`, `CustomModel`, `DownloadOptions`, `ModelState`, `ModelInfo`, `LoadOptions`, `Route`, `HardwareEvent`, `HardwareEventType`, `HardwareReason`, `Heard`, `CoreErrorCode`, `ModelStoreErrorCode`, `VoiceErrorCode`) |
+| `roar/models` | Capability probes (`isSupported`, `npuSupported`, `vulkanSupported`, `gpuSupported`), catalog helpers, `registerModel`, `unregisterModel`, `registeredModels`, `setModelMirror`, `downloadModel`, `deleteModel`, formatting helpers |
 | `roar/hints` | `buildHints`, `techWords`, `tokensIn`, `recentTexts`, `HINT_BUDGET` |
 | `roar/spelling` | `fixSpelling`, `isOrdinary` (with SCOWL English word list) |
 | `roar/recording` | `createRecorder`, `defaultPostProcess`, `insertSaid`, `VoiceError`, `VOICE_LINES`, `toVoiceError` |

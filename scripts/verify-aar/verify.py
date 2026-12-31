@@ -392,24 +392,28 @@ with zf:
         except Exception as exc:
             errors.append(f"Failed to parse AndroidManifest.xml: {exc}")
 
-    # 9. proguard.txt present and keeps Core, SpeechCpu, SpeechVulkan, SpeechHexagon (and no SpeechOpencl).
+    # 9. proguard.txt present and keeps Core, NativeLogBridge, NativeHardwareBridge, TranscribeListener (and no stale legacy classes).
     if "proguard.txt" not in name_set:
         errors.append("Missing proguard.txt (consumer rules) in AAR")
     else:
         pg_text = zf.read("proguard.txt").decode("utf-8", errors="replace")
         pg_lines = [line.strip() for line in pg_text.splitlines() if line.strip() and not line.strip().startswith("#")]
         pg_ok = True
-        for cls in ("Core", "SpeechCpu", "SpeechVulkan", "SpeechHexagon"):
+        for cls in ("Core", "NativeLogBridge", "NativeHardwareBridge", "TranscribeListener"):
             pat = re.compile(rf"-keep\S*\b.*\bdev\.azaeldrm\.roar\.{cls}\b")
             if not any(pat.search(line) for line in pg_lines):
                 errors.append(f"proguard.txt does not keep dev.azaeldrm.roar.{cls}")
                 pg_ok = False
-        stale_opencl_pat = re.compile(r"\b(?:dev\.azaeldrm\.roar\.)?SpeechOpencl\b")
-        if any(stale_opencl_pat.search(line) for line in pg_lines):
-            errors.append("proguard.txt must not keep retired dev.azaeldrm.roar.SpeechOpencl")
-            pg_ok = False
+        for stale_cls in ("SpeechOpencl", "SpeechCpu", "SpeechVulkan", "SpeechHexagon"):
+            stale_pat = re.compile(rf"\b(?:dev\.azaeldrm\.roar\.)?{stale_cls}\b")
+            if any(stale_pat.search(line) for line in pg_lines):
+                errors.append(f"proguard.txt must not keep retired dev.azaeldrm.roar.{stale_cls}")
+                pg_ok = False
         if pg_ok:
-            print("  OK [9/11]: proguard.txt keeps Core, SpeechCpu, SpeechVulkan, and SpeechHexagon (no SpeechOpencl)")
+            print(
+                "  OK [9/11]: proguard.txt keeps Core, NativeLogBridge, NativeHardwareBridge, "
+                "and TranscribeListener (no stale SpeechOpencl/SpeechCpu/SpeechVulkan/SpeechHexagon)"
+            )
 
     # 10. classes.jar present and contains non-empty META-INF/roar/{LICENSE,NOTICE,LICENSES.md}.
     if "classes.jar" not in name_set:

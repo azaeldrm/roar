@@ -26,9 +26,9 @@ const VALID_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 
 const VALID_PROGUARD = `
 -keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }
--keepclasseswithmembernames class dev.azaeldrm.roar.SpeechCpu { native <methods>; }
--keepclasseswithmembernames class dev.azaeldrm.roar.SpeechVulkan { native <methods>; }
--keepclasseswithmembernames class dev.azaeldrm.roar.SpeechHexagon { native <methods>; }
+-keepclassmembers class dev.azaeldrm.roar.NativeLogBridge { void onLog(int, java.lang.String); }
+-keepclassmembers class dev.azaeldrm.roar.NativeHardwareBridge { void onEvent(int, int, int, long, double); }
+-keepclassmembers class dev.azaeldrm.roar.TranscribeListener { boolean onText(java.lang.String, java.lang.String); }
 `;
 
 function makeClassesJar(extra = []) {
@@ -50,10 +50,10 @@ const DSP_SKELS = [
 function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
   const roarSyms = [
     ...ROAR_FUNCS,
-    "Java_dev_azaeldrm_roar_Core_abiVersion",
-    "Java_dev_azaeldrm_roar_SpeechCpu_load",
-    "Java_dev_azaeldrm_roar_SpeechVulkan_load",
-    "Java_dev_azaeldrm_roar_SpeechHexagon_load",
+    "JNI_OnLoad",
+    "Java_dev_azaeldrm_roar_Core_nativeNextJob",
+    "Java_dev_azaeldrm_roar_Core_nativeIsSupported",
+    "Java_dev_azaeldrm_roar_Core_nativeEngineLoad",
   ];
   // Include a legitimate Android /data/local/tmp/ string to verify it does not false-positive as /tmp/.
   const benignDevicePath = Buffer.from("\0/data/local/tmp/roar-dsp\0", "utf8");
@@ -376,22 +376,24 @@ test("rejects manifest, proguard, and attribution violations", () => {
     ),
   );
   assert.notEqual(rPg.status, 0);
-  assert.match(rPg.stderr, /SpeechCpu/);
-  assert.match(rPg.stderr, /SpeechVulkan/);
-  assert.match(rPg.stderr, /SpeechHexagon/);
+  assert.match(rPg.stderr, /NativeLogBridge/);
+  assert.match(rPg.stderr, /NativeHardwareBridge/);
+  assert.match(rPg.stderr, /TranscribeListener/);
 
-  const rPgStaleOpencl = runVerify(
-    defaultAarEntries().map((e) =>
-      e.name === "proguard.txt"
-        ? {
-            ...e,
-            data: `${VALID_PROGUARD}-keepclasseswithmembernames class dev.azaeldrm.roar.SpeechOpencl { native <methods>; }\n`,
-          }
-        : e,
-    ),
-  );
-  assert.notEqual(rPgStaleOpencl.status, 0);
-  assert.match(rPgStaleOpencl.stderr, /must not keep retired dev\.azaeldrm\.roar\.SpeechOpencl/);
+  for (const staleCls of ["SpeechOpencl", "SpeechCpu", "SpeechVulkan", "SpeechHexagon"]) {
+    const rPgStale = runVerify(
+      defaultAarEntries().map((e) =>
+        e.name === "proguard.txt"
+          ? {
+              ...e,
+              data: `${VALID_PROGUARD}-keepclasseswithmembernames class dev.azaeldrm.roar.${staleCls} { native <methods>; }\n`,
+            }
+          : e,
+      ),
+    );
+    assert.notEqual(rPgStale.status, 0, `expected failure for stale ${staleCls}`);
+    assert.match(rPgStale.stderr, new RegExp(`must not keep retired dev\\.azaeldrm\\.roar\\.${staleCls}`));
+  }
 
   const rEmptyNotice = runVerify(
     defaultAarEntries().map((e) =>

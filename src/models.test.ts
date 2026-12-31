@@ -29,9 +29,7 @@ describe("models and engine selection", () => {
   beforeEach(() => {
     installRoarMock();
     jest.clearAllMocks();
-    RoarVoice.npuSupported.mockReturnValue(false);
-    RoarVoice.gpuSupported.mockReturnValue(true);
-    RoarVoice.vulkanSupported.mockReturnValue(true);
+    RoarVoice.isSupported.mockImplementation((route) => route !== "NPU");
   });
 
   afterAll(() => {
@@ -54,7 +52,7 @@ describe("models and engine selection", () => {
     expect(chooseEngine({ ...base, prefer: "cohere2b", npu: false })).toBe("whisper");
     // Defaults npu to npuSupported() (false here), never assuming true.
     expect(chooseEngine({ ...base, prefer: "cohere2b" })).toBe("whisper");
-    RoarVoice.npuSupported.mockReturnValue(true);
+    RoarVoice.isSupported.mockImplementation((route) => route === "NPU" || route === "GPU" || route === "CPU" || route === "AUTO");
     expect(chooseEngine({ ...base, prefer: "cohere2b" })).toBe("cohere2b");
   });
 
@@ -72,7 +70,7 @@ describe("models and engine selection", () => {
   it("recommends Cohere Nano on every phone", () => {
     for (const npu of [true, false]) {
       for (const gpu of [true, false]) expect(recommendedModel({ npu, gpu })).toBe("nano");
-      RoarVoice.npuSupported.mockReturnValue(npu);
+      RoarVoice.isSupported.mockImplementation((route) => route !== "NPU" || npu);
       expect(recommendedModel()).toBe("nano");
     }
   });
@@ -80,9 +78,9 @@ describe("models and engine selection", () => {
   it("reports vulkanSupported and gpuSupported safely with and without native module", () => {
     expect(vulkanSupported()).toBe(true);
     expect(gpuSupported()).toBe(true);
-    RoarVoice.vulkanSupported.mockReturnValueOnce(false);
+    RoarVoice.isSupported.mockReturnValueOnce(false);
     expect(vulkanSupported()).toBe(false);
-    RoarVoice.vulkanSupported.mockImplementationOnce(() => { throw new Error("boom"); });
+    RoarVoice.isSupported.mockImplementationOnce(() => { throw new Error("boom"); });
     expect(vulkanSupported()).toBe(false);
 
     setNativeModule(null);

@@ -10,6 +10,7 @@ import {
   type Heard,
   type ModelId,
   type ModelState,
+  type Route,
 } from "./native";
 import {
   deleteRegisteredModel,
@@ -26,21 +27,26 @@ export const MODEL_NAMES: Record<ModelId, string> = { ...CATALOG_NAMES };
 
 export const MODELS: ModelId[] = [...MODEL_IDS];
 
+/** Whether `route` (`"AUTO"`, `"NPU"`, `"GPU"`, or `"CPU"`) is supported on this device; false without the native module. */
+export function isSupported(route: Route): boolean {
+  try { return Boolean(getNative()?.isSupported(route)); } catch { return false; }
+}
+
 /** Whether this phone has a supported Hexagon NPU and the packaged DSP library; false without the native module. */
 export function npuSupported(): boolean {
-  try { return Boolean(getNative()?.npuSupported()); } catch { return false; }
+  return isSupported("NPU");
 }
 
 /** Whether this phone can run speech on its GPU. Vulkan is the only GPU backend, so this is the same as
  * `vulkanSupported()`; false without the native module. */
 export function gpuSupported(): boolean {
-  try { return Boolean(getNative()?.gpuSupported()); } catch { return false; }
+  return isSupported("GPU");
 }
 
 /** Whether the Vulkan GPU engine is usable on this phone (used by every model: as the decoder beside
  * the NPU, or alone without an NPU); false without the native module. */
 export function vulkanSupported(): boolean {
-  try { return Boolean(getNative()?.vulkanSupported()); } catch { return false; }
+  return isSupported("GPU");
 }
 
 /** The models offered on this device: all models, with `cohere2b` offered only when NPU support is available. */
@@ -228,7 +234,11 @@ export async function deleteModel(model: AnyModelId): Promise<void> {
 }
 
 /** Timing & processor metadata from the last completed dictation (never stores spoken text). */
-export type LastDictation<M extends AnyModelId = ModelId> = Omit<Heard<M>, "text" | "fellBack"> & { fellBack?: boolean };
+export type LastDictation<M extends AnyModelId = ModelId> = Pick<
+  Heard<M>,
+  "model" | "audioMs" | "ms" | "waitMs" | "processor"
+> &
+  Partial<Omit<Heard<M>, "text" | "model" | "audioMs" | "ms" | "waitMs" | "processor">>;
 
 /** Formats a summary line for the last dictation, e.g. `"Whisper on NPU: 11 s of speech in 1.1 s"`. */
 export function dictationLine(d: LastDictation<AnyModelId>): string {

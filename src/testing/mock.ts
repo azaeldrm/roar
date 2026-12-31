@@ -5,11 +5,14 @@ import {
   type CustomModel,
   type CustomModelId,
   type Heard,
+  type LoadOptions,
   type ModelFamily,
   type ModelGpuBackend,
   type ModelId,
+  type ModelInfo,
   type ModelState,
   type RoarVoiceNative,
+  type Route,
   type TranscribeFileResult,
   type VoiceErrorCode,
 } from "../native";
@@ -20,13 +23,17 @@ import {
  * runners without requiring `@types/jest` at compile time.
  *
  * Call `installRoarMock()` in tests to route all `roar` SDK calls through this mock without `moduleNameMapper` hacks,
- * and `emit("onLevel" | "onDownload" | "onTranscript", payload)` to simulate native events.
+ * and `emit("onLevel" | "onDownload" | "onTranscript" | "onHardwareEvent", payload)` to simulate native events.
  */
 type Listener = (e: any) => void;
 const listeners: Record<string, Set<Listener>> = {};
 let mockLiveModel: AnyModelId | null = null;
 let mockLiveCommitted = "";
 let mockLivePartial = "";
+let mockLoadedModel: ModelInfo | null = null;
+let mockRoute: Route | null = null;
+let mockYielded = false;
+let mockJobCounter = 0;
 
 const resetMockLive = (): void => {
   mockLiveModel = null;
@@ -221,26 +228,76 @@ export const withReady = (...on: AnyModelId[]) => <M extends AnyModelId = ModelI
   return modelOf(model);
 };
 
-/** Constructs a `Heard` payload returned by `RoarVoice.stop()`. */
+/** Constructs a `Heard` payload returned by `RoarVoice.stop()`, populated with all Draft 7 shared fields. */
 export const heard = <M extends AnyModelId = ModelId>(
   text: string,
   model: M = "whisper" as M,
   o: Partial<Omit<Heard<M>, "text" | "model">> = {},
-): Heard<M> => ({
-  text,
-  model,
-  audioMs: 11_000,
-  ms: 1_020,
-  waitMs: 0,
-  fellBack: false,
-  processor: "GPU",
-  ...o,
-});
+): Heard<M> => {
+  const processor = o.processor ?? "GPU";
+  const route = o.route ?? processor;
+  const totalMs = o.totalMs ?? o.ms ?? 1_020;
+  return {
+    job: ++mockJobCounter,
+    route,
+    fellBack: false,
+    fallbackReason: null,
+    hardwareWaitMs: 0,
+    firstOutputMs: totalMs,
+    totalMs,
+    stopped: false,
+    text,
+    routeDetail: o.routeDetail ?? route,
+    language: null,
+    audioMs: 11_000,
+    model,
+    ms: Math.trunc(totalMs),
+    waitMs: 0,
+    processor,
+    ...o,
+  };
+};
 
 export const RoarVoice = {
-  npuSupported: createSpy((): boolean => false),
-  gpuSupported: createSpy((): boolean => true),
-  vulkanSupported: createSpy((): boolean => true),
+  isSupported: createSpy((route: Route): boolean => route !== "NPU"),
+  load: createSpy(async (model: AnyModelId, options?: LoadOptions | null): Promise<ModelInfo> => {
+    const custom = mockRegistered.get(model);
+    const info: ModelInfo = {
+      id: model,
+      name: custom?.name ?? model,
+      family: custom?.family ?? (model.startsWith("parakeet") ? "parakeet" : model.startsWith("whisper") ? "whisper" : "cohere"),
+      license: isCatalogId(model) ? "Apache-2.0" : "",
+      memoryBytes: isCatalogId(model) ? SIZES[model] : (custom?.size ?? 0),
+      fileName: `${model}.gguf`,
+      size: isCatalogId(model) ? SIZES[model] : (custom?.size ?? 0),
+      sha256: custom?.sha256 ?? "",
+      url: custom?.url ?? "",
+      gpu: custom?.gpu !== "none",
+      hints: custom?.hints ?? true,
+      strict: custom?.strict ?? false,
+      npu: custom?.npu ?? true,
+    };
+    mockLoadedModel = info;
+    mockRoute = options?.route === "CPU" ? "CPU" : options?.route === "NPU" ? "NPU" : "GPU";
+    return info;
+  }),
+  unload: createSpy(async (): Promise<void> => {
+    mockLoadedModel = null;
+    mockRoute = null;
+    mockYielded = false;
+  }),
+  verifyModel: createSpy((_path: string): void => {}),
+  yieldHardware: createSpy(async (_timeoutMs?: number | null): Promise<boolean> => {
+    mockYielded = true;
+    if (mockRoute) emit("onHardwareEvent", { type: "yielded", route: mockRoute, reason: "appRequest", waitedMs: 0, job: 0 });
+    return true;
+  }),
+  resumeHardware: createSpy((): void => {
+    mockYielded = false;
+    if (mockRoute) emit("onHardwareEvent", { type: "resumed", route: mockRoute, reason: "appRequest", waitedMs: 0, job: 0 });
+  }),
+  isHardwareYielded: createSpy((): boolean => mockYielded),
+  currentRoute: createSpy((): Route | null => mockRoute),
   registerModel: createSpy((spec: CustomModel): ModelState<AnyModelId> => {
     const norm = normalizeSpec(spec);
     const existing = mockRegistered.get(norm.id);
@@ -264,6 +321,10 @@ export const RoarVoice = {
     mockRegistered.delete(id);
     mockCustomStates.delete(id);
     mockMirrors.delete(id);
+    if (mockLoadedModel?.id === id) {
+      mockLoadedModel = null;
+      mockRoute = null;
+    }
   }),
   setModelMirror: createSpy((id: AnyModelId, url: string | null): void => {
     if (!isCatalogId(id) && !mockRegistered.has(id)) {
@@ -295,7 +356,7 @@ export const RoarVoice = {
     if (hadPartial) emit("onTranscript", { committed: text, partial: "" });
     return heard(text, model);
   }),
-  cancel: createSpy(() => {
+  cancel: createSpy((_job?: number | null) => {
     resetMockLive();
   }),
   modelState: createSpy(withReady()),
@@ -335,10 +396,20 @@ export const RoarVoice = {
     }
   }),
   transcribeFile: createSpy(async (_model: AnyModelId, _path: string, _hints: string | null): Promise<TranscribeFileResult> => ({
+    job: ++mockJobCounter,
+    route: mockRoute ?? "GPU",
+    fellBack: false,
+    fallbackReason: null,
+    hardwareWaitMs: 0,
+    firstOutputMs: 0,
+    totalMs: 0,
+    stopped: false,
     text: null,
+    routeDetail: mockRoute ?? "GPU",
+    language: null,
+    audioMs: 0,
     ms: 0,
     loadMs: 0,
-    audioMs: 0,
   })),
   addListener: createSpy((event: string, fn: Listener) => {
     (listeners[event] ??= new Set()).add(fn);
@@ -346,15 +417,19 @@ export const RoarVoice = {
   }),
 } satisfies RoarVoiceNative;
 
-/** Clears mock-registered custom models and mirrors (called automatically by `installRoarMock` / `uninstallRoarMock`). */
+/** Clears mock-registered custom models, mirrors, and loaded state (called automatically by `installRoarMock` / `uninstallRoarMock`). */
 export const resetMockRegistry = (): void => {
   mockRegistered.clear();
   mockCustomStates.clear();
   mockMirrors.clear();
+  mockLoadedModel = null;
+  mockRoute = null;
+  mockYielded = false;
+  mockJobCounter = 0;
   resetMockLive();
 };
 
-/** Emits a native event (`onLevel`, `onDownload`, or `onTranscript`) to all registered listeners. */
+/** Emits a native event (`onLevel`, `onDownload`, `onTranscript`, or `onHardwareEvent`) to all registered listeners. */
 export const emit = (event: string, e: unknown): void => {
   if (
     event === "onTranscript" &&

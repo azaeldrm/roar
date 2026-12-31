@@ -5,43 +5,123 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
- * Thin Expo Modules adapter over [Roar]. Preserves the JS contract (`RoarVoice`): functions, events, payload shapes,
- * error codes, messages, and threading, delegating all speech/model logic to [Roar]'s public API.
+ * Thin Expo Modules adapter over the Draft 7 [Roar] core API plus [RoarModelStore], [RoarRecorder], and [RoarWav].
+ * All blocking engine, model-loading, recording-drain, and hardware-yield calls execute off the Android main thread.
  */
 class RoarVoiceModule : Module() {
+  private val stateLock = Any()
+  private val jobExecutor = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "roar-expo-job").apply { isDaemon = true }
+  }
+  private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "roar-expo-control").apply { isDaemon = true }
+  }
+
+  @Volatile private var destroyed = false
+  @Volatile private var storeInstance: RoarModelStore? = null
   @Volatile private var roarInstance: Roar? = null
+  private var loadedModelId: String? = null
+  private var loadedOptions: RoarOptions? = null
+  private var lastLoadMs: Long = 0L
+  private var recorderInstance: RoarRecorder? = null
+  private var activeModelId: String? = null
 
-  private fun createRoar(ctx: Context): Roar = Roar(
-    context = ctx,
-    listener = object : Roar.Listener {
-      override fun onLevel(level: Float, ms: Long) {
-        runCatching { sendEvent("onLevel", mapOf("level" to level, "ms" to ms)) }
-      }
-      override fun onTranscript(committed: String, partial: String) {
-        runCatching { sendEvent("onTranscript", mapOf("committed" to committed, "partial" to partial)) }
-      }
-      override fun onModelChange(state: ModelState) {
+  private fun requireContext(): Context =
+    appContext.reactContext ?: throw CodedException("noContext", "App context isn't available", null)
+
+  private fun store(): RoarModelStore {
+    storeInstance?.let { return it }
+    val ctx = requireContext()
+    return synchronized(stateLock) {
+      if (destroyed) throw CodedException(ErrorKind.CANCELLED.camelCase, "Module is destroyed", null)
+      storeInstance ?: RoarModelStore(ctx) { state ->
         runCatching { sendEvent("onDownload", state.toMap()) }
-      }
-    },
-  )
-
-  private fun roar(): Roar {
-    roarInstance?.let { return it }
-    val ctx = appContext.reactContext ?: throw CodedException("noContext", "App context isn't available", null)
-    return synchronized(this) {
-      roarInstance ?: createRoar(ctx).also { roarInstance = it }
+      }.also { storeInstance = it }
     }
+  }
+
+  private fun Throwable.toCoded(): CodedException = when (this) {
+    is CodedException -> this
+    is RoarException -> CodedException(kind.camelCase, detail.ifEmpty { kind.name }, cause)
+    is ModelStoreException -> CodedException(code, message ?: code, cause)
+    else -> CodedException(ErrorKind.INTERNAL.camelCase, message ?: "internal error", this)
   }
 
   private inline fun <T> mapped(block: () -> T): T = try {
     block()
-  } catch (e: RoarException) {
-    throw CodedException(e.code, e.message, e.cause)
-  } catch (e: CoordinatorError) {
-    throw CodedException(e.code, e.message, e.cause)
+  } catch (t: Throwable) {
+    throw t.toCoded()
+  }
+
+  private fun parseRoute(raw: String): Route = when (raw.trim().uppercase(Locale.ROOT)) {
+    "AUTO" -> Route.AUTO
+    "NPU" -> Route.NPU
+    "GPU" -> Route.GPU
+    "CPU" -> Route.CPU
+    else -> throw RoarException.of(ErrorKind.INVALID_USE, "Unknown route: $raw")
+  }
+
+  private fun parseLoadOptions(map: Map<String, Any?>?): RoarOptions {
+    if (map == null) return RoarOptions()
+    val route = when (val v = map["route"]) {
+      null -> Route.AUTO
+      is String -> parseRoute(v)
+      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.route must be a string")
+    }
+    val threads = when (val v = map["threads"]) {
+      null -> 0
+      is Number -> v.toInt()
+      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.threads must be a number")
+    }
+    val lowPriority = when (val v = map["lowPriority"]) {
+      null -> true
+      is Boolean -> v
+      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.lowPriority must be a boolean")
+    }
+    val npuWaitMs = when (val v = map["npuWaitMs"]) {
+      null -> 250
+      is Number -> v.toInt()
+      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.npuWaitMs must be a number")
+    }
+    val strict = when (val v = map["strict"]) {
+      null -> null
+      is Boolean -> v
+      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.strict must be a boolean")
+    }
+    return RoarOptions(
+      route = route,
+      threads = threads,
+      lowPriority = lowPriority,
+      npuWaitMs = npuWaitMs,
+      strict = strict,
+    )
+  }
+
+  private fun HardwareEventType.wireName(): String = when (this) {
+    HardwareEventType.YIELDED -> "yielded"
+    HardwareEventType.RESUMED -> "resumed"
+    HardwareEventType.WAITING -> "waiting"
+    HardwareEventType.FELL_BACK -> "fellBack"
+    HardwareEventType.RETURNED -> "returned"
+    HardwareEventType.NPU_DROPPED -> "npuDropped"
+  }
+
+  private fun HardwareReason.wireName(): String = when (this) {
+    HardwareReason.NPU_BUSY -> "npuBusy"
+    HardwareReason.NPU_FAILED -> "npuFailed"
+    HardwareReason.NOT_SUPPORTED -> "notSupported"
+    HardwareReason.APP_REQUEST -> "appRequest"
+  }
+
+  private fun Route.processorName(): String = when (this) {
+    Route.NPU -> "NPU"
+    Route.GPU -> "GPU"
+    Route.CPU, Route.AUTO -> "CPU"
   }
 
   private fun ModelState.toMap(): Map<String, Any?> = mapOf(
@@ -53,106 +133,368 @@ class RoarVoiceModule : Module() {
     "size" to size,
   )
 
-  private fun Heard.toMap(): Map<String, Any?> = mapOf(
-    "text" to text,
-    "model" to model,
-    "audioMs" to audioMs,
-    "ms" to ms,
-    "waitMs" to waitMs,
-    "fellBack" to fellBack,
-    "processor" to processor,
+  private fun ModelInfo.toMap(): Map<String, Any?> = mapOf(
+    "id" to id,
+    "name" to name,
+    "family" to family,
+    "license" to license,
+    "memoryBytes" to memoryBytes,
+    "fileName" to fileName,
+    "size" to size,
+    "sha256" to sha256,
+    "url" to url,
+    "gpu" to gpu,
+    "hints" to hints,
+    "strict" to strict,
+    "npu" to npu,
   )
+
+  private fun TranscribeResult.toHeardMap(modelId: String, waitMs: Long): Map<String, Any?> = mapOf(
+    "job" to job,
+    "route" to route.name,
+    "fellBack" to fellBack,
+    "fallbackReason" to fallbackReason?.wireName(),
+    "hardwareWaitMs" to hardwareWaitMs,
+    "firstOutputMs" to firstOutputMs,
+    "totalMs" to totalMs,
+    "stopped" to stopped,
+    "text" to text,
+    "routeDetail" to routeDetail,
+    "language" to language,
+    "audioMs" to audioMs,
+    "model" to modelId,
+    "ms" to totalMs.toLong(),
+    "waitMs" to waitMs,
+    "processor" to route.processorName(),
+  )
+
+  private fun TranscribeResult.toFileMap(loadMs: Long): Map<String, Any?> = mapOf(
+    "job" to job,
+    "route" to route.name,
+    "fellBack" to fellBack,
+    "fallbackReason" to fallbackReason?.wireName(),
+    "hardwareWaitMs" to hardwareWaitMs,
+    "firstOutputMs" to firstOutputMs,
+    "totalMs" to totalMs,
+    "stopped" to stopped,
+    "text" to text,
+    "routeDetail" to routeDetail,
+    "language" to language,
+    "audioMs" to audioMs,
+    "ms" to totalMs.toLong(),
+    "loadMs" to loadMs,
+  )
+
+  private fun HardwareEvent.toMap(): Map<String, Any?> = mapOf(
+    "type" to type.wireName(),
+    "route" to route.name,
+    "reason" to reason?.wireName(),
+    "waitedMs" to waitedMs,
+    "job" to job,
+  )
+
+  private fun runOnJob(promise: Promise, block: () -> Any?) {
+    if (destroyed) {
+      promise.reject(CodedException(ErrorKind.CANCELLED.camelCase, "Module is destroyed", null))
+      return
+    }
+    try {
+      jobExecutor.execute {
+        try {
+          promise.resolve(block())
+        } catch (t: Throwable) {
+          promise.reject(t.toCoded())
+        }
+      }
+    } catch (t: Throwable) {
+      promise.reject(t.toCoded())
+    }
+  }
+
+  private fun runOnControl(promise: Promise, block: () -> Any?) {
+    if (destroyed) {
+      promise.reject(CodedException(ErrorKind.CANCELLED.camelCase, "Module is destroyed", null))
+      return
+    }
+    try {
+      controlExecutor.execute {
+        try {
+          promise.resolve(block())
+        } catch (t: Throwable) {
+          promise.reject(t.toCoded())
+        }
+      }
+    } catch (t: Throwable) {
+      promise.reject(t.toCoded())
+    }
+  }
+
+  /** Must be called on `jobExecutor` only (blocks during verification and `Roar.load`). */
+  private fun loadOrReuse(modelId: String, options: RoarOptions?): Pair<Roar, Long> {
+    val existing = synchronized(stateLock) {
+      if (destroyed) throw RoarException.of(ErrorKind.CANCELLED, "Module is destroyed")
+      val cur = roarInstance
+      if (cur != null && loadedModelId == modelId && (options == null || loadedOptions == options)) {
+        return cur to lastLoadMs
+      }
+      cur
+    }
+    if (existing != null) {
+      unloadCurrent()
+    }
+    val ctx = requireContext()
+    val modelFile = store().modelFile(modelId)
+      ?: throw ModelStoreException("noModel", "The speech model isn't ready on this phone")
+    val effectiveOptions = options ?: RoarOptions()
+    val startNs = System.nanoTime()
+    val loaded = Roar.load(ctx, modelFile, effectiveOptions)
+    val loadMs = (System.nanoTime() - startNs) / 1_000_000L
+    loaded.hardwareListener = HardwareListener { event ->
+      runCatching { sendEvent("onHardwareEvent", event.toMap()) }
+    }
+    val keep = synchronized(stateLock) {
+      if (destroyed) {
+        false
+      } else {
+        roarInstance = loaded
+        loadedModelId = modelId
+        loadedOptions = effectiveOptions
+        lastLoadMs = loadMs
+        true
+      }
+    }
+    if (!keep) {
+      loaded.hardwareListener = null
+      loaded.close()
+      throw RoarException.of(ErrorKind.CANCELLED, "Module is destroyed")
+    }
+    return loaded to loadMs
+  }
+
+  private fun unloadCurrent() {
+    val rec: RoarRecorder?
+    val cur: Roar?
+    synchronized(stateLock) {
+      rec = recorderInstance
+      recorderInstance = null
+      activeModelId = null
+      cur = roarInstance
+      roarInstance = null
+      loadedModelId = null
+      loadedOptions = null
+      lastLoadMs = 0L
+    }
+    rec?.close()
+    cur?.hardwareListener = null
+    cur?.close()
+  }
 
   override fun definition() = ModuleDefinition {
     Name("RoarVoice")
 
-    Events("onLevel", "onDownload", "onTranscript")
+    Events("onLevel", "onDownload", "onTranscript", "onHardwareEvent")
 
     OnCreate {
+      destroyed = false
       appContext.reactContext?.let { ctx ->
-        synchronized(this@RoarVoiceModule) {
-          if (roarInstance == null) roarInstance = createRoar(ctx)
+        synchronized(stateLock) {
+          if (storeInstance == null) {
+            storeInstance = RoarModelStore(ctx) { state ->
+              runCatching { sendEvent("onDownload", state.toMap()) }
+            }
+          }
         }
       }
     }
 
     OnDestroy {
-      synchronized(this@RoarVoiceModule) {
-        roarInstance?.close()
-        roarInstance = null
+      val st: RoarModelStore?
+      synchronized(stateLock) {
+        destroyed = true
+        st = storeInstance
+        storeInstance = null
+      }
+      unloadCurrent()
+      st?.close()
+      jobExecutor.shutdownNow()
+      controlExecutor.shutdownNow()
+    }
+
+    Function("isSupported") { route: String ->
+      mapped {
+        val ctx = requireContext()
+        Roar.isSupported(ctx, parseRoute(route))
       }
     }
 
-    Function("npuSupported") { roar().npuSupported }
-
-    Function("gpuSupported") { roar().gpuSupported }
-
-    Function("vulkanSupported") { roar().vulkanSupported }
-
-    Function("registerModel") { model: Map<String, Any?> ->
-      mapped { roar().registerModel(ModelValidation.fromMap(model)).toMap() }
+    AsyncFunction("load") { model: String, options: Map<String, Any?>?, promise: Promise ->
+      runOnJob(promise) {
+        val parsed = parseLoadOptions(options)
+        val (roar, _) = loadOrReuse(model, parsed)
+        roar.model.toMap()
+      }
     }
 
-    AsyncFunction("unregisterModel") { id: String ->
-      mapped { roar().unregisterModel(id) }
+    AsyncFunction("unload") { promise: Promise ->
+      runOnJob(promise) {
+        unloadCurrent()
+        null
+      }
+    }
+
+    Function("verifyModel") { path: String ->
+      mapped {
+        Roar.verifyModel(File(path))
+      }
+    }
+
+    AsyncFunction("yieldHardware") { timeoutMs: Int?, promise: Promise ->
+      runOnControl(promise) {
+        val cur = roarInstance ?: return@runOnControl true
+        cur.yieldHardware(timeoutMs ?: 1000)
+      }
+    }
+
+    Function("resumeHardware") {
+      roarInstance?.resumeHardware()
+      Unit
+    }
+
+    Function("isHardwareYielded") {
+      roarInstance?.isHardwareYielded == true
+    }
+
+    Function("currentRoute") {
+      roarInstance?.route?.name
+    }
+
+    Function("registerModel") { model: Map<String, Any?> ->
+      mapped { store().registerModel(ModelValidation.fromMap(model)).toMap() }
+    }
+
+    AsyncFunction("unregisterModel") { id: String, promise: Promise ->
+      runOnJob(promise) {
+        val loadedMatches = synchronized(stateLock) { loadedModelId == id }
+        if (loadedMatches) unloadCurrent()
+        store().unregisterModel(id)
+        null
+      }
     }
 
     Function("setModelMirror") { id: String, url: String? ->
-      mapped { roar().setModelMirror(id, url) }
+      mapped { store().setModelMirror(id, url) }
     }
 
     Function("modelState") { model: String ->
-      mapped { roar().modelState(model).toMap() }
+      mapped { store().modelState(model).toMap() }
     }
 
     Function("downloadModel") { model: String, mobileData: Boolean?, url: String?, sha256: String? ->
-      mapped { roar().downloadModel(model, mobileData == true, url, sha256) }
+      mapped { store().downloadModel(model, mobileData == true, url, sha256) }
     }
 
     Function("setMobileDataDownloads") { allow: Boolean ->
-      roar().setMobileDataDownloads(allow)
+      store().setMobileDataDownloads(allow)
     }
 
-    AsyncFunction("deleteModel") { model: String ->
-      mapped { roar().deleteModel(model) }
+    AsyncFunction("deleteModel") { model: String, promise: Promise ->
+      runOnJob(promise) {
+        val loadedMatches = synchronized(stateLock) { loadedModelId == model }
+        if (loadedMatches) unloadCurrent()
+        store().deleteModel(model)
+        null
+      }
     }
 
-    AsyncFunction("start") { model: String, hints: String?, live: Boolean? ->
-      mapped { roar().start(model, hints, live == true) }
+    AsyncFunction("start") { model: String, hints: String?, live: Boolean?, promise: Promise ->
+      runOnJob(promise) {
+        val ctx = requireContext()
+        val prevRec = synchronized(stateLock) {
+          recorderInstance?.also {
+            recorderInstance = null
+            activeModelId = null
+          }
+        }
+        prevRec?.close()
+
+        val (roar, _) = loadOrReuse(model, null)
+        val recorder = RoarRecorder(ctx, roar) { level, ms ->
+          runCatching { sendEvent("onLevel", mapOf("level" to level, "ms" to ms)) }
+        }
+        val transcriptListener = if (live == true) {
+          TranscribeListener { committed, partial ->
+            runCatching {
+              sendEvent("onTranscript", mapOf("committed" to committed, "partial" to partial))
+            }
+            true
+          }
+        } else {
+          null
+        }
+        try {
+          recorder.start(
+            hints = hints,
+            live = live == true,
+            listener = transcriptListener,
+          )
+        } catch (t: Throwable) {
+          recorder.close()
+          throw t
+        }
+        val keep = synchronized(stateLock) {
+          if (destroyed) {
+            false
+          } else {
+            recorderInstance = recorder
+            activeModelId = model
+            true
+          }
+        }
+        if (!keep) {
+          recorder.close()
+          throw RoarException.of(ErrorKind.CANCELLED, "Module is destroyed")
+        }
+        null
+      }
     }
 
     AsyncFunction("stop") { hints: String?, promise: Promise ->
-      val r = try { roar() } catch (e: CodedException) { promise.reject(e); return@AsyncFunction }
-      r.stop(hints, object : Roar.Callback {
-        override fun onResult(heard: Heard?) {
-          promise.resolve(heard?.toMap())
+      runOnJob(promise) {
+        val rec: RoarRecorder
+        val modelId: String
+        val waitMs: Long
+        synchronized(stateLock) {
+          rec = recorderInstance ?: throw RoarException.of(ErrorKind.INVALID_USE, "no active recording")
+          modelId = activeModelId ?: loadedModelId.orEmpty()
+          waitMs = lastLoadMs
+          recorderInstance = null
+          activeModelId = null
         }
-        override fun onError(error: RoarException) {
-          promise.reject(CodedException(error.code, error.message, error.cause))
+        try {
+          rec.stop(hints).toHeardMap(modelId, waitMs)
+        } finally {
+          rec.close()
         }
-      })
+      }
     }
 
-    Function("cancel") {
-      roarInstance?.cancel()
+    Function("cancel") { job: Double? ->
+      val targetJob = job?.toLong() ?: Roar.CURRENT_JOB
+      if (targetJob == Roar.CURRENT_JOB) {
+        synchronized(stateLock) { recorderInstance }?.cancel()
+      }
+      roarInstance?.cancel(targetJob)
       Unit
     }
 
     AsyncFunction("transcribeFile") { model: String, path: String, hints: String?, promise: Promise ->
-      val r = try { roar() } catch (e: CodedException) { promise.reject(e); return@AsyncFunction }
-      r.transcribeFile(model, path, hints, object : Roar.Callback {
-        override fun onResult(heard: Heard?) {
-          promise.resolve(mapOf(
-            "text" to heard?.text,
-            "ms" to (heard?.ms ?: 0L),
-            "loadMs" to (heard?.loadMs ?: r.lastLoadMs),
-            "audioMs" to (heard?.audioMs ?: 0L),
-          ))
-        }
-        override fun onError(error: RoarException) {
-          promise.reject(CodedException(error.code, error.message, error.cause))
-        }
-      })
+      runOnJob(promise) {
+        val audioFile = File(path)
+        val samples = RoarWav.readSamples(audioFile)
+        val (roar, loadMs) = loadOrReuse(model, null)
+        val result = roar.transcribe(samples, TranscribeOptions(hints = hints))
+        result.toFileMap(loadMs)
+      }
     }
   }
 }

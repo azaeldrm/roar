@@ -4,7 +4,7 @@ How Roar's code is laid out, and where to make a change. The rules that must hol
 
 ```
 engine/  Pure-Rust engine (zero external Cargo deps), shaders, and Hexagon DSP skeletons
-core/include/roar.h  Public C ABI (ABI-2, 62 roar_* exports)
+core/include/roar.h  Public C ABI (ABI-1, 62 roar_* exports — Draft 7 shared engine contract)
  ├── android-core/   Kotlin library and unified Android native library (libroar.so + assets/dsp/)
  │    ├── android/ + src/                 Expo module and TypeScript SDK
  │    └── bindings/flutter/roar_flutter   Flutter plugin (also re-exports roar_dart)
@@ -23,11 +23,11 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 | `crates/roar-cpu/` | Pure-Rust CPU inference backend for Whisper, Cohere Transcribe 2, and Parakeet, plus thread pool and quantized kernels |
 | `crates/roar-vulkan/` | Mobile Vulkan 1.1+ GPU backend with runtime `dlopen("libvulkan.so")` / `dlopen("libvulkan.so.1")`, SPIR-V loader, on-disk `VkPipelineCache`, and Whisper / Cohere / Parakeet GPU dispatch |
 | `crates/roar-hexagon/` | Zero-SDK Hexagon NPU host backend with runtime `dlopen("libcdsprpc.so")` / `dlopen("/vendor/lib64/libcdsprpc.so")`, FastRPC wire protocol, optional `x86_64` host-simulation transport, and Whisper / Cohere / Parakeet DSP packing & sessions |
-| `crates/roar-abi/` | Unified `cdylib`/`staticlib`/`rlib` (`libroar.so`) exporting the 62 `roar_*` C ABI symbols (`roar.map`) plus optional zero-dependency `jni` feature (`roar_jni.map`) exporting `Java_dev_azaeldrm_roar_*` and `JNI_OnLoad`; also includes `src/bin/roar_cli.rs` |
+| `crates/roar-abi/` | Unified `cdylib`/`staticlib`/`rlib` (`libroar.so`) exporting the 62 `roar_*` C ABI symbols (`roar.map`) plus optional zero-dependency `jni` feature (`roar_jni.map`) exporting unified `Core` JNI (44 methods + `JNI_OnLoad`); also includes `src/bin/roar_cli.rs` |
 | `dsp/roar_dsp/` | Single-translation-unit Hexagon DSP skeleton (`roar_dsp_skel.c` + `.inc` modules, `v75.ld`, `exports.map`, `build_dsp.sh`, `check_dsp_elf.py`) producing `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` |
 | `shaders/` | Custom GLSL compute shaders (`rk_*.comp`, `rk_common.glsl`) compiled to SPIR-V with the Android NDK's bundled `glslc` (or system `glslc` on desktop) |
 
-`crates/roar-core/src/audio/live.rs` turns one model into live text (`LocalAgreement-2`). It runs no engine: `next` says what to transcribe and `accept` takes the text. `roar_live_step` in `crates/roar-abi/src/live.rs` joins the two for callers of the C ABI. On Android, `Session.kt` runs the engine in between, because a fallback can move to another backend route in the middle of a dictation.
+`crates/roar-core/src/audio/live.rs` turns one model into live text (`LocalAgreement-2`). It runs no engine: `next` says what to transcribe and `accept` takes the text. `roar_live_step` in `crates/roar-abi/src/live.rs` joins the two for callers of the C ABI. On Android, `LiveSessionRunner.kt` (behind `RoarLiveSession.kt` and `RoarRecorder.kt`) calls `Roar.transcribe` per piece so `yieldHardware()` pauses cleanly between pieces.
 
 `dsp/roar_dsp/roar_dsp_skel.c` includes its `roar_*.inc` and `rt_*.inc` modules into one translation unit so the DSP skeleton stays small, self-contained, and exports only `roar_dsp_skel_handle_invoke`.
 
@@ -35,7 +35,7 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 
 | Path | Holds |
 | --- | --- |
-| `include/roar.h` | The whole public C ABI (ABI-2, 62 `roar_*` functions including `roar_live_*`) |
+| `include/roar.h` | The whole public C ABI (ABI-1, 62 `roar_*` functions implementing the shared Draft 7 engine contract; `ROAR_BACKEND_OPENCL` and `roar_canceller` removed) |
 | `models.json` | Single catalog source of truth: the 6 built-in model pins (URL, byte size, SHA-256, flags), `fastrpc` reference pin, and `hexagonToolchain` LLVM pin |
 
 `engine/crates/roar-core/build.rs` reads `core/models.json` directly. `npm run gen:catalog` writes the Kotlin (`Catalog.kt`) and TypeScript (`src/catalog.ts`) copies from it.
@@ -44,12 +44,14 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 
 | Files | Hold |
 | --- | --- |
-| `Roar.kt` | The public class |
-| `RoarLifecycle.kt`, `Session.kt`, `Speech.kt`, `SpeechWorker.kt` | When to load, run, stream live text, and unload |
-| `Engine.kt`, `Core.kt`, `Libraries.kt` | JNI calls into unified `libroar.so` and backend route selection |
+| `Contract.kt` | Pure-Kotlin shared Draft 7 engine contract types: `Route`, `ErrorKind`, `RoarException`, `HardwareEvent`, `HardwareListener`, `TranscribeListener`, `LogListener`, `ModelInfo`, `RoarOptions`, `TranscribeOptions`, `TranscribeResult`, `ModelStoreException`, `ModelState` |
+| `Roar.kt` | Core Android API implementing the shared Draft 7 contract (`load`, `verifyModel`, `isSupported`, `setLogger`, `transcribe`, `cancel`, `yieldHardware`, `resumeHardware`, `isHardwareYielded`, `hardwareListener`, `close`) |
+| `RoarEngine.kt`, `Core.kt`, `Speech.kt` | Pure-Kotlin engine handle wrapper and unified `Core` JNI (44 methods + `JNI_OnLoad`) into `libroar.so` |
+| `RoarModelStore.kt`, `ModelPin.kt`, `ModelStore.kt`, `ModelDownload.kt` | Layered extra for model downloads, mirrors, and SHA-256 verification |
+| `RoarRecorder.kt`, `Recorder.kt`, `RecorderLoop.kt` | Layered microphone recorder extra calling `Roar.transcribe` per piece |
+| `RoarLiveSession.kt`, `LiveSessionRunner.kt` | Layered caller-fed live transcription session extra |
+| `RoarWav.kt`, `Wav.kt` | Layered pure-Kotlin WAV read/write helpers |
 | `VulkanGpu.kt`, `VulkanCrashGuard.kt`, `DspAssets.kt` | GPU capability checks, crash protection, and SHA-256-verified extraction of `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` |
-| `Recorder.kt`, `RecorderLoop.kt`, `Wav.kt` | Microphone and WAV |
-| `ModelPin.kt`, `ModelStore.kt`, `ModelDownload.kt` | Downloads and checksums |
 | `CustomModel.kt`, `ModelValidation.kt`, `ModelRegistry.kt` | The app's own models: public types, checks, lookup |
 | `Catalog.kt` | Generated from `core/models.json` |
 | `gradle/roar-native.gradle` | Builds `libroar.so` (Cargo/NDK) and `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` (or stages prebuilts) |

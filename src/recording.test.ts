@@ -18,16 +18,33 @@ describe("insertSaid", () => {
 });
 
 describe("toVoiceError", () => {
-  it("preserves nested parentheses, honors custom failed/file lines, and rejects prototype keys", () => {
-    expect(toVoiceError(Object.assign(new Error("Transcription failed (foo(bar))"), { code: "failed" })).message)
+  it("preserves nested parentheses, honors custom internal/failed lines, and rejects prototype keys", () => {
+    expect(toVoiceError(Object.assign(new Error("Transcription failed (foo(bar))"), { code: "internal" })).message)
       .toBe("Transcription failed (foo(bar)). Try again.");
-    expect(toVoiceError(Object.assign(new Error("Transcription failed (oom)"), { code: "failed" }), { failed: "Custom failure." }).message)
+    expect(toVoiceError(Object.assign(new Error("Transcription failed (oom)"), { code: "internal" }), { internal: "Custom failure." }).message)
       .toBe("Custom failure.");
-    expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).code).toBe("failed");
+    expect(toVoiceError(Object.assign(new Error("Transcription failed (oom)"), { code: "failed" }), { failed: "Custom store failure." }).message)
+      .toBe("Custom store failure.");
+    expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).code).toBe("internal");
     expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).message).toContain("toString: weird");
   });
 
-  it("maps badModel, duplicateModel, and badUrl preserving native messages or falling back to VOICE_LINES", () => {
+  it("maps Draft 7 ErrorKind camelCase codes and model store codes", () => {
+    for (const code of [
+      "invalidUse",
+      "outOfMemory",
+      "modelInvalid",
+      "hardwareFailed",
+      "npuBusy",
+      "engineBusy",
+      "cancelled",
+      "timeout",
+      "input",
+      "inputTooLong",
+      "permission",
+    ] as const) {
+      expect(toVoiceError({ code })).toMatchObject({ code, message: VOICE_LINES[code] });
+    }
     expect(toVoiceError(Object.assign(new Error("Not a GGUF file"), { code: "badModel" })))
       .toMatchObject({ code: "badModel", message: "Not a GGUF file" });
     expect(toVoiceError({ code: "badModel" }))
@@ -114,7 +131,7 @@ describe("createRecorder", () => {
       .mockResolvedValueOnce(heard("hello", "whisper"));
     const rec = createRecorder(() => "whisper", () => "", { onHeard });
     await rec.stop();
-    await expect(rec.stop()).rejects.toMatchObject({ code: "silent" });
+    await expect(rec.stop()).rejects.toMatchObject({ code: "input" });
     expect(onHeard).toHaveBeenCalledTimes(1);
     expect(onHeard.mock.calls[0][0]).toMatchObject({ model: "whisper", audioMs: 11_000, ms: 1_020, processor: "GPU" });
 
@@ -126,12 +143,14 @@ describe("createRecorder", () => {
 
   it("preserves diagnostic details on failure and returns null when cancelled", async () => {
     RoarVoice.stop
-      .mockRejectedValueOnce(Object.assign(new Error("Transcription failed (out of memory)"), { code: "failed" }))
+      .mockRejectedValueOnce(Object.assign(new Error("Transcription failed (out of memory)"), { code: "internal" }))
       .mockRejectedValueOnce(Object.assign(new Error("boom"), { code: "ERR_UNEXPECTED" }))
+      .mockRejectedValueOnce(Object.assign(new Error("cancelled"), { code: "cancelled" }))
       .mockResolvedValueOnce(null);
     const rec = createRecorder(() => "whisper", () => "");
-    await expect(rec.stop()).rejects.toMatchObject({ code: "failed", message: "Transcription failed (out of memory). Try again." });
-    await expect(rec.stop()).rejects.toMatchObject({ code: "failed", message: "Transcription failed (ERR_UNEXPECTED: boom). Try again." });
+    await expect(rec.stop()).rejects.toMatchObject({ code: "internal", message: "Transcription failed (out of memory). Try again." });
+    await expect(rec.stop()).rejects.toMatchObject({ code: "internal", message: "Transcription failed (ERR_UNEXPECTED: boom). Try again." });
+    expect(await rec.stop()).toBeNull();
     expect(await rec.stop()).toBeNull();
   });
 
