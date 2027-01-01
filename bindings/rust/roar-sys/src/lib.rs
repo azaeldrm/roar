@@ -1,4 +1,4 @@
-//! Raw C FFI bindings for Roar (`roar.h`, Draft 7 shared engine contract, ABI version 1).
+//! Raw C FFI bindings for Roar (`roar.h`, shared engine contract, ABI version 1).
 //!
 //! All C enum types are represented as `i32` type aliases with associated
 //! constants so an unrecognized discriminator returned from C never causes

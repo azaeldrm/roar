@@ -16,7 +16,7 @@ void main() {
   });
 
   group('Android route and library selection', () {
-    test('maps Draft 7 Route values to the right unified library profiles', () {
+    test('maps Route values to the right unified library profiles', () {
       expect(
         RoarFlutter.resolveAndroidLibrary(Route.cpu),
         equals(RoarAndroidLibrary.cpu),

@@ -37,10 +37,10 @@ pub const DSP_IMAGE_CONFIG_AUDIO: u32 = 3;
 
 pub const SUPPORTED_ARCHES: &[u32] = &[73, 75, 79];
 pub const MIN_VTCM_BYTES: u64 = 8 * 1024 * 1024;
-/// Draft 6 Section 6 Rule 2: start-call hang watchdog (3 seconds).
+/// Shared engine contract Section 6 Rule 2: start-call hang watchdog (3 seconds).
 pub const DEFAULT_START_WATCHDOG: Duration = Duration::from_millis(3000);
-/// Draft 6 Section 6 Rule 8: consecutive all-memory-free busy jobs before dropping NPU.
-pub const ALL_FREE_BUSY_JOBS_TO_DROP: u32 = 3;
+/// Shared engine contract Section 6 Rule 8: consecutive all-memory-free busy jobs before dropping NPU.
+pub use roar_core::arch::ALL_FREE_BUSY_JOBS_TO_DROP;
 const MAX_VTCM_RETRIES: u32 = 20;
 const VTCM_RETRY_MS: u64 = 10;
 const WAIT_POLL_SLICE_MS: u64 = 5;
@@ -340,7 +340,7 @@ fn is_debug_enabled() -> bool {
 
 /// Runs a blocking DSP start/shutdown call on a helper thread with a hard wall-clock watchdog.
 ///
-/// Draft 6 Section 6 Rule 2: a start call that hangs past the watchdog (3 s in production)
+/// Shared engine contract Section 6 Rule 2: a start call that hangs past the watchdog (3 s in production)
 /// cannot be interrupted, so the caller gives up waiting immediately and treats the NPU as BROKEN.
 pub(crate) fn run_with_watchdog<T: Send + 'static>(
     watchdog: Duration,
@@ -480,7 +480,7 @@ fn validate_probe_vtcm(probe: &RoarDspProbeOut, req_vtcm: u32) -> RoarResult<()>
     Ok(())
 }
 
-/// Manages lazy acquisition, Draft 6 Section 6 contention rules, and automatic yield of
+/// Manages lazy acquisition, shared engine contract Section 6 contention rules, and automatic yield of
 /// Hexagon DSP resources (VTCM / HMX / power votes).
 pub(crate) struct DspResourceLease {
     lease_id: u64,
@@ -1105,6 +1105,42 @@ impl DspResourceLease {
                 std::thread::sleep(slice);
                 remaining = wait_budget.saturating_sub(start.elapsed());
                 to_sleep = to_sleep.saturating_sub(slice).min(remaining);
+            }
+        }
+    }
+
+    /// Acquires the DSP lease for a `SpeechModel::transcribe` run and accumulates wait/contention
+    /// metadata into `opts.lease_stats` on both success and failure.
+    pub(crate) fn acquire_for_run<'a>(
+        &'a self,
+        transport: &'a Arc<dyn DspTransport>,
+        opts: &mut roar_core::RunOptions<'_>,
+    ) -> RoarResult<DspLeaseGuard<'a>> {
+        let mut acq_opts = AcquireOpts {
+            npu_wait_ms: opts.npu_wait_ms,
+            cancel: opts.cancel,
+            yield_requested: opts.yield_requested,
+            on_waiting: opts.on_npu_waiting.as_deref_mut(),
+            per_job_rule8_handled: opts.per_job_rule8_handled,
+        };
+        match self.acquire_guard_with_opts(transport, &mut acq_opts) {
+            Ok((guard, meta)) => {
+                if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                    stats.hardware_wait_ms += meta.hardware_wait_ms;
+                    stats.npu_dropped |= meta.npu_dropped;
+                    stats.saw_contention |= meta.saw_contention;
+                }
+                Ok(guard)
+            }
+            Err((err, meta)) => {
+                if let Some(stats) = opts.lease_stats.as_deref_mut() {
+                    stats.hardware_wait_ms += meta.hardware_wait_ms;
+                    stats.npu_dropped |= meta.npu_dropped;
+                    stats.saw_contention |= meta.saw_contention;
+                    stats.all_tries_free_full_wait =
+                        meta.all_tries_free_full_wait && !stats.saw_contention;
+                }
+                Err(err)
             }
         }
     }

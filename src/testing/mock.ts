@@ -228,7 +228,7 @@ export const withReady = (...on: AnyModelId[]) => <M extends AnyModelId = ModelI
   return modelOf(model);
 };
 
-/** Constructs a `Heard` payload returned by `RoarVoice.stop()`, populated with all Draft 7 shared fields. */
+/** Constructs a `Heard` payload returned by `RoarVoice.stop()`, populated with all shared engine contract fields. */
 export const heard = <M extends AnyModelId = ModelId>(
   text: string,
   model: M = "whisper" as M,

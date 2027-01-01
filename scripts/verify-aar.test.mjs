@@ -8,28 +8,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { makeElf64, makeHexagonElf, makeZip, parseRoarHeaderFuncs } from "./lib/test-artifacts.mjs";
+import {
+  DSP_SKELS,
+  VALID_AAR_MANIFEST,
+  VALID_PROGUARD_RULES,
+  makeElf64,
+  makeHexagonElf,
+  makeZip,
+  parseRoarHeaderFuncs,
+} from "./lib/test-artifacts.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const verifyScript = join(root, "scripts", "verify-aar.sh");
 
 const ROAR_FUNCS = parseRoarHeaderFuncs();
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
-
-const VALID_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <application>
-    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
-  </application>
-</manifest>
-`;
-
-const VALID_PROGUARD = `
--keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }
--keepclassmembers class dev.azaeldrm.roar.NativeLogBridge { void onLog(int, java.lang.String); }
--keepclassmembers class dev.azaeldrm.roar.NativeHardwareBridge { void onEvent(int, int, int, long, double); }
--keepclassmembers class dev.azaeldrm.roar.TranscribeListener { boolean onText(java.lang.String, java.lang.String); }
-`;
 
 function makeClassesJar(extra = []) {
   return makeZip([
@@ -40,12 +33,6 @@ function makeClassesJar(extra = []) {
     ...extra,
   ]);
 }
-
-const DSP_SKELS = [
-  "libroar_dsp_skel_v73.so",
-  "libroar_dsp_skel_v75.so",
-  "libroar_dsp_skel_v79.so",
-];
 
 function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
   const roarSyms = [
@@ -59,8 +46,8 @@ function defaultAarEntries({ hexagon = true, stripSections = false } = {}) {
   const benignDevicePath = Buffer.from("\0/data/local/tmp/roar-dsp\0", "utf8");
 
   const entries = [
-    { name: "AndroidManifest.xml", data: VALID_MANIFEST },
-    { name: "proguard.txt", data: VALID_PROGUARD },
+    { name: "AndroidManifest.xml", data: VALID_AAR_MANIFEST },
+    { name: "proguard.txt", data: VALID_PROGUARD_RULES },
     { name: "classes.jar", data: makeClassesJar() },
     {
       name: "jni/arm64-v8a/libroar.so",
@@ -255,7 +242,7 @@ test("rejects truncated/garbage ELF cleanly without Python traceback", () => {
 });
 
 test("rejects 4 KB PT_LOAD alignment, host-path DT_NEEDED, and libc++_shared.so DT_NEEDED", () => {
-  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion"];
+  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_nativeAbiVersion"];
   const rAlign = runVerify(
     defaultAarEntries().map((e) =>
       e.name === "jni/arm64-v8a/libroar.so"
@@ -386,7 +373,7 @@ test("rejects manifest, proguard, and attribution violations", () => {
         e.name === "proguard.txt"
           ? {
               ...e,
-              data: `${VALID_PROGUARD}-keepclasseswithmembernames class dev.azaeldrm.roar.${staleCls} { native <methods>; }\n`,
+              data: `${VALID_PROGUARD_RULES}-keepclasseswithmembernames class dev.azaeldrm.roar.${staleCls} { native <methods>; }\n`,
             }
           : e,
       ),
@@ -416,7 +403,7 @@ test("rejects manifest, proguard, and attribution violations", () => {
 test("enforces exact export rules for unified libroar.so (arm64-v8a and x86_64) and non-empty header", () => {
   assert.equal(ROAR_FUNCS.length, 62, "expected 62 roar_* C ABI exports from core/include/roar.h");
   // Missing one roar_* symbol from arm64-v8a and x86_64 libroar.so
-  const missingSyms = [...ROAR_FUNCS.slice(1), "Java_dev_azaeldrm_roar_Core_abiVersion"];
+  const missingSyms = [...ROAR_FUNCS.slice(1), "Java_dev_azaeldrm_roar_Core_nativeAbiVersion"];
   for (const [libPath, eMachine] of [
     ["jni/arm64-v8a/libroar.so", 183],
     ["jni/x86_64/libroar.so", 62],
@@ -430,7 +417,7 @@ test("enforces exact export rules for unified libroar.so (arm64-v8a and x86_64) 
     assert.match(rMissing.stderr, /missing exported roar_\* C ABI symbols/);
 
     // Unexpected extra symbol
-    const extraSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion", "internal_leak"];
+    const extraSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_nativeAbiVersion", "internal_leak"];
     const rExtra = runVerify(
       defaultAarEntries().map((e) =>
         e.name === libPath ? { ...e, data: makeElf64({ eMachine, exportedSyms: extraSyms }) } : e,
@@ -454,7 +441,7 @@ test("enforces exact export rules for unified libroar.so (arm64-v8a and x86_64) 
 });
 
 test("enforces BASE_DT_NEEDED, allows dlopen (allowlisted at source level), and rejects fork/exec/prctl/system imports", () => {
-  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion"];
+  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_nativeAbiVersion"];
 
   // Unified libroar.so must NOT link libvulkan.so, libcdsprpc.so, libOpenCL.so, libunwind.so, or libgcc_s.so
   for (const badDep of ["libvulkan.so", "libcdsprpc.so", "libOpenCL.so", "libunwind.so", "libgcc_s.so"]) {

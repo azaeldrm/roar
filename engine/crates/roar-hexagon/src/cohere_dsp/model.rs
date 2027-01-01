@@ -14,7 +14,7 @@ use roar_cpu::cohere::weights::{read_hparams, HParams};
 use roar_cpu::cohere::{is_cjk_dominant, strip_unicode_space};
 
 use crate::fastrpc::{
-    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, AcquireOpts, DspLeaseGuard,
+    read_decode_chunk_env, read_hmx_flags_env, read_udma_mode_env, DspLeaseGuard,
     DspResourceLease, DspSlab, DspTransport,
 };
 use crate::pack::{
@@ -431,36 +431,7 @@ impl SpeechModel for CohereDspModel {
             }
 
             if _lease_guard.is_none() {
-                let mut acq_opts = AcquireOpts {
-                    npu_wait_ms: opts.npu_wait_ms,
-                    cancel: opts.cancel,
-                    yield_requested: opts.yield_requested,
-                    on_waiting: opts.on_npu_waiting.as_deref_mut(),
-                    per_job_rule8_handled: opts.per_job_rule8_handled,
-                };
-                match self
-                    .lease
-                    .acquire_guard_with_opts(&self.transport, &mut acq_opts)
-                {
-                    Ok((guard, meta)) => {
-                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
-                            stats.hardware_wait_ms += meta.hardware_wait_ms;
-                            stats.npu_dropped |= meta.npu_dropped;
-                            stats.saw_contention |= meta.saw_contention;
-                        }
-                        _lease_guard = Some(guard);
-                    }
-                    Err((err, meta)) => {
-                        if let Some(stats) = opts.lease_stats.as_deref_mut() {
-                            stats.hardware_wait_ms += meta.hardware_wait_ms;
-                            stats.npu_dropped |= meta.npu_dropped;
-                            stats.saw_contention |= meta.saw_contention;
-                            stats.all_tries_free_full_wait =
-                                meta.all_tries_free_full_wait && !stats.saw_contention;
-                        }
-                        return Err(err);
-                    }
-                }
+                _lease_guard = Some(self.lease.acquire_for_run(&self.transport, opts)?);
             }
 
             let (enc_res, enc_ms) = run_dsp_encode(

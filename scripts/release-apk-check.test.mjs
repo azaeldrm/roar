@@ -8,18 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { makeElf64, makeHexagonElf, makeZip } from "./lib/test-artifacts.mjs";
+import { DSP_SKELS, makeElf64, makeHexagonElf, makeZip } from "./lib/test-artifacts.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const script = join(root, "scripts", "release-apk-check.sh");
 
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
-
-const DSP_SKELS = [
-  "libroar_dsp_skel_v73.so",
-  "libroar_dsp_skel_v75.so",
-  "libroar_dsp_skel_v79.so",
-];
 
 function defaultEntries() {
   const entries = [

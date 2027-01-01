@@ -33,7 +33,7 @@ Map<String, String> _extractObjectConstMap(String source, String objectName) {
 
 void main() {
   test(
-    'Kotlin RoarContract.kt matches Dart channel, method, event, permission, and Draft 7 error contract',
+    'Kotlin RoarContract.kt matches Dart channel, method, event, permission, and error contract',
     () {
       final contractFile = File(
         'android/src/main/kotlin/dev/azaeldrm/roar/flutter/RoarContract.kt',
@@ -136,7 +136,7 @@ void main() {
           .toSet();
       expect(kotlinPermissions, equals(dartPermissions));
 
-      // 4. Draft 7 camelCase ErrorKind + RoarModelStore error codes and copy completeness.
+      // 4. Camel-case ErrorKind + RoarModelStore error codes and copy completeness.
       final kotlinErrors = _extractObjectConstants(contractSrc, 'ErrorCodes');
       final dartErrors = <String>{
         ...ErrorKind.values.map((e) => e.wireName),
@@ -149,7 +149,7 @@ void main() {
         equals(ModelStoreErrorCode.values.toSet()),
       );
 
-      // 5. Draft 7 enum ordering and hardware event wire names.
+      // 5. Enum ordering and hardware event wire names.
       expect(
         ErrorKind.values.map((e) => e.nativeStatus).toList(),
         equals(List<int>.generate(12, (i) => i + 1)),

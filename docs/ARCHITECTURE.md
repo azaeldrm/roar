@@ -4,7 +4,7 @@ How Roar's code is laid out, and where to make a change. The rules that must hol
 
 ```
 engine/  Pure-Rust engine (zero external Cargo deps), shaders, and Hexagon DSP skeletons
-core/include/roar.h  Public C ABI (ABI-1, 62 roar_* exports — Draft 7 shared engine contract)
+core/include/roar.h  Public C ABI (C ABI v1, 62 roar_* exports — shared engine contract)
  ├── android-core/   Kotlin library and unified Android native library (libroar.so + assets/dsp/)
  │    ├── android/ + src/                 Expo module and TypeScript SDK
  │    └── bindings/flutter/roar_flutter   Flutter plugin (also re-exports roar_dart)
@@ -35,7 +35,7 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 
 | Path | Holds |
 | --- | --- |
-| `include/roar.h` | The whole public C ABI (ABI-1, 62 `roar_*` functions implementing the shared Draft 7 engine contract; `ROAR_BACKEND_OPENCL` and `roar_canceller` removed) |
+| `include/roar.h` | The whole public C ABI (C ABI v1, 62 `roar_*` functions implementing the shared engine contract; `ROAR_BACKEND_OPENCL` and `roar_canceller` removed) |
 | `models.json` | Single catalog source of truth: the 6 built-in model pins (URL, byte size, SHA-256, flags), `fastrpc` reference pin, and `hexagonToolchain` LLVM pin |
 
 `engine/crates/roar-core/build.rs` reads `core/models.json` directly. `npm run gen:catalog` writes the Kotlin (`Catalog.kt`) and TypeScript (`src/catalog.ts`) copies from it.
@@ -44,14 +44,14 @@ Pure-Rust Cargo workspace (`edition = "2024"`, `panic = "abort"`, `lto = "thin"`
 
 | Files | Hold |
 | --- | --- |
-| `Contract.kt` | Pure-Kotlin shared Draft 7 engine contract types: `Route`, `ErrorKind`, `RoarException`, `HardwareEvent`, `HardwareListener`, `TranscribeListener`, `LogListener`, `ModelInfo`, `RoarOptions` (incl. `skipRoutes`), `TranscribeOptions`, `TranscribeResult`, `ModelStoreException`, `ModelState` |
-| `Roar.kt` | Core Android API implementing the shared Draft 7 contract (`load`, `verifyModel`, `isSupported`, `setLogger`, `transcribe`, `cancel`, `yieldHardware`, `resumeHardware`, `isHardwareYielded`, `hardwareListener`, `close`) |
+| `Contract.kt` | Pure-Kotlin shared engine contract types & wire helpers: `nextJob`, `Route`, `ErrorKind`, `RoarException`, `HardwareEventType`, `HardwareReason`, `HardwareEvent`, `HardwareListener`, `TranscribeListener`, `LogLevel`, `LogListener`, `ModelInfo`, `RoarOptions` (incl. `skipRoutes`), `TranscribeOptions`, `TranscribeResult` (incl. `swapMs`), `ModelStoreException`, `ModelState` |
+| `Roar.kt` | Core Android API implementing the shared engine contract (`load`, `verifyModel`, `isSupported`, `setLogger`, `transcribe`, `model`, `route`, `cancel`, `yieldHardware`, `resumeHardware`, `isHardwareYielded`, `hardwareListener`, `close`) |
 | `RoarEngine.kt`, `Core.kt`, `Speech.kt` | Pure-Kotlin engine handle wrapper and unified `Core` JNI (44 methods + `JNI_OnLoad`) into `libroar.so` |
-| `RoarModelStore.kt`, `ModelPin.kt`, `ModelStore.kt`, `ModelDownload.kt` | Layered extra for model downloads, mirrors, and SHA-256 verification |
-| `RoarRecorder.kt`, `Recorder.kt`, `RecorderLoop.kt` | Layered microphone recorder extra calling `Roar.transcribe` per piece |
+| `RoarModelStore.kt`, `ModelPin.kt`, `ModelStore.kt`, `ModelDownload.kt`, `Shown.kt` | Layered extra for model downloads, progress rounding (`Shown`), mirrors, and SHA-256 verification |
+| `RoarRecorder.kt`, `Recorder.kt`, `RecorderLoop.kt` | Layered microphone recorder extra calling `Roar.transcribe` per piece (delegating live mode to `LiveSessionRunner`) |
 | `RoarLiveSession.kt`, `LiveSessionRunner.kt` | Layered caller-fed live transcription session extra |
 | `RoarWav.kt`, `Wav.kt` | Layered pure-Kotlin WAV read/write helpers |
-| `VulkanGpu.kt`, `VulkanCrashGuard.kt`, `DspAssets.kt` | GPU capability checks, crash protection, and SHA-256-verified extraction of `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` |
+| `VulkanGpu.kt`, `VulkanCrashGuard.kt`, `DspAssets.kt`, `AndroidDspAssets.kt`, `CpuTopology.kt` | GPU capability checks, crash protection, pure-Kotlin and Android Hexagon DSP extraction (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`), and sysfs CPU topology probe |
 | `CustomModel.kt`, `ModelValidation.kt`, `ModelRegistry.kt` | The app's own models: public types, checks, lookup |
 | `Catalog.kt` | Generated from `core/models.json` |
 | `gradle/roar-native.gradle` | Builds `libroar.so` (Cargo/NDK) and `assets/dsp/libroar_dsp_skel_v{73,75,79}.so` (or stages prebuilts) |

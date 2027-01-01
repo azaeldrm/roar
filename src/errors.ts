@@ -10,7 +10,7 @@ export class VoiceError extends Error {
 
 /** Default user-facing error copy for each `VoiceErrorCode`. */
 export const VOICE_LINES: Record<VoiceErrorCode, string> = {
-  // Draft 7 core ErrorKind codes
+  // Shared engine contract core ErrorKind codes
   invalidUse: "Voice input received an invalid request. Try again.",
   outOfMemory: "Not enough memory for the speech model. Close other apps and try again.",
   modelInvalid: "The speech model couldn't load. Delete it in Settings and download it again.",

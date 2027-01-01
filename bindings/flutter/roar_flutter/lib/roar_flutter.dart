@@ -1,4 +1,4 @@
-/// Flutter plugin for Roar on-device speech-to-text (Draft 7 contract).
+/// Flutter plugin for Roar on-device speech-to-text (shared engine contract).
 ///
 /// Re-exports `package:roar_dart/roar_dart.dart` alongside:
 /// - Plug-and-play Android engine, dictation, and model store ([RoarAndroid],

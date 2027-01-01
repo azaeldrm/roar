@@ -327,7 +327,7 @@ class FakeRoarAndroidPlatform extends RoarAndroidPlatform {
 }
 
 void main() {
-  group('RoarDictationController (Draft 7)', () {
+  group('RoarDictationController', () {
     test(
       'checks model readiness before prompting for microphone permission',
       () async {

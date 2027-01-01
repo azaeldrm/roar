@@ -4,7 +4,7 @@ use core::mem::{size_of, MaybeUninit};
 use crate::check_abi;
 use crate::error::{to_cstring, Error, Result};
 
-/// Metadata for a catalog model or a loaded model (Draft 7 shared engine contract, Section 1).
+/// Metadata for a catalog model or a loaded model (shared engine contract).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     /// Short model identifier (or file stem for a non-catalog file).

@@ -98,7 +98,7 @@ const String roarAndroidUnavailableMessage =
     'Use DictationSession from roar_dart with a 16 kHz PCM microphone stream.';
 
 /// Stateful Flutter `ChangeNotifier` controller for on-device Android dictation
-/// built on the Draft 7 [RoarAndroidPlatform] contract.
+/// built on the shared [RoarAndroidPlatform] contract.
 class RoarDictationController extends ChangeNotifier {
   /// Creates a [RoarDictationController] for [model].
   RoarDictationController({

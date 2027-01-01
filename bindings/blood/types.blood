@@ -1,4 +1,4 @@
-/// Public types, constants, and errors for the `roar` speech-to-text connector (Draft 7, ABI 1).
+/// Public types, constants, and errors for the `roar` speech-to-text connector (ABI 1).
 namespace roar
 
 /// C ABI revision this connector targets (`ROAR_ABI_VERSION`).
@@ -190,7 +190,7 @@ pub struct LogEntry {
 
 /// Recoverable errors returned by `roar` operations.
 ///
-/// The 12 Draft 7 status codes map directly onto `InvalidUse` .. `Internal`.
+/// The 12 `roar_status` error codes map directly onto `InvalidUse` .. `Internal`.
 /// Error details never contain spoken words; they hold only Roar `roar_last_error()`
 /// details, status names, WAV format diagnostics, I/O or checksum verification details,
 /// or argument/ABI validation context.

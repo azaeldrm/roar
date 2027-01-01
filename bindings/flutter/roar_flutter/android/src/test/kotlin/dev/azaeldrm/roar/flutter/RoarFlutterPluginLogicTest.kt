@@ -1,5 +1,6 @@
 package dev.azaeldrm.roar.flutter
 
+import dev.azaeldrm.roar.CustomModel
 import dev.azaeldrm.roar.ErrorKind
 import dev.azaeldrm.roar.HardwareEvent
 import dev.azaeldrm.roar.HardwareEventType
@@ -297,7 +298,7 @@ private fun testEngineDetachAnswersPendingPermissionExactlyOnce() {
 }
 
 private fun testCustomModelParserValidatesFields() {
-    val local = CustomModelParser.fromMap(
+    val local = CustomModel.fromMap(
         mapOf(
             "id" to "custom-cohere",
             "family" to "cohere",
@@ -312,7 +313,7 @@ private fun testCustomModelParserValidatesFields() {
     checkTrue(local.hints)
     checkEq("vulkan", local.gpu)
 
-    val remote = CustomModelParser.fromMap(
+    val remote = CustomModel.fromMap(
         mapOf(
             "id" to "custom-whisper",
             "family" to "whisper",
@@ -332,7 +333,7 @@ private fun testCustomModelParserValidatesFields() {
 
     var threwMissingId = false
     try {
-        CustomModelParser.fromMap(mapOf("family" to "whisper"))
+        CustomModel.fromMap(mapOf("family" to "whisper"))
     } catch (e: ModelStoreException) {
         threwMissingId = e.code == RoarContract.ErrorCodes.BAD_MODEL
     }
@@ -340,7 +341,7 @@ private fun testCustomModelParserValidatesFields() {
 
     var threwBadSize = false
     try {
-        CustomModelParser.fromMap(
+        CustomModel.fromMap(
             mapOf("id" to "bad-size", "family" to "whisper", "size" to -5),
         )
     } catch (e: ModelStoreException) {
@@ -349,7 +350,7 @@ private fun testCustomModelParserValidatesFields() {
     checkTrue(threwBadSize, "non-positive size throws badModel")
 }
 
-private fun testDraft7ErrorMappingAndRetryableFlag() {
+private fun testContractErrorMappingAndRetryableFlag() {
     for (kind in ErrorKind.entries) {
         val ex = RoarException.of(kind, "detail-${kind.name}")
         val payload = RoarContract.mapError(ex)
@@ -545,7 +546,7 @@ private fun testOptionAndSamplesParsing() {
     checkEq(2, fromList.size)
 }
 
-private fun testOrderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors() {
+private fun testOrderedDictationExecutorPreservesCallOrderAndMapsErrors() {
     val tracker = PendingResultTracker(postMain = { it() })
     val dictation = OrderedDictationExecutor()
     try {
@@ -612,10 +613,10 @@ fun main() {
         "permanentActivityDetachAnswersPendingWithNoActivity" to ::testPermanentActivityDetachAnswersPendingWithNoActivity,
         "engineDetachAnswersPendingPermissionExactlyOnce" to ::testEngineDetachAnswersPendingPermissionExactlyOnce,
         "customModelParserValidatesFields" to ::testCustomModelParserValidatesFields,
-        "draft7ErrorMappingAndRetryableFlag" to ::testDraft7ErrorMappingAndRetryableFlag,
+        "contractErrorMappingAndRetryableFlag" to ::testContractErrorMappingAndRetryableFlag,
         "hardwareEventAndResultAndModelInfoEncoding" to ::testHardwareEventAndResultAndModelInfoEncoding,
         "optionAndSamplesParsing" to ::testOptionAndSamplesParsing,
-        "orderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors" to ::testOrderedDictationExecutorPreservesCallOrderAndMapsDraft7Errors,
+        "orderedDictationExecutorPreservesCallOrderAndMapsErrors" to ::testOrderedDictationExecutorPreservesCallOrderAndMapsErrors,
     )
     for ((name, fn) in tests) {
         fn()

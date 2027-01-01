@@ -17,7 +17,7 @@ import 'utf8_utils.dart';
 
 part 'engine/worker.dart';
 
-/// Asynchronous speech-to-text engine implementing the Draft 7 shared engine contract.
+/// Asynchronous speech-to-text engine implementing the shared engine contract.
 final class RoarEngine {
   RoarEngine._({
     required RoarLibrary library,

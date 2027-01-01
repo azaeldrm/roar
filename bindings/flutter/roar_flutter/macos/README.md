@@ -3,8 +3,7 @@
 `roar_flutter` does not ship a prebuilt macOS `libroar.dylib`. To bundle a
 user-supplied `libroar.dylib` into a Flutter macOS app:
 
-1. Build `libroar.dylib` from Roar's `core/` CMake project (targeting `arm64`
-   or universal `arm64;x86_64`).
+1. Build `libroar.dylib` from Roar's Rust workspace (`cargo build --manifest-path engine/Cargo.toml --release -p roar-abi`, producing `engine/target/release/libroar.dylib`).
 2. Set its install name to `@rpath/libroar.dylib`:
    ```sh
    install_name_tool -id @rpath/libroar.dylib libroar.dylib

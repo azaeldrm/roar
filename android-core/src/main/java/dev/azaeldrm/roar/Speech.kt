@@ -8,7 +8,7 @@ import java.nio.FloatBuffer
 internal const val RATE = 16_000
 /** The longest recording: the box's timer stops at 1:00. */
 internal const val CAP_SAMPLES = RATE * 60
-/** Shortest buffer handed to transcribe.cpp: Whisper wants a second or more, padded with zeros after the speech. */
+/** Shortest buffer handed to the engine: Whisper wants a second or more, padded with zeros after the speech. */
 internal const val MIN_PAD_SAMPLES = RATE + RATE / 10
 /** Maximum single-piece duration (30 s): above this, a finished recording splits at pauses so Whisper never drops sentences. */
 internal const val MAX_PIECE_SAMPLES = RATE * 30

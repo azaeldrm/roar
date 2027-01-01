@@ -1,4 +1,4 @@
-/// Low-level C ABI v1 FFI bindings and native struct layouts for Roar (Draft 7 contract).
+/// Low-level C ABI v1 FFI bindings and native struct layouts for Roar.
 library;
 
 export 'src/native_structs.dart';

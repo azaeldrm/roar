@@ -1,4 +1,4 @@
-use roar_core::gguf::quant::{bf16_to_f32, f16_to_f32};
+use roar_core::gguf::quant::bf16_to_f32;
 use roar_core::gguf::{GgmlType, GgufFile};
 use roar_core::{RoarError, RoarResult};
 use roar_cpu::whisper::weights::WhisperHParams;
@@ -274,11 +274,6 @@ fn load_weight_gpu(
             "whisper-vk: unsupported dtype {other:?} for '{name}'"
         ))),
     }
-}
-
-#[allow(dead_code)]
-fn _keep_f16_import(_: u16) -> f32 {
-    f16_to_f32(0)
 }
 
 fn plan_whisper_slabs(

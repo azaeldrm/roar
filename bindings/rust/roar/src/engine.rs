@@ -20,7 +20,7 @@ pub fn next_job() -> i64 {
     unsafe { roar_sys::roar_next_job() }
 }
 
-/// Compute route selector (Draft 7 shared engine contract, Section 1 & 5a).
+/// Compute route selector (shared engine contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
     /// Automatic selection (NPU, GPU, then CPU).
@@ -56,7 +56,7 @@ impl Route {
     }
 }
 
-/// Hardware lifecycle event type (Draft 7, Section 4 & 5a).
+/// Hardware lifecycle event type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HardwareEventType {
     /// Hardware is free after `yield_hardware` (including late completion).
@@ -87,7 +87,7 @@ impl HardwareEventType {
     }
 }
 
-/// Reason attached to a [`HardwareEvent`] or fallback [`TranscribeResult`] (Draft 7, Section 4 & 5a).
+/// Reason attached to a [`HardwareEvent`] or fallback [`TranscribeResult`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HardwareReason {
     /// Another program held the NPU.
@@ -305,7 +305,7 @@ impl TranscribeOptions {
     }
 }
 
-/// Output of a successful transcription call (Draft 7 shared engine contract, Section 1).
+/// Output of a successful transcription call (shared engine contract).
 ///
 /// [`fmt::Debug`] intentionally omits `text` and reports only `text_len` to avoid logging spoken words.
 #[derive(Clone, PartialEq)]
@@ -505,7 +505,7 @@ unsafe extern "C" fn transcribe_trampoline(
     result.unwrap_or(0)
 }
 
-/// Loaded speech-to-text engine implementing the Draft 7 shared engine contract.
+/// Loaded speech-to-text engine implementing the shared engine contract.
 ///
 /// One job runs at a time per `Engine` (a concurrent `transcribe` returns
 /// [`ErrorKind::EngineBusy`](crate::ErrorKind::EngineBusy)). [`Engine::cancel`],

@@ -1,4 +1,4 @@
-//! Draft 6 Section 8 checklist tests (a)–(k) driven through the C ABI + simulated NPU.
+//! Shared engine contract checklist tests (a)–(k) driven through the C ABI + simulated NPU.
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
@@ -1973,7 +1973,7 @@ fn rule7_cost_based_npu_return_s24_scenarios() {
 }
 
 #[test]
-fn draft14_skip_routes_auto_skip_gpu_busy_returns_next_and_midjob() {
+fn skip_routes_auto_skip_gpu_busy_returns_next_and_midjob() {
     let skip_gpu = 1 << ROAR_ROUTE_GPU;
 
     // 1a. Short job: busy NPU -> straight to CPU (FELL_BACK(CPU)), GPU loads == 0, next job returns to NPU.
@@ -2134,7 +2134,7 @@ fn draft14_skip_routes_auto_skip_gpu_busy_returns_next_and_midjob() {
 }
 
 #[test]
-fn draft14_skip_routes_auto_skip_gpu_npu_dropped_goes_to_cpu() {
+fn skip_routes_auto_skip_gpu_npu_dropped_goes_to_cpu() {
     let skip_gpu = 1 << ROAR_ROUTE_GPU;
     let state = SimNpuState::new();
     state.push_outcomes([TakeOutcome::HardwareFailed]);
@@ -2180,7 +2180,7 @@ fn draft14_skip_routes_auto_skip_gpu_npu_dropped_goes_to_cpu() {
 }
 
 #[test]
-fn draft14_skip_routes_auto_skip_gpu_and_cpu_busy_and_dropped() {
+fn skip_routes_auto_skip_gpu_and_cpu_busy_and_dropped() {
     let skip_gpu_cpu = (1 << ROAR_ROUTE_GPU) | (1 << ROAR_ROUTE_CPU);
 
     // Busy NPU fails with ROAR_ERR_NPU_BUSY (no fallback).
@@ -2268,7 +2268,7 @@ fn draft14_skip_routes_auto_skip_gpu_and_cpu_busy_and_dropped() {
 }
 
 #[test]
-fn draft14_skip_routes_auto_skip_npu_loads_gpu_or_cpu_no_probe() {
+fn skip_routes_auto_skip_npu_loads_gpu_or_cpu_no_probe() {
     let skip_npu = 1 << ROAR_ROUTE_NPU;
 
     // GPU available -> loads GPU, zero NPU loads and zero probe_calls.
@@ -2337,7 +2337,7 @@ fn draft14_skip_routes_auto_skip_npu_loads_gpu_or_cpu_no_probe() {
 }
 
 #[test]
-fn draft14_skip_routes_fixed_npu_ignores_skip_routes() {
+fn skip_routes_fixed_npu_ignores_skip_routes() {
     for &mask in &[1 << ROAR_ROUTE_GPU, 1 << ROAR_ROUTE_NPU] {
         let state = SimNpuState::new();
         for _ in 0..10 {
@@ -2380,7 +2380,7 @@ fn draft14_skip_routes_fixed_npu_ignores_skip_routes() {
 }
 
 #[test]
-fn draft14_skip_routes_validation_rejects_invalid_masks() {
+fn skip_routes_validation_rejects_invalid_masks() {
     let invalid_cases = [
         (Route::Auto, 1 << ROAR_ROUTE_AUTO),
         (Route::Auto, 1 << 4),
@@ -2432,7 +2432,7 @@ fn draft14_skip_routes_validation_rejects_invalid_masks() {
 }
 
 #[test]
-fn draft14_skip_routes_default_zero_preserves_npu_gpu_cpu_order() {
+fn skip_routes_default_zero_preserves_npu_gpu_cpu_order() {
     // When NPU is unavailable and skip_routes == 0, AUTO tries NPU -> GPU first.
     let state_g = SimNpuState::new();
     state_g.npu_unavailable.store(true, Ordering::Release);

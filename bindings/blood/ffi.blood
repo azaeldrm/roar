@@ -1,4 +1,4 @@
-/// Low-level C ABI declarations (`roar.h`, ABI 1, Draft 7 engine contract) and private marshaling helpers.
+/// Low-level C ABI declarations (`roar.h`, ABI 1, shared engine contract) and private marshaling helpers.
 ///
 /// Trust boundary:
 /// - All raw FFI operations on [[Native]] are `priv fn`, so callers outside `roar`

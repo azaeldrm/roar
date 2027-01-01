@@ -1,4 +1,4 @@
-//! Platform-neutral C ABI (`ROAR_ABI_VERSION = 1`, Draft 6 engine contract) matching `core/include/roar.h`.
+//! Platform-neutral C ABI (`ROAR_ABI_VERSION = 1`, shared engine contract) matching `core/include/roar.h`.
 
 pub mod audio;
 pub mod catalog;
@@ -57,22 +57,8 @@ pub unsafe extern "C" fn roar_abi_version() -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roar_status_name(status: i32) -> *const c_char {
-    let bytes: &'static [u8] = match status {
-        ROAR_OK => b"OK\0",
-        ROAR_ERR_INVALID_USE => b"INVALID_USE\0",
-        ROAR_ERR_OUT_OF_MEMORY => b"OUT_OF_MEMORY\0",
-        ROAR_ERR_MODEL_INVALID => b"MODEL_INVALID\0",
-        ROAR_ERR_HARDWARE_FAILED => b"HARDWARE_FAILED\0",
-        ROAR_ERR_NPU_BUSY => b"NPU_BUSY\0",
-        ROAR_ERR_ENGINE_BUSY => b"ENGINE_BUSY\0",
-        ROAR_ERR_CANCELLED => b"CANCELLED\0",
-        ROAR_ERR_TIMEOUT => b"TIMEOUT\0",
-        ROAR_ERR_INPUT => b"INPUT\0",
-        ROAR_ERR_INPUT_TOO_LONG => b"INPUT_TOO_LONG\0",
-        ROAR_ERR_PERMISSION => b"PERMISSION\0",
-        ROAR_ERR_INTERNAL => b"INTERNAL\0",
-        _ => b"UNKNOWN\0",
-    };
+    let bytes = roar_core::RoarStatus::from_i32(status)
+        .map_or(b"UNKNOWN\0".as_slice(), roar_core::RoarStatus::as_cstr);
     bytes.as_ptr() as *const c_char
 }
 

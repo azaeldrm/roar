@@ -30,7 +30,7 @@ serde_json = "1"
 default = []
 # Enable blocking HTTPS model downloads (ureq + rustls) in ModelStore.
 download = ["dep:ureq", "dep:fs4"]
-# Compile Roar's C++ core out-of-tree via CMake and link it statically.
+# Compile Roar's Rust engine out-of-tree via Cargo and link it statically.
 vendored = ["roar-sys/vendored"]
 
 [package.metadata.docs.rs]

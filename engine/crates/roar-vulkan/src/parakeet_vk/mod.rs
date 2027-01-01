@@ -18,7 +18,7 @@ use roar_cpu::parakeet::weights::{read_hparams, HParams, ParakeetWeights as CpuP
 use roar_cpu::parakeet::{normalize_transcript_whitespace, ParakeetModel};
 use roar_cpu::pool::CpuPool;
 
-use crate::vk::{VkContext, VkTier, VK_QUIESCE_WAIT};
+use crate::vk::{VkContext, VkTier};
 use crate::VulkanConfig;
 
 use encoder::{run_encoder_gpu, GpuParakeetEncoderState};
@@ -121,24 +121,23 @@ impl ParakeetVulkanModel {
     fn activate_cpu_fallback(&mut self) -> RoarResult<&mut ParakeetModel> {
         if self.cpu_fallback.is_none() {
             self.cpu_weights = None;
-            let mut reason = "device_lost";
-            if let Some(ctx) = self.ctx.take() {
-                let quiesced = ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT);
-                reason = ctx.fallback_reason(quiesced);
-                if quiesced {
-                    if let Some(es) = self.gpu_enc_state.take() {
-                        es.free(&ctx);
+            let (gpu_enc_state, gpu_weights) =
+                (self.gpu_enc_state.take(), self.gpu_weights.take());
+            let (reason, _) = VkContext::teardown_or_abandon(
+                &mut self.ctx,
+                false,
+                |ctx| {
+                    if let Some(es) = gpu_enc_state {
+                        es.free(ctx);
                     }
-                    if let Some(w) = self.gpu_weights.take() {
-                        w.free(&ctx);
+                    if let Some(w) = gpu_weights {
+                        w.free(ctx);
                     }
-                } else {
+                },
+                || {
                     // Abandon handles without freeing while GPU work may still be in flight.
-                    let _ = self.gpu_enc_state.take();
-                    let _ = self.gpu_weights.take();
-                }
-                drop(ctx);
-            }
+                },
+            );
             roar_core::log::warn(&format!(
                 "vulkan_device_lost -> cpu_fallback: model=parakeet reason={reason}"
             ));
@@ -327,22 +326,21 @@ impl ParakeetVulkanModel {
 
 impl Drop for ParakeetVulkanModel {
     fn drop(&mut self) {
-        if let Some(mut ctx) = self.ctx.take() {
-            if ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT) {
-                ctx.wait_idle();
-                if let Some(es) = self.gpu_enc_state.take() {
-                    es.free(&ctx);
+        let (gpu_enc_state, gpu_weights) =
+            (self.gpu_enc_state.take(), self.gpu_weights.take());
+        VkContext::teardown_or_abandon(
+            &mut self.ctx,
+            true,
+            |ctx| {
+                if let Some(es) = gpu_enc_state {
+                    es.free(ctx);
                 }
-                if let Some(w) = self.gpu_weights.take() {
-                    w.free(&ctx);
+                if let Some(w) = gpu_weights {
+                    w.free(ctx);
                 }
-                ctx.recycle();
-            } else {
-                let _ = self.gpu_enc_state.take();
-                let _ = self.gpu_weights.take();
-                drop(ctx);
-            }
-        }
+            },
+            || {},
+        );
     }
 }
 
@@ -386,17 +384,11 @@ impl SpeechModel for ParakeetVulkanModel {
         }
         match self.transcribe_vk(samples, opts) {
             Ok(out) => Ok(out),
-            Err(e) => {
-                if e.detail == DetailCode::Cancelled {
-                    return Err(e);
-                }
-                if self.ctx.as_ref().is_some_and(VkContext::is_device_lost) {
-                    let cpu = self.activate_cpu_fallback()?;
-                    cpu.transcribe(samples, opts)
-                } else {
-                    Err(e)
-                }
+            Err(e) if VkContext::should_fallback_after_err(&self.ctx, &e) => {
+                let cpu = self.activate_cpu_fallback()?;
+                cpu.transcribe(samples, opts)
             }
+            Err(e) => Err(e),
         }
     }
 }

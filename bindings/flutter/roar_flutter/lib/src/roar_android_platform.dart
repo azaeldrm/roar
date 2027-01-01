@@ -7,7 +7,7 @@ import 'android_types.dart';
 import 'channel_contract.dart';
 import 'roar_flutter.dart';
 
-/// Replaceable platform interface for Android's Draft 7 `dev.azaeldrm.roar.Roar`
+/// Replaceable platform interface for Android's `dev.azaeldrm.roar.Roar`
 /// engine plus `RoarModelStore`, `RoarRecorder`, and `RoarWav` extras.
 ///
 /// Swap [instance] in tests to exercise controllers and widgets without an
@@ -25,7 +25,7 @@ abstract class RoarAndroidPlatform {
   /// Whether Android's bundled Kotlin `Roar` engine is available on this host.
   bool get isAvailable;
 
-  // --- Draft 7 core engine contract ---
+  // --- Core engine contract ---
 
   /// Reports whether [route] is supported on this device.
   Future<bool> isSupported(Route route);
@@ -135,7 +135,7 @@ abstract class RoarAndroidPlatform {
   /// Broadcast stream of model download and readiness updates.
   Stream<RoarModelState> get modelStateStream;
 
-  /// Broadcast stream of ordered Draft 7 hardware transition events.
+  /// Broadcast stream of ordered hardware transition events.
   Stream<HardwareEvent> get hardwareEventStream =>
       const Stream<HardwareEvent>.empty();
 }

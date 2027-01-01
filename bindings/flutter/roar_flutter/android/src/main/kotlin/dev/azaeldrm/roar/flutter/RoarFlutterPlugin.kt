@@ -7,11 +7,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import dev.azaeldrm.roar.CustomModel
 import dev.azaeldrm.roar.ErrorKind
 import dev.azaeldrm.roar.HardwareEvent
 import dev.azaeldrm.roar.HardwareListener
 import dev.azaeldrm.roar.ModelStoreException
 import dev.azaeldrm.roar.Roar
+import dev.azaeldrm.roar.RoarAndroidDsp
 import dev.azaeldrm.roar.RoarException
 import dev.azaeldrm.roar.RoarModelStore
 import dev.azaeldrm.roar.RoarOptions
@@ -29,13 +31,6 @@ import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import io.flutter.plugin.common.PluginRegistry
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -43,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Flutter Android plugin wrapping the Draft 7 [Roar] engine contract plus
+ * Flutter Android plugin wrapping the [Roar] shared engine contract plus
  * [RoarModelStore], [RoarRecorder], [RoarWav], and direct-FFI environment helpers.
  *
  * - Blocking operations (`Roar.load`, `roar.transcribe`, `recorder.stop`,
@@ -286,7 +281,7 @@ class RoarFlutterPlugin :
                 )
             }
 
-            // Draft 7 core engine contract.
+            // Core engine contract.
             RoarContract.Methods.IS_SUPPORTED -> runAsync(once) {
                 val route = RoarContract.parseRoute(call.argument<String>("route"))
                 Roar.isSupported(ctx, route)
@@ -492,7 +487,7 @@ class RoarFlutterPlugin :
                     return
                 }
                 runAsync(once) {
-                    val parsed = CustomModelParser.fromMap(rawModel)
+                    val parsed = CustomModel.fromMap(rawModel)
                     RoarContract.encodeModelState(ensureModelStore().registerModel(parsed))
                 }
             }
@@ -803,15 +798,6 @@ class RoarFlutterPlugin :
     }
 
     companion object {
-        private const val DSP_ASSET_DIR = "dsp"
-        private val DSP_SKEL_NAMES = listOf(
-            "libroar_dsp_skel_v73.so",
-            "libroar_dsp_skel_v75.so",
-            "libroar_dsp_skel_v79.so",
-        )
-        private const val STAMP_NAME = ".roar-dsp-stamp"
-        private val extractLock = Any()
-
         internal fun getVulkanCacheDir(context: Context): String {
             val dir = File(context.cacheDir, "roar-vulkan-cache")
             if (!dir.exists()) {
@@ -820,165 +806,7 @@ class RoarFlutterPlugin :
             return dir.absolutePath
         }
 
-        internal fun prepareHexagonDsp(context: Context): String? = synchronized(extractLock) {
-            val assets = context.assets
-            val dspEntries = runCatching { assets.list(DSP_ASSET_DIR) }.getOrNull()?.toSet()
-                ?: return@synchronized null
-            val presentSkels = DSP_SKEL_NAMES.filter { it in dspEntries }
-            if (presentSkels.isEmpty()) {
-                return@synchronized null
-            }
-
-            val expectedShas = presentSkels.associateWith { skelName ->
-                runCatching {
-                    assets.open("$DSP_ASSET_DIR/$skelName.sha256").bufferedReader(Charsets.UTF_8).use { reader ->
-                        reader.readText().trim().split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT)
-                    }
-                }.getOrNull()?.takeIf { isValidSha256(it) }
-            }
-
-            val versionTag = appVersionTag(context)
-            val stampMaterial = presentSkels.joinToString("\n") { name ->
-                "$name=${expectedShas[name] ?: "unhashed"}"
-            }
-            val expectedStamp = "$stampMaterial\nversion=$versionTag"
-            val versionSegment = runCatching {
-                val md = MessageDigest.getInstance("SHA-256")
-                toHex(md.digest(expectedStamp.toByteArray(Charsets.UTF_8))).take(16)
-            }.getOrDefault(versionTag).replace(Regex("[^A-Za-z0-9._-]"), "_")
-
-            val rootDir = File(context.noBackupFilesDir, "roar-dsp")
-            val targetDir = File(rootDir, "$versionTag-$versionSegment")
-            if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory) {
-                return@synchronized null
-            }
-
-            targetDir.listFiles { _, name -> name.endsWith(".tmp") }?.forEach { runCatching { it.delete() } }
-
-            val stamp = File(targetDir, STAMP_NAME)
-            val allValid = stamp.isFile &&
-                runCatching { stamp.readText(Charsets.UTF_8).trim() }.getOrNull() == expectedStamp &&
-                presentSkels.all { skelName ->
-                    val dest = File(targetDir, skelName)
-                    val expectedSha = expectedShas[skelName]
-                    dest.isFile && (expectedSha == null || sha256File(dest) == expectedSha)
-                }
-            if (allValid) {
-                return@synchronized targetDir.absolutePath
-            }
-
-            for (skelName in presentSkels) {
-                val dest = File(targetDir, skelName)
-                val expectedSha = expectedShas[skelName]
-                val tmp = File(targetDir, "$skelName.${System.nanoTime()}.tmp")
-                val actualSha = try {
-                    assets.open("$DSP_ASSET_DIR/$skelName").use { src ->
-                        val md = MessageDigest.getInstance("SHA-256")
-                        FileOutputStream(tmp).use { out ->
-                            val buf = ByteArray(65536)
-                            while (true) {
-                                val n = src.read(buf)
-                                if (n <= 0) break
-                                md.update(buf, 0, n)
-                                out.write(buf, 0, n)
-                            }
-                            out.flush()
-                            runCatching { out.fd.sync() }
-                        }
-                        toHex(md.digest())
-                    }
-                } catch (_: Throwable) {
-                    runCatching { tmp.delete() }
-                    return@synchronized null
-                }
-
-                if (expectedSha != null && actualSha != expectedSha) {
-                    runCatching { tmp.delete() }
-                    return@synchronized null
-                }
-
-                runCatching { tmp.setReadable(true, true) }
-                if (!atomicReplace(tmp, dest)) {
-                    runCatching { tmp.delete() }
-                    return@synchronized null
-                }
-            }
-
-            val stampTmp = File(targetDir, "$STAMP_NAME.${System.nanoTime()}.tmp")
-            val stampOk = try {
-                FileOutputStream(stampTmp).use { out ->
-                    out.write(expectedStamp.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                    runCatching { out.fd.sync() }
-                }
-                atomicReplace(stampTmp, stamp)
-            } catch (_: Throwable) {
-                false
-            } finally {
-                if (stampTmp.exists()) runCatching { stampTmp.delete() }
-            }
-            if (!stampOk) {
-                return@synchronized null
-            }
-
-            rootDir.listFiles()?.forEach { child ->
-                if (child.isDirectory && child.name != targetDir.name) {
-                    runCatching { child.deleteRecursively() }
-                }
-            }
-
-            targetDir.absolutePath
-        }
-
-        private fun appVersionTag(context: Context): String {
-            return runCatching {
-                val pm = context.packageManager
-                val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getPackageInfo(context.packageName, 0)
-                }
-                val code = info.longVersionCode
-                val name = (info.versionName ?: "0").replace(Regex("[^A-Za-z0-9._-]"), "_")
-                "${name}_$code"
-            }.getOrDefault("v0")
-        }
-
-        private fun isValidSha256(hex: String): Boolean =
-            hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }
-
-        private fun sha256File(file: File): String? = runCatching {
-            val md = MessageDigest.getInstance("SHA-256")
-            FileInputStream(file).use { input ->
-                val buf = ByteArray(65536)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    md.update(buf, 0, n)
-                }
-            }
-            toHex(md.digest())
-        }.getOrNull()
-
-        private fun toHex(bytes: ByteArray): String =
-            bytes.joinToString("") { String.format(Locale.ROOT, "%02x", it) }
-
-        private fun atomicReplace(from: File, to: File): Boolean = try {
-            Files.move(
-                from.toPath(),
-                to.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            true
-        } catch (_: AtomicMoveNotSupportedException) {
-            runCatching {
-                Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                true
-            }.getOrDefault(false)
-        } catch (_: Throwable) {
-            false
-        }
+        internal fun prepareHexagonDsp(context: Context): String? =
+            RoarAndroidDsp.prepareHexagonDsp(context)?.absolutePath
     }
 }

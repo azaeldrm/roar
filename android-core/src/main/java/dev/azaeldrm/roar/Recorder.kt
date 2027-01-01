@@ -18,6 +18,7 @@ internal class Recorder(
   cpuOnly: Boolean = false,
   live: LiveSession? = null,
   onReady: () -> Unit = {},
+  liveFeed: ((ByteBuffer, Int, Int) -> LiveSession.Fed?)? = live?.let { s -> { pcm, off, cnt -> s.feed(pcm, off, cnt) } },
 ) {
   private val runner = RecorderRunner(
     pin = pin,
@@ -28,6 +29,7 @@ internal class Recorder(
     onThreadStart = { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } },
     live = live,
     onReady = onReady,
+    liveFeed = liveFeed,
   )
 
   val pin: ModelPin get() = runner.pin

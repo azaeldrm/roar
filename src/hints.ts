@@ -1,4 +1,4 @@
-/** Whisper's prompt holds 223 tokens (transcribe.cpp); hints stay well under by a conservative count. */
+/** Whisper's prompt holds 223 tokens; hints stay well under by a conservative count. */
 export const HINT_BUDGET = 200;
 
 /**
@@ -62,7 +62,7 @@ export type HintSources = {
 
 /**
  * Builds a comma-separated prompt / vocabulary hint string for one dictation, ordered **most important last** (over
- * its token budget `transcribe.cpp` keeps the tail of the prompt):
+ * its token budget the engine keeps the tail of the prompt):
  * recent technical words → `names` / `terms` → `folder` leaf → `priority` / `machines`.
  *
  * Trimmed to `budget` tokens (least important dropped first); control-token syntax (`<|…|>`, which Whisper refuses) is

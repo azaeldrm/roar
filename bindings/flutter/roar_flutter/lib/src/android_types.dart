@@ -3,7 +3,7 @@ import 'package:meta/meta.dart';
 
 import 'channel_contract.dart';
 
-/// Shared engine error kind (Draft 7 Section 3), matching `roar_status` `1..12`
+/// Shared engine error kind, matching `roar_status` `1..12`
 /// and Kotlin `dev.azaeldrm.roar.ErrorKind` in exact declaration order.
 enum ErrorKind {
   /// Wrong argument, wrong thread, or closed engine.
@@ -99,7 +99,7 @@ enum ModelStoreErrorCode {
   }
 }
 
-/// Default user-facing error lines for Draft 7 [ErrorKind] values.
+/// Default user-facing error lines for [ErrorKind] values.
 const Map<ErrorKind, String> roarErrorLines = <ErrorKind, String>{
   ErrorKind.invalidUse: "Voice input isn't ready yet. Try again.",
   ErrorKind.outOfMemory:
@@ -132,7 +132,7 @@ const Map<ModelStoreErrorCode, String> roarModelStoreErrorLines =
 /// Structured error from the Android Roar engine, model store, or dictation controller.
 @immutable
 final class RoarVoiceError implements Exception {
-  /// Creates a [RoarVoiceError] for a core Draft 7 [ErrorKind].
+  /// Creates a [RoarVoiceError] for a core [ErrorKind].
   factory RoarVoiceError.core(
     ErrorKind kind,
     String message, {
@@ -167,7 +167,7 @@ final class RoarVoiceError implements Exception {
   /// Camel-case wire error code (`ErrorKind.wireName` or `ModelStoreErrorCode.wireName`).
   final String code;
 
-  /// Draft 7 core [ErrorKind], or `null` for a `RoarModelStore` error.
+  /// Core [ErrorKind], or `null` for a `RoarModelStore` error.
   final ErrorKind? kind;
 
   /// `RoarModelStore` error code, or `null` for a core [ErrorKind] error.
@@ -280,7 +280,7 @@ final class RoarVoiceError implements Exception {
       'RoarVoiceError($code, retryable: $retryable: $message)';
 }
 
-/// Hardware route preference or active route (Draft 7 Section 5a: `AUTO 0, NPU 1, GPU 2, CPU 3`).
+/// Hardware route preference or active route (`AUTO 0, NPU 1, GPU 2, CPU 3`).
 enum Route {
   /// Automatically select the fastest supported route with fallback.
   auto('AUTO'),
@@ -310,7 +310,7 @@ enum Route {
   }
 }
 
-/// Hardware state transition event type (Draft 7 Section 4 & 5a).
+/// Hardware state transition event type.
 enum HardwareEventType {
   /// Hardware is free after `yieldHardware` (including late completion).
   yielded('yielded'),
@@ -344,7 +344,7 @@ enum HardwareEventType {
   }
 }
 
-/// Reason for a hardware transition or fallback (Draft 7 Section 4 & 5a).
+/// Reason for a hardware transition or fallback.
 enum HardwareReason {
   /// Another program held the NPU.
   npuBusy('npuBusy'),
@@ -388,7 +388,7 @@ final class HardwareEvent {
   /// Event type.
   final HardwareEventType type;
 
-  /// Affected route (see Draft 7 Section 4 table).
+  /// Affected route.
   final Route route;
 
   /// Transition reason, or `null` when none applies.
@@ -436,7 +436,7 @@ final class HardwareEvent {
       'reason: ${reason?.wireName}, waitedMs: $waitedMs, job: $job)';
 }
 
-/// Metadata describing a loaded model (Draft 7 Section 1).
+/// Metadata describing a loaded model.
 @immutable
 final class ModelInfo {
   /// Creates a [ModelInfo].
@@ -568,7 +568,7 @@ final class ModelInfo {
       'ModelInfo(id: $id, family: $family, memoryBytes: $memoryBytes)';
 }
 
-/// Shared options passed to `load` (Draft 7 Section 1).
+/// Shared options passed to `load`.
 @immutable
 final class RoarOptions {
   /// Creates [RoarOptions].
@@ -681,7 +681,7 @@ final class RoarOptions {
       'skipRoutes: ${skipRoutes.map((r) => r.wireName).toList(growable: false)})';
 }
 
-/// Options passed to `transcribe` (Draft 7 Section 1).
+/// Options passed to `transcribe`.
 @immutable
 final class TranscribeOptions {
   /// Creates [TranscribeOptions].
@@ -722,7 +722,7 @@ final class TranscribeOptions {
       );
 }
 
-/// Outcome of a single transcription job (Draft 7 Section 1).
+/// Outcome of a single transcription job.
 ///
 /// For privacy, [toString] intentionally omits [text].
 @immutable

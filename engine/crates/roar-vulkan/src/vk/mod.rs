@@ -1633,6 +1633,44 @@ impl VkContext {
         self.abandoned.load(Ordering::Acquire)
     }
 
+    /// Zero-UAF teardown for model-owned GPU resources.
+    /// Always calls `try_quiesce_in_flight(VK_QUIESCE_WAIT)` before running `free_resources`.
+    /// When the GPU fails to quiesce, calls `abandon_resources` instead (skipping `.free(&ctx)`,
+    /// `wait_idle`, and `recycle`) and drops `ctx` to avoid GPU use-after-free.
+    /// Returns `(fallback_reason, quiesced)`.
+    pub(crate) fn teardown_or_abandon(
+        ctx_slot: &mut Option<Self>,
+        recycle_on_quiesce: bool,
+        free_resources: impl FnOnce(&Self),
+        abandon_resources: impl FnOnce(),
+    ) -> (&'static str, bool) {
+        let Some(mut ctx) = ctx_slot.take() else {
+            return ("device_lost", true);
+        };
+        let quiesced = ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT);
+        let reason = ctx.fallback_reason(quiesced);
+        if quiesced {
+            if recycle_on_quiesce {
+                ctx.wait_idle();
+                free_resources(&ctx);
+                ctx.recycle();
+            } else {
+                free_resources(&ctx);
+                drop(ctx);
+            }
+        } else {
+            abandon_resources();
+            drop(ctx);
+        }
+        (reason, quiesced)
+    }
+
+    #[inline]
+    pub(crate) fn should_fallback_after_err(ctx_slot: &Option<Self>, err: &RoarError) -> bool {
+        err.detail != roar_core::DetailCode::Cancelled
+            && ctx_slot.as_ref().is_some_and(Self::is_device_lost)
+    }
+
     #[inline]
     pub fn fallback_reason(&self, quiesced: bool) -> &'static str {
         fallback_reason(quiesced, self.is_timed_out())

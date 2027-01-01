@@ -557,12 +557,12 @@ mod tests {
         );
         assert_eq!(
             merge_chunk_texts(
-                "Does the OpenCL backend support this?",
+                "Does the GPU backend support this?",
                 "The Expo build runs out of memory.",
                 false,
                 ""
             ),
-            "Does the OpenCL backend support this? The Expo build runs out of memory."
+            "Does the GPU backend support this? The Expo build runs out of memory."
         );
         assert_eq!(
             merge_chunk_texts("if it works,", "I'll push it", false, ""),

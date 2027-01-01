@@ -1,6 +1,6 @@
 // Verifies that Roar's Kotlin native module (RoarVoiceModule.kt + android-core), its TypeScript declaration (src/native.ts),
 // its generated catalog (src/catalog.ts), its exported test mock (src/testing/mock.ts), and core/models.json agree on every
-// Function, AsyncFunction, Event, error code (including all 12 Draft 7 camelCase ErrorKind codes), payload map key
+// Function, AsyncFunction, Event, error code (including all 12 camelCase ErrorKind codes), payload map key
 // (including onHardwareEvent, ModelInfo, Heard, TranscribeFileResult), ModelId, and model byte size.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (p) => readFileSync(join(root, p), "utf8");
 const sorted = (xs) => [...new Set(xs)].sort();
 
-const DRAFT7_ERROR_CODES = sorted([
+const CONTRACT_ERROR_CODES = sorted([
   "invalidUse",
   "outOfMemory",
   "modelInvalid",
@@ -66,13 +66,13 @@ function extractBalancedParens(text, openParenIdx, label) {
   assert.fail(`unterminated '(' while parsing ${label}`);
 }
 
-function parseKotlinMapKeys(moduleKt, anchorRegex, label) {
-  const m = anchorRegex.exec(moduleKt);
-  assert.ok(m, `could not locate ${label} mapOf(...) in RoarVoiceModule.kt`);
+function parseKotlinMapKeys(sourceKt, anchorRegex, label) {
+  const m = anchorRegex.exec(sourceKt);
+  assert.ok(m, `could not locate ${label} mapOf(...)`);
   const openIdx = m.index + m[0].length - 1;
-  const body = extractBalancedParens(moduleKt, openIdx, label);
+  const body = extractBalancedParens(sourceKt, openIdx, label);
   const keys = sorted([...body.matchAll(/"(\w+)"\s+to\b/g)].map((x) => x[1]));
-  assert.ok(keys.length > 0, `parsed 0 payload keys for ${label} in RoarVoiceModule.kt`);
+  assert.ok(keys.length > 0, `parsed 0 payload keys for ${label}`);
   return keys;
 }
 
@@ -121,8 +121,16 @@ function parseNativeContract(kt, moduleKt, contractKt) {
   assert.ok(codes.length > 0, "parsed 0 native error codes from Kotlin sources");
 
   const payloads = {
-    ModelState: parseKotlinMapKeys(moduleKt, /fun\s+ModelState\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/, "ModelState.toMap"),
-    ModelInfo: parseKotlinMapKeys(moduleKt, /fun\s+ModelInfo\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/, "ModelInfo.toMap"),
+    ModelState: parseKotlinMapKeys(
+      contractKt,
+      /data\s+class\s+ModelState[\s\S]*?fun\s+toWireMap\([^)]*\)[^{=]*=\s*mapOf\(/,
+      "ModelState.toWireMap",
+    ),
+    ModelInfo: parseKotlinMapKeys(
+      contractKt,
+      /data\s+class\s+ModelInfo[\s\S]*?fun\s+toWireMap\([^)]*\)[^{=]*=\s*mapOf\(/,
+      "ModelInfo.toWireMap",
+    ),
     Heard: parseKotlinMapKeys(moduleKt, /fun\s+TranscribeResult\.toHeardMap\([^)]*\)[^{=]*=\s*mapOf\(/, "TranscribeResult.toHeardMap"),
     transcribeFile: parseKotlinMapKeys(
       moduleKt,
@@ -132,11 +140,15 @@ function parseNativeContract(kt, moduleKt, contractKt) {
     onLevel: parseKotlinMapKeys(moduleKt, /sendEvent\("onLevel"\s*,\s*mapOf\(/, "onLevel"),
     onTranscript: parseKotlinMapKeys(moduleKt, /sendEvent\("onTranscript"\s*,\s*mapOf\(/, "onTranscript"),
     onHardwareEvent: parseKotlinMapKeys(
-      moduleKt,
-      /fun\s+HardwareEvent\.toMap\([^)]*\)[^{=]*=\s*mapOf\(/,
-      "HardwareEvent.toMap",
+      contractKt,
+      /class\s+HardwareEvent[\s\S]*?fun\s+toWireMap\([^)]*\)[^{=]*=\s*mapOf\(/,
+      "HardwareEvent.toWireMap",
     ),
   };
+
+  assert.match(moduleKt, /sendEvent\("onDownload",\s*state\.toWireMap\(\)\)/, "RoarVoiceModule.kt must emit onDownload via ModelState.toWireMap()");
+  assert.match(moduleKt, /roar\.model\.toWireMap\(\)/, "RoarVoiceModule.kt must return ModelInfo via toWireMap()");
+  assert.match(moduleKt, /sendEvent\("onHardwareEvent",\s*event\.toWireMap\(\)\)/, "RoarVoiceModule.kt must emit onHardwareEvent via HardwareEvent.toWireMap()");
 
   const startMatch = /AsyncFunction\("start"\)\s*\{([^>]*?)->/.exec(moduleKt);
   assert.ok(startMatch, 'could not locate AsyncFunction("start") signature in RoarVoiceModule.kt');
@@ -274,11 +286,11 @@ test("RoarVoice: Kotlin module, TypeScript wrapper, and mock expose identical fu
   );
 });
 
-test("RoarVoice: Kotlin error codes and TypeScript CoreErrorCode + ModelStoreErrorCode match Draft 7 in both directions", () => {
+test("RoarVoice: Kotlin error codes and TypeScript CoreErrorCode + ModelStoreErrorCode match contract in both directions", () => {
   const k = nativeContract();
   const w = wrapperContract();
-  assert.deepEqual(k.errorKindCodes, DRAFT7_ERROR_CODES, "Contract.kt ErrorKind.camelCase must match Draft 7 error codes");
-  assert.deepEqual(w.coreCodes, DRAFT7_ERROR_CODES, "src/native.ts CoreErrorCode must match Draft 7 error codes");
+  assert.deepEqual(k.errorKindCodes, CONTRACT_ERROR_CODES, "Contract.kt ErrorKind.camelCase must match shared contract error codes");
+  assert.deepEqual(w.coreCodes, CONTRACT_ERROR_CODES, "src/native.ts CoreErrorCode must match shared contract error codes");
   assert.deepEqual(
     w.codes,
     k.codes,
@@ -286,11 +298,11 @@ test("RoarVoice: Kotlin error codes and TypeScript CoreErrorCode + ModelStoreErr
   );
 });
 
-test("RoarVoice: RoarVoiceModule.kt payload map keys match TypeScript types (incl. Draft 7 fields & onHardwareEvent)", () => {
+test("RoarVoice: Kotlin payload map keys match TypeScript types (incl. shared contract fields & onHardwareEvent)", () => {
   const k = nativeContract();
   const w = wrapperContract();
-  assert.deepEqual(k.payloads.ModelState, w.payloads.ModelState, "ModelState.toMap() keys must match TS ModelState");
-  assert.deepEqual(k.payloads.ModelInfo, w.payloads.ModelInfo, "ModelInfo.toMap() keys must match TS ModelInfo");
+  assert.deepEqual(k.payloads.ModelState, w.payloads.ModelState, "ModelState.toWireMap() keys must match TS ModelState");
+  assert.deepEqual(k.payloads.ModelInfo, w.payloads.ModelInfo, "ModelInfo.toWireMap() keys must match TS ModelInfo");
   assert.deepEqual(k.payloads.Heard, w.payloads.Heard, "TranscribeResult.toHeardMap() keys must match TS Heard");
   assert.deepEqual(
     k.payloads.transcribeFile,
@@ -306,7 +318,7 @@ test("RoarVoice: RoarVoiceModule.kt payload map keys match TypeScript types (inc
   assert.deepEqual(
     k.payloads.onHardwareEvent,
     w.payloads.onHardwareEvent,
-    "HardwareEvent.toMap() keys must match TS HardwareEvent",
+    "HardwareEvent.toWireMap() keys must match TS HardwareEvent",
   );
   assert.deepEqual(w.startParams, k.startParams, "src/native.ts start() params must match RoarVoiceModule.kt");
   assert.deepEqual(mockContract().startParams, k.startParams, "src/testing/mock.ts start() params must match RoarVoiceModule.kt");

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 const MAX_CANCELLED_JOBS: usize = 256;
 
-/// Thread-safe multi-slot job canceller matching `roar_canceller` in `core/include/roar.h`.
+/// Thread-safe multi-slot job canceller.
 /// Job numbers are caller-assigned and never 0; cancelling a stale job id never clobbers
 /// an active job's cancellation mark.
 #[derive(Debug)]

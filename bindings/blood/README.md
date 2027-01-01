@@ -1,6 +1,6 @@
 # roar — on-device speech-to-text for Blood (ABI 1)
 
-Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (Draft 7 engine contract, ABI version `1`, package version `0.1.3`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
+Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (shared engine contract, ABI version `1`, package version `0.1.3`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
 
 ## Quick start
 
@@ -81,7 +81,7 @@ pub fn main() -> u8 {
                 .add_term("OpenCL")
                 .build_opt()
             let res = roar.transcribe_file(
-                "whisper-small-Q8_0.gguf",
+                "whisper-small-q8_0-9b9c8811bbcc82a7.gguf", // or info.file_name from find_model("whisperSmall")
                 "clip.wav",
                 roar.TranscribeFileOptions {
                     model_id: .Some("whisperSmall"),
@@ -123,6 +123,7 @@ pub fn main() -> u8 {
 | `dsp_lib_dir` | `Option<str>` | `.None` | Directory holding the Hexagon DSP library |
 | `pipeline_cache_dir` | `Option<str>` | `.None` | Directory for the Vulkan pipeline cache |
 | `disable_vulkan` | `bool` | `false` | Disable Vulkan GPU route (crash guard) |
+| `skip_routes` | `i32` | `0i32` | Bitmask of routes to skip when `route` is `.Auto` (`1 << route`) |
 | `strict` | `bool` | `false` | Used only when `model_id` is `.None` |
 | `accepts_hints` | `bool` | `true` | Used only when `model_id` is `.None`; hints are dropped when `false` |
 | `hints` | `Option<str>` | `.None` | `", "`-separated hints string (most important last) |
@@ -144,7 +145,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, roar.Native } {
     let ev_ch = std.sync.Channel.unbounded<roar.DictationEvent>()
     defer std.sync.Channel.release<roar.DictationEvent>(move ev_ch)
     let ev_sink = ev_ch.sink()
-    let cfg = roar.EngineConfig { model_path: "whisper-small-Q8_0.gguf", route: .Auto, threads: 0i32 }
+    let cfg = roar.EngineConfig { model_path: "whisper-small-q8_0-9b9c8811bbcc82a7.gguf", route: .Auto, threads: 0i32 }
 
     let res: roar.DictationResult = provide { roar.DictationEvents.Live(move ev_sink) } {
         provide { roar.Roar.Live(cfg) } {
@@ -175,6 +176,7 @@ Use `roar.Dictation.open_with_cancel(cfg, cancel_source) { mut d => ... }` when 
 | `min_ms` | `Option<i32>` | `.None` | Pause-cut minimum piece length (`30000` on `Route.Cpu`, else `12000`) |
 | `hints` | `Option<str>` | `.None` | Initial hints string (`", "`-separated, most important last) |
 | `language` | `Option<str>` | `.None` | Optional BCP-47 code; `.None` detects on piece 0 and reuses it |
+| `live` | `bool` | `false` | Enable incremental `committed + partial` updates via `on_live_text` |
 
 **`Dictation` signatures:**
 
@@ -206,7 +208,7 @@ Use `roar.Dictation.open_with_cancel(cfg, cancel_source) { mut d => ... }` when 
 
 ### Swappable services (`service Roar` and `service DictationEvents`)
 
-Both services are `shareable` so scoped `PoolTasks` workers can call them. `Roar.Live` caches both backends at load time (so `backend()` and `decoder_backend()` never block behind an active transcription) and tracks cancellation per job id (`next_job` / `transcribe_job` / `cancel_job`), so cancelling one session sharing a provider never cancels another session's job.
+Both services are `shareable` so scoped `PoolTasks` workers can call them. `Roar.Live` caches the active route at load time (so `route()` never blocks behind an active transcription) and tracks cancellation per job id (`next_job` / `transcribe_job` / `cancel_job`), so cancelling one session sharing a provider never cancels another session's job.
 
 **Where `Roar.Live` can be provided:** in a consumer package using `Dep { allow_ffi: true }` (without its own `ffi:` section in `package.blood`), Blood `0.0.19` allows `provide { roar.Roar.Live(cfg) }` only inside `main` or a `test` block. Putting it in a helper function fails `blood check` with a `.Ffi` capability error; declare `needs { roar.Roar }` on helper functions and provide `Roar.Live` at the top level.
 
@@ -299,14 +301,14 @@ All low-level linear handles and C ABI wrappers remain exported and compatible.
 ### Engine and routes
 
 - `Route` variants: `.Auto`, `.Npu`, `.Gpu`, `.Cpu`, `.Unknown { code: i32 }`.
-- `EngineConfig` fields: `model_path: str`, `route: Route = .Auto`, `threads: i32 = 0i32`, `low_priority: bool = true`, `npu_wait_ms: i32 = 250i32`, `dsp_lib_dir: Option<str> = .None`, `pipeline_cache_dir: Option<str> = .None`, `strict: i32 = -1i32`, `disable_vulkan: bool = false`.
+- `EngineConfig` fields: `model_path: str`, `route: Route = .Auto`, `threads: i32 = 0i32`, `low_priority: bool = true`, `npu_wait_ms: i32 = 250i32`, `dsp_lib_dir: Option<str> = .None`, `pipeline_cache_dir: Option<str> = .None`, `strict: i32 = -1i32`, `disable_vulkan: bool = false`, `skip_routes: i32 = 0i32`.
 - `Engine` (linear handle): `Engine.load(config)`, `e.route()`, `e.model_info()`, `e.cancel(job)`, `e.yield_hardware(timeout_ms)`, `e.resume_hardware()`, `e.is_hardware_yielded()`, `e.close()`.
 
 ### Run options, transcribe, and results
 
 - `RunOptions { hints: Option<str> = .None, language: Option<str> = .None, strict: i32 = -1i32 }`. `hints` are `", "`-separated, most important last.
 - `e.transcribe(samples, opts)` / `e.transcribe_job(samples, opts, job)`: handles audio of any length (`roar_transcribe`).
-- `Transcript`: `t.text()`, `t.text_view()`, `t.into_text()`, `t.text_len()`, `t.is_empty()`, `t.language: Option<str>`, `t.route_detail: str`, `t.job: i64`, `t.route: Route`, `t.fell_back: bool`, `t.fallback_reason: HardwareReason`, `t.hardware_wait_ms: f64`, `t.first_output_ms: f64`, `t.stopped: bool`, `t.audio_ms: i64`, `t.timings: Timings { mel_ms, encode_ms, decode_ms, total_ms }`.
+- `Transcript`: `t.text()`, `t.text_view()`, `t.into_text()`, `t.text_len()`, `t.is_empty()`, `t.language: Option<str>`, `t.route_detail: str`, `t.job: i64`, `t.route: Route`, `t.fell_back: bool`, `t.fallback_reason: HardwareReason`, `t.hardware_wait_ms: f64`, `t.first_output_ms: f64`, `t.swap_ms: f64`, `t.stopped: bool`, `t.audio_ms: i64`, `t.timings: Timings { mel_ms, encode_ms, decode_ms, total_ms }`.
 
 ### Offline splitting (`Pieces`)
 
@@ -453,8 +455,8 @@ Closing an earlier `LogSink` retires its generation-tagged `std.hot` slot withou
 
 ### Limits and known issues
 
-- Pinned to `anomalyco/blood` `0.0.19` (pre-alpha). Target C ABI is Draft 7 (`ROAR_ABI_VERSION = 1`). macOS, Windows, GPU/NPU backends, and Android were not tested here.
-- `EngineConfig.threads: 0` is silently raised to `1` by the C core.
+- Pinned to `anomalyco/blood` `0.0.19` (pre-alpha). Target C ABI is ABI 1 (`ROAR_ABI_VERSION = 1`). macOS, Windows, GPU/NPU backends, and Android were not tested here.
+- `EngineConfig.threads: 0` lets the engine pick automatically.
 - Long-lived servers on glibc that repeatedly load and unload engines may set `MALLOC_ARENA_MAX=1` to keep per-thread allocator arenas flat.
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and omit the rest while still returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 - Interior NUL bytes in any string argument fail with `Error.InteriorNul`.

@@ -7,7 +7,7 @@ import 'native_structs.dart';
 export 'native_structs.dart'
     show RoarHardwareFnNative, RoarLogFnNative, RoarTranscribeFnNative;
 
-/// Hand-written low-level FFI bindings for Roar C ABI v1 (Draft 7 contract).
+/// Hand-written low-level FFI bindings for Roar C ABI v1.
 ///
 /// Covers all 62 callable functions in `roar.h`.
 final class RoarBindings {

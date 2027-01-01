@@ -8,7 +8,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { makeElf64, makeHexagonElf, makeZip, parseRoarHeaderFuncs } from "./lib/test-artifacts.mjs";
+import {
+  DSP_SKELS,
+  VALID_AAR_MANIFEST,
+  VALID_PROGUARD_RULES,
+  makeElf64,
+  makeHexagonElf,
+  makeZip,
+  parseRoarHeaderFuncs,
+} from "./lib/test-artifacts.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const packageScript = join(root, "scripts", "package-release.sh");
@@ -17,26 +25,11 @@ const buildAarScript = join(root, "scripts", "build-aar.sh");
 const ROAR_FUNCS = parseRoarHeaderFuncs();
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 
-const DSP_SKELS = [
-  "libroar_dsp_skel_v73.so",
-  "libroar_dsp_skel_v75.so",
-  "libroar_dsp_skel_v79.so",
-];
-
 function makeSyntheticAar({ valid = true, includeOpencl = false } = {}) {
-  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_abiVersion"];
+  const roarSyms = [...ROAR_FUNCS, "Java_dev_azaeldrm_roar_Core_nativeAbiVersion"];
   const dspBufs = Object.fromEntries(DSP_SKELS.map((s) => [s, makeHexagonElf()]));
   const entries = [
-    {
-      name: "AndroidManifest.xml",
-      data: `<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <application>
-    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
-  </application>
-</manifest>
-`,
-    },
+    { name: "AndroidManifest.xml", data: VALID_AAR_MANIFEST },
     {
       name: "classes.jar",
       data: makeZip([
@@ -64,12 +57,7 @@ function makeSyntheticAar({ valid = true, includeOpencl = false } = {}) {
   if (valid) {
     entries.push({
       name: "proguard.txt",
-      data: [
-        "-keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }",
-        "-keepclassmembers class dev.azaeldrm.roar.NativeLogBridge { void onLog(int, java.lang.String); }",
-        "-keepclassmembers class dev.azaeldrm.roar.NativeHardwareBridge { void onEvent(int, int, int, long, double); }",
-        "-keepclassmembers class dev.azaeldrm.roar.TranscribeListener { boolean onText(java.lang.String, java.lang.String); }",
-      ].join("\n") + "\n",
+      data: VALID_PROGUARD_RULES,
     });
   }
   return { aarBuf: makeZip(entries), dspBufs };

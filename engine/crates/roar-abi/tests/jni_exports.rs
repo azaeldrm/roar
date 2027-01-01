@@ -318,7 +318,7 @@ int main(void) {{ return 0; }}
             "Java_dev_azaeldrm_roar_Core_liveAudio",
             "Java_dev_azaeldrm_roar_Core_liveAccept",
             "Java_dev_azaeldrm_roar_Core_liveText",
-            // Core Draft 6 engine methods (16)
+            // Core engine methods (16)
             "Java_dev_azaeldrm_roar_Core_nativeAbiVersion",
             "Java_dev_azaeldrm_roar_Core_nativeNextJob",
             "Java_dev_azaeldrm_roar_Core_nativeVerifyModel",

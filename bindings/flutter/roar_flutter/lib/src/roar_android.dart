@@ -3,7 +3,7 @@ import 'dart:typed_data';
 import 'android_types.dart';
 import 'roar_android_platform.dart';
 
-/// Typed Dart client for Android's bundled Draft 7 `dev.azaeldrm.roar.Roar`
+/// Typed Dart client for Android's bundled `dev.azaeldrm.roar.Roar`
 /// engine, plus `RoarModelStore`, `RoarRecorder`, and `RoarWav` extras.
 ///
 /// Note: using [RoarAndroid] and a direct FFI `RoarEngine` at the same time
@@ -24,7 +24,7 @@ class RoarAndroid {
   /// Whether Android's bundled Kotlin `Roar` engine is available on this platform.
   bool get isAvailable => _effectivePlatform.isAvailable;
 
-  // --- Draft 7 core engine contract ---
+  // --- Core engine contract ---
 
   /// Whether [route] is supported on this device.
   Future<bool> isSupported(Route route) => _effectivePlatform.isSupported(route);
@@ -188,7 +188,7 @@ class RoarAndroid {
   Stream<RoarModelState> get onModelState =>
       _effectivePlatform.modelStateStream;
 
-  /// Broadcast stream of ordered Draft 7 hardware transition events.
+  /// Broadcast stream of ordered hardware transition events.
   Stream<HardwareEvent> get hardwareEvents =>
       _effectivePlatform.hardwareEventStream;
 }

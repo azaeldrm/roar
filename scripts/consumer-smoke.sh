@@ -498,59 +498,57 @@ package dev.azaeldrm.roar.smoke
 import android.app.Activity
 import android.os.Bundle
 import android.widget.TextView
-import dev.azaeldrm.roar.Heard
-import dev.azaeldrm.roar.LoadResult
+import dev.azaeldrm.roar.HardwareEvent
+import dev.azaeldrm.roar.HardwareListener
 import dev.azaeldrm.roar.ModelState
 import dev.azaeldrm.roar.Roar
 import dev.azaeldrm.roar.RoarException
+import dev.azaeldrm.roar.RoarModelStore
+import dev.azaeldrm.roar.RoarOptions
+import dev.azaeldrm.roar.Route
+import dev.azaeldrm.roar.TranscribeOptions
+import dev.azaeldrm.roar.TranscribeResult
+import java.io.File
 
 class SmokeActivity : Activity() {
-  private var roar: Roar? = null
+  private var store: RoarModelStore? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    val engine = Roar(this, listener = object : Roar.Listener {
-      override fun onModelChange(state: ModelState) {}
-    }, lowGpuPriority = true)
-    roar = engine
-    val first = engine.models.first()
-    val state = engine.modelState(first)
+    val modelStore = RoarModelStore(this, listener = RoarModelStore.Listener { _: ModelState -> })
+    store = modelStore
+    val first = modelStore.models.first()
+    val state = modelStore.modelState(first)
     val info = StringBuilder()
-    engine.load(first, object : Roar.LoadCallback {
-      override fun onLoaded(result: LoadResult?) {
-        result?.let {
-          info.append("${it.model}:${it.loadMs}:${it.warmUpMs}:${it.alreadyLoaded}:${it.processor}:${it.route}:${it.fellBack}:${it.fallbackReason}")
-        }
+    val options = RoarOptions(route = Route.AUTO, lowPriority = true, skipRoutes = emptySet())
+    val txOptions = TranscribeOptions(language = "en")
+    val hwListener = HardwareListener { event: HardwareEvent ->
+      info.append("${event.type}:${event.route}:${event.reason}:${event.waitedMs}")
+    }
+    try {
+      Roar.verifyModel(File(filesDir, "missing.gguf"))
+    } catch (e: RoarException) {
+      info.append("${e.kind}:${e.retryable}")
+    }
+    // Reference Roar.load / transcribe / yield / resume / close so R8 keeps the full public API.
+    val smokeRef: (File) -> TranscribeResult = { file ->
+      Roar.load(this, file, options).use { engine ->
+        engine.hardwareListener = hwListener
+        engine.yieldHardware(0)
+        engine.resumeHardware()
+        val res = engine.transcribe(FloatArray(0), txOptions)
+        info.append("${engine.model.id}:${engine.route}:${res.route}:${res.swapMs}:${res.fallbackReason}")
+        res
       }
-      override fun onError(error: RoarException) {}
-    })
-    engine.transcribe(first, FloatArray(0), object : Roar.Callback {
-      override fun onResult(heard: Heard?) {
-        heard?.let { info.append("${it.route}:${it.fallbackReason}:${it.loadMs}") }
-      }
-      override fun onError(error: RoarException) {}
-    })
-    engine.transcribe(first, FloatArray(0), null, "en", object : Roar.Callback {
-      override fun onResult(heard: Heard?) {}
-      override fun onError(error: RoarException) {}
-    })
-    engine.unload(object : Roar.UnloadCallback {
-      override fun onUnloaded(unloaded: Boolean) {
-        info.append(":unloaded=$unloaded")
-      }
-    })
-    engine.stop(object : Roar.Callback {
-      override fun onResult(heard: Heard?) {}
-      override fun onError(error: RoarException) {}
-    })
+    }
     val view = TextView(this)
-    view.text = "${engine.models.size}:${state.status}:npu=${engine.npuSupported}:gpu=${engine.gpuSupported}:vk=${engine.vulkanSupported}:$info"
+    view.text = "${modelStore.models.size}:${state.status}:npu=${Roar.isSupported(this, Route.NPU)}:gpu=${Roar.isSupported(this, Route.GPU)}:${smokeRef.hashCode()}:$info"
     setContentView(view)
   }
 
   override fun onDestroy() {
-    roar?.close()
-    roar = null
+    store?.close()
+    store = null
     super.onDestroy()
   }
 }

@@ -17,7 +17,7 @@ const int roarMaxPieceSamples = 480000;
 /// Sentinel job ID targeting the active job when passed to `roar_cancel`.
 const int currentJob = 0;
 
-/// Error classification matching Draft 7 shared engine contract, Section 3.
+/// Error classification matching the shared engine contract (`roar_status`).
 enum ErrorKind {
   /// Wrong argument, wrong thread, or closed (`ROAR_ERR_INVALID_USE = 1`).
   invalidUse(1),

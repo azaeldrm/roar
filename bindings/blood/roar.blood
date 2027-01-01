@@ -1,4 +1,4 @@
-/// High-level, memory-safe Blood API for Roar's on-device speech-to-text engine (Draft 7, ABI 1).
+/// High-level, memory-safe Blood API for Roar's on-device speech-to-text engine (ABI 1).
 ///
 /// Ownership and threading:
 /// - [[Engine]], [[Chunker]], [[Pieces]], [[Live]], and [[LogSink]] are linear handles:

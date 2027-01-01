@@ -37,6 +37,18 @@ enum class Route {
 
   companion object {
     fun fromNative(code: Int): Route = entries.firstOrNull { it.ordinal == code } ?: CPU
+
+    @JvmStatic
+    fun fromWireName(raw: String?): Route {
+      if (raw == null) return AUTO
+      return when (raw.trim().uppercase(Locale.ROOT)) {
+        "AUTO" -> AUTO
+        "NPU" -> NPU
+        "GPU" -> GPU
+        "CPU" -> CPU
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "Unknown route: $raw")
+      }
+    }
   }
 }
 
@@ -122,6 +134,17 @@ enum class HardwareEventType {
   RETURNED,
   NPU_DROPPED;
 
+  /** Camel-case wire name for platform bridge adapters. */
+  val wireName: String
+    get() = when (this) {
+      YIELDED -> "yielded"
+      RESUMED -> "resumed"
+      WAITING -> "waiting"
+      FELL_BACK -> "fellBack"
+      RETURNED -> "returned"
+      NPU_DROPPED -> "npuDropped"
+    }
+
   companion object {
     fun fromNative(code: Int): HardwareEventType =
       entries.firstOrNull { it.ordinal == code }
@@ -135,6 +158,15 @@ enum class HardwareReason {
   NPU_FAILED,
   NOT_SUPPORTED,
   APP_REQUEST;
+
+  /** Camel-case wire name for platform bridge adapters. */
+  val wireName: String
+    get() = when (this) {
+      NPU_BUSY -> "npuBusy"
+      NPU_FAILED -> "npuFailed"
+      NOT_SUPPORTED -> "notSupported"
+      APP_REQUEST -> "appRequest"
+    }
 
   companion object {
     fun fromNative(code: Int): HardwareReason? = when (code) {
@@ -156,6 +188,14 @@ class HardwareEvent(
   val waitedMs: Double,
   val job: Long,
 ) {
+  fun toWireMap(): Map<String, Any?> = mapOf(
+    "type" to type.wireName,
+    "route" to route.name,
+    "reason" to reason?.wireName,
+    "waitedMs" to waitedMs,
+    "job" to job,
+  )
+
   override fun equals(other: Any?): Boolean =
     this === other || (other is HardwareEvent &&
       type == other.type &&
@@ -197,7 +237,23 @@ data class ModelInfo @JvmOverloads constructor(
   val hints: Boolean = true,
   val strict: Boolean = false,
   val npu: Boolean = true,
-)
+) {
+  fun toWireMap(): Map<String, Any?> = mapOf(
+    "id" to id,
+    "name" to name,
+    "family" to family,
+    "license" to license,
+    "memoryBytes" to memoryBytes,
+    "fileName" to fileName,
+    "size" to size,
+    "sha256" to sha256,
+    "url" to url,
+    "gpu" to gpu,
+    "hints" to hints,
+    "strict" to strict,
+    "npu" to npu,
+  )
+}
 
 /** Options passed to [Roar.load]. */
 data class RoarOptions @JvmOverloads constructor(
@@ -207,7 +263,55 @@ data class RoarOptions @JvmOverloads constructor(
   val npuWaitMs: Int = 250,
   val strict: Boolean? = null,
   val skipRoutes: Set<Route> = emptySet(),
-)
+) {
+  companion object {
+    @JvmStatic
+    fun fromMap(map: Map<*, *>?): RoarOptions {
+      if (map == null) return RoarOptions()
+      val route = when (val v = map["route"]) {
+        null -> Route.AUTO
+        is String -> Route.fromWireName(v)
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.route must be a string")
+      }
+      val threads = when (val v = map["threads"]) {
+        null -> 0
+        is Number -> v.toInt()
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.threads must be a number")
+      }
+      val lowPriority = when (val v = map["lowPriority"]) {
+        null -> true
+        is Boolean -> v
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.lowPriority must be a boolean")
+      }
+      val npuWaitMs = when (val v = map["npuWaitMs"]) {
+        null -> 250
+        is Number -> v.toInt()
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.npuWaitMs must be a number")
+      }
+      val strict = when (val v = map["strict"]) {
+        null -> null
+        is Boolean -> v
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.strict must be a boolean")
+      }
+      val skipRoutes = when (val v = map["skipRoutes"]) {
+        null -> emptySet()
+        is List<*> -> v.mapTo(linkedSetOf()) { item ->
+          if (item is String) Route.fromWireName(item)
+          else throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes entries must be strings")
+        }
+        else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes must be a list of route names")
+      }
+      return RoarOptions(
+        route = route,
+        threads = threads,
+        lowPriority = lowPriority,
+        npuWaitMs = npuWaitMs,
+        strict = strict,
+        skipRoutes = skipRoutes,
+      )
+    }
+  }
+}
 
 /** Options passed to [Roar.transcribe]. */
 data class TranscribeOptions @JvmOverloads constructor(
@@ -261,7 +365,16 @@ data class ModelState(
   val problem: String?,
   val bytes: Long,
   val size: Long,
-)
+) {
+  fun toWireMap(): Map<String, Any?> = mapOf(
+    "model" to model,
+    "status" to status,
+    "percent" to percent,
+    "problem" to problem,
+    "bytes" to bytes,
+    "size" to size,
+  )
+}
 
 /** Normalizes a language tag (trimmed, lowercase, or null if blank). */
 internal fun normalizeLanguage(language: String?): String? =

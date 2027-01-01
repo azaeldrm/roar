@@ -17,7 +17,7 @@ use roar_cpu::cohere::weights::{read_hparams, subsample_length, CohereWeights as
 use roar_cpu::cohere::{is_cjk_dominant, strip_unicode_space, CohereV2Model};
 use roar_cpu::pool::CpuPool;
 
-use crate::vk::{VkContext, VkTier, VK_QUIESCE_WAIT};
+use crate::vk::{VkContext, VkTier};
 use crate::VulkanConfig;
 
 use decoder::{decode_gpu, GpuDecoderState};
@@ -223,28 +223,29 @@ impl CohereVulkanModel {
         if self.cpu_fallback.is_none() {
             // Release GPU resources before bringing up CPU model.
             self.hybrid_cpu_dec = None;
-            let mut reason = "device_lost";
-            if let Some(ctx) = self.ctx.take() {
-                let quiesced = ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT);
-                reason = ctx.fallback_reason(quiesced);
-                if quiesced {
-                    if let Some(ds) = self.dec_state.take() {
-                        ds.free(&ctx);
+            let (dec_state, enc_state, gpu_weights) = (
+                self.dec_state.take(),
+                self.enc_state.take(),
+                self.gpu_weights.take(),
+            );
+            let (reason, _) = VkContext::teardown_or_abandon(
+                &mut self.ctx,
+                false,
+                |ctx| {
+                    if let Some(ds) = dec_state {
+                        ds.free(ctx);
                     }
-                    if let Some(es) = self.enc_state.take() {
-                        es.free(&ctx);
+                    if let Some(es) = enc_state {
+                        es.free(ctx);
                     }
-                    if let Some(w) = self.gpu_weights.take() {
-                        w.free(&ctx);
+                    if let Some(w) = gpu_weights {
+                        w.free(ctx);
                     }
-                } else {
+                },
+                || {
                     // Abandon handles without freeing while GPU work may still be in flight.
-                    let _ = self.dec_state.take();
-                    let _ = self.enc_state.take();
-                    let _ = self.gpu_weights.take();
-                }
-                drop(ctx);
-            }
+                },
+            );
             roar_core::log::warn(&format!(
                 "vulkan_device_lost -> cpu_fallback: model=cohere_v2 reason={reason}"
             ));
@@ -503,26 +504,27 @@ impl CohereVulkanModel {
 
 impl Drop for CohereVulkanModel {
     fn drop(&mut self) {
-        if let Some(mut ctx) = self.ctx.take() {
-            if ctx.try_quiesce_in_flight(VK_QUIESCE_WAIT) {
-                ctx.wait_idle();
-                if let Some(ds) = self.dec_state.take() {
-                    ds.free(&ctx);
+        let (dec_state, enc_state, gpu_weights) = (
+            self.dec_state.take(),
+            self.enc_state.take(),
+            self.gpu_weights.take(),
+        );
+        VkContext::teardown_or_abandon(
+            &mut self.ctx,
+            true,
+            |ctx| {
+                if let Some(ds) = dec_state {
+                    ds.free(ctx);
                 }
-                if let Some(es) = self.enc_state.take() {
-                    es.free(&ctx);
+                if let Some(es) = enc_state {
+                    es.free(ctx);
                 }
-                if let Some(w) = self.gpu_weights.take() {
-                    w.free(&ctx);
+                if let Some(w) = gpu_weights {
+                    w.free(ctx);
                 }
-                ctx.recycle();
-            } else {
-                let _ = self.dec_state.take();
-                let _ = self.enc_state.take();
-                let _ = self.gpu_weights.take();
-                drop(ctx);
-            }
-        }
+            },
+            || {},
+        );
     }
 }
 
@@ -566,17 +568,11 @@ impl SpeechModel for CohereVulkanModel {
         }
         match self.transcribe_vk(samples, opts) {
             Ok(out) => Ok(out),
-            Err(e) => {
-                if e.detail == DetailCode::Cancelled {
-                    return Err(e);
-                }
-                if self.ctx.as_ref().is_some_and(VkContext::is_device_lost) {
-                    let cpu = self.activate_cpu_fallback()?;
-                    cpu.transcribe(samples, opts)
-                } else {
-                    Err(e)
-                }
+            Err(e) if VkContext::should_fallback_after_err(&self.ctx, &e) => {
+                let cpu = self.activate_cpu_fallback()?;
+                cpu.transcribe(samples, opts)
             }
+            Err(e) => Err(e),
         }
     }
 }

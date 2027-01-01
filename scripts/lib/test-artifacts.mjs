@@ -4,6 +4,27 @@ import { deflateRawSync } from "node:zlib";
 
 const roarHeader = new URL("../../core/include/roar.h", import.meta.url);
 
+export const DSP_SKELS = [
+  "libroar_dsp_skel_v73.so",
+  "libroar_dsp_skel_v75.so",
+  "libroar_dsp_skel_v79.so",
+];
+
+export const VALID_AAR_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+  </application>
+</manifest>
+`;
+
+export const VALID_PROGUARD_RULES = `
+-keepclasseswithmembernames class dev.azaeldrm.roar.Core { native <methods>; }
+-keepclassmembers class dev.azaeldrm.roar.NativeLogBridge { void onLog(int, java.lang.String); }
+-keepclassmembers class dev.azaeldrm.roar.NativeHardwareBridge { void onEvent(int, int, int, long, double); }
+-keepclassmembers class dev.azaeldrm.roar.TranscribeListener { boolean onText(java.lang.String, java.lang.String); }
+`;
+
 const CRC_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
   let c = i;

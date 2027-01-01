@@ -1,5 +1,5 @@
 /// Shared channel, method, event, permission, and error contract between Dart
-/// and `dev.azaeldrm.roar.flutter.RoarFlutterPlugin` (Draft 7).
+/// and `dev.azaeldrm.roar.flutter.RoarFlutterPlugin`.
 ///
 /// Kept in sync with `android/.../RoarContract.kt` (verified by contract tests).
 abstract final class RoarChannelContract {
@@ -17,7 +17,7 @@ abstract final class RoarChannelContract {
   static const String modelStateEventChannelName =
       'dev.azaeldrm.roar.flutter/model_state';
 
-  /// EventChannel name streaming Draft 7 hardware state transitions.
+  /// EventChannel name streaming hardware state transitions.
   static const String hardwareEventChannelName =
       'dev.azaeldrm.roar.flutter/hardware_event';
 
@@ -27,7 +27,7 @@ abstract final class RoarChannelContract {
   static const String methodGetSupportedAbis = 'getSupportedAbis';
   static const String methodGetEnvironment = 'getEnvironment';
 
-  // Draft 7 core engine contract methods.
+  // Core engine contract methods.
   static const String methodIsSupported = 'isSupported';
   static const String methodVerifyModel = 'verifyModel';
   static const String methodLoad = 'load';
@@ -68,7 +68,7 @@ abstract final class RoarChannelContract {
   static const String permissionPermanentlyDenied = 'permanentlyDenied';
   static const String permissionNoActivity = 'noActivity';
 
-  // Draft 7 camelCase ErrorKind codes (matching dev.azaeldrm.roar.ErrorKind).
+  // Camel-case ErrorKind codes (matching dev.azaeldrm.roar.ErrorKind).
   static const String errorInvalidUse = 'invalidUse';
   static const String errorOutOfMemory = 'outOfMemory';
   static const String errorModelInvalid = 'modelInvalid';

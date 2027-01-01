@@ -13,11 +13,10 @@ import dev.azaeldrm.roar.Route
 import dev.azaeldrm.roar.TranscribeOptions
 import dev.azaeldrm.roar.TranscribeResult
 import dev.azaeldrm.roar.nextJob
-import java.util.Locale
 
 /**
  * Shared channel, method, event, permission, and error contract between the
- * Android Kotlin plugin and the Dart `roar_flutter` package (Draft 7).
+ * Android Kotlin plugin and the Dart `roar_flutter` package.
  *
  * Kept in sync with `lib/src/channel_contract.dart` (verified by contract tests).
  */
@@ -35,7 +34,7 @@ object RoarContract {
         const val GET_SUPPORTED_ABIS = "getSupportedAbis"
         const val GET_ENVIRONMENT = "getEnvironment"
 
-        // Draft 7 core engine contract.
+        // Core engine contract.
         const val IS_SUPPORTED = "isSupported"
         const val VERIFY_MODEL = "verifyModel"
         const val LOAD = "load"
@@ -77,7 +76,7 @@ object RoarContract {
     }
 
     object ErrorCodes {
-        // Draft 7 camelCase ErrorKind values (core engine errors).
+        // Camel-case ErrorKind values (core engine errors).
         const val INVALID_USE = "invalidUse"
         const val OUT_OF_MEMORY = "outOfMemory"
         const val MODEL_INVALID = "modelInvalid"
@@ -117,43 +116,15 @@ object RoarContract {
         details = null,
     )
 
-    internal fun parseRoute(raw: String?): Route {
-        if (raw == null) return Route.AUTO
-        return when (raw.trim().uppercase(Locale.ROOT)) {
-            "AUTO" -> Route.AUTO
-            "NPU" -> Route.NPU
-            "GPU" -> Route.GPU
-            "CPU" -> Route.CPU
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "Unknown route: $raw")
-        }
-    }
+    internal fun parseRoute(raw: String?): Route = Route.fromWireName(raw)
 
     internal fun encodeRoute(route: Route): String = route.name
 
-    internal fun encodeHardwareEventType(type: HardwareEventType): String = when (type) {
-        HardwareEventType.YIELDED -> "yielded"
-        HardwareEventType.RESUMED -> "resumed"
-        HardwareEventType.WAITING -> "waiting"
-        HardwareEventType.FELL_BACK -> "fellBack"
-        HardwareEventType.RETURNED -> "returned"
-        HardwareEventType.NPU_DROPPED -> "npuDropped"
-    }
+    internal fun encodeHardwareEventType(type: HardwareEventType): String = type.wireName
 
-    internal fun encodeHardwareReason(reason: HardwareReason?): String? = when (reason) {
-        null -> null
-        HardwareReason.NPU_BUSY -> "npuBusy"
-        HardwareReason.NPU_FAILED -> "npuFailed"
-        HardwareReason.NOT_SUPPORTED -> "notSupported"
-        HardwareReason.APP_REQUEST -> "appRequest"
-    }
+    internal fun encodeHardwareReason(reason: HardwareReason?): String? = reason?.wireName
 
-    internal fun encodeHardwareEvent(event: HardwareEvent): Map<String, Any?> = mapOf(
-        "type" to encodeHardwareEventType(event.type),
-        "route" to encodeRoute(event.route),
-        "reason" to encodeHardwareReason(event.reason),
-        "waitedMs" to event.waitedMs,
-        "job" to event.job,
-    )
+    internal fun encodeHardwareEvent(event: HardwareEvent): Map<String, Any?> = event.toWireMap()
 
     internal fun encodeTranscribeResult(result: TranscribeResult): Map<String, Any?> = mapOf(
         "job" to result.job,
@@ -174,75 +145,11 @@ object RoarContract {
         "swapMs" to result.swapMs,
     )
 
-    internal fun encodeModelInfo(info: ModelInfo): Map<String, Any?> = mapOf(
-        "id" to info.id,
-        "name" to info.name,
-        "family" to info.family,
-        "license" to info.license,
-        "memoryBytes" to info.memoryBytes,
-        "fileName" to info.fileName,
-        "size" to info.size,
-        "sha256" to info.sha256,
-        "url" to info.url,
-        "gpu" to info.gpu,
-        "hints" to info.hints,
-        "strict" to info.strict,
-        "npu" to info.npu,
-    )
+    internal fun encodeModelInfo(info: ModelInfo): Map<String, Any?> = info.toWireMap()
 
-    internal fun encodeModelState(state: ModelState): Map<String, Any?> = mapOf(
-        "model" to state.model,
-        "status" to state.status,
-        "percent" to state.percent,
-        "problem" to state.problem,
-        "bytes" to state.bytes,
-        "size" to state.size,
-    )
+    internal fun encodeModelState(state: ModelState): Map<String, Any?> = state.toWireMap()
 
-    internal fun parseRoarOptions(map: Map<*, *>?): RoarOptions {
-        if (map == null) return RoarOptions()
-        val route = when (val v = map["route"]) {
-            null -> Route.AUTO
-            is String -> parseRoute(v)
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.route must be a string")
-        }
-        val threads = when (val v = map["threads"]) {
-            null -> 0
-            is Number -> v.toInt()
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.threads must be a number")
-        }
-        val lowPriority = when (val v = map["lowPriority"]) {
-            null -> true
-            is Boolean -> v
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.lowPriority must be a boolean")
-        }
-        val npuWaitMs = when (val v = map["npuWaitMs"]) {
-            null -> 250
-            is Number -> v.toInt()
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.npuWaitMs must be a number")
-        }
-        val strict = when (val v = map["strict"]) {
-            null -> null
-            is Boolean -> v
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.strict must be a boolean")
-        }
-        val skipRoutes = when (val v = map["skipRoutes"]) {
-            null -> emptySet()
-            is List<*> -> v.mapTo(linkedSetOf()) { item ->
-                if (item is String) parseRoute(item)
-                else throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes entries must be strings")
-            }
-            else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes must be a list of route names")
-        }
-        return RoarOptions(
-            route = route,
-            threads = threads,
-            lowPriority = lowPriority,
-            npuWaitMs = npuWaitMs,
-            strict = strict,
-            skipRoutes = skipRoutes,
-        )
-    }
+    internal fun parseRoarOptions(map: Map<*, *>?): RoarOptions = RoarOptions.fromMap(map)
 
     internal fun parseTranscribeOptions(
         map: Map<*, *>?,

@@ -1,4 +1,4 @@
-//! Per-instance JNI bindings for `dev.azaeldrm.roar.Core` (Draft 6 engine contract).
+//! Per-instance JNI bindings for `dev.azaeldrm.roar.Core` (shared engine contract).
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -760,11 +760,9 @@ pub unsafe extern "system" fn Java_dev_azaeldrm_roar_Core_nativeEngineTranscribe
             let st = roar_transcribe(handle as usize as *mut RoarEngine, &params, &mut result);
             let res_guard = ResultGuard(result);
 
-            let listener_threw = cb_ctx.as_ref().is_some_and(|c| c.threw);
             drop((lang_guard, hints_guard, elem_guard));
 
             // If listener or any JNI call threw a Java exception, leave it pending and skip further JNI calls.
-            let _ = listener_threw;
             if exception_check(env) {
                 return ROAR_ERR_INTERNAL;
             }

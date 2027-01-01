@@ -21,7 +21,7 @@ class JniAndBuildRegressionTest {
     error("Could not locate repo root from ${System.getProperty("user.dir")}")
   }
 
-  @Test fun coreKtAndConsumerRulesUseUnifiedLibroarSoAndDraft7Callbacks() {
+  @Test fun coreKtAndConsumerRulesUseUnifiedLibroarSoAndContractCallbacks() {
     val root = repoRoot()
     val coreKt = File(root, "android-core/src/main/java/dev/azaeldrm/roar/Core.kt").readText()
     val guardKt = File(root, "android-core/src/main/java/dev/azaeldrm/roar/VulkanCrashGuard.kt").readText()

@@ -49,7 +49,7 @@ fn route_roundtrip() {
 }
 
 #[test]
-fn status_names_and_retryable_match_draft7() {
+fn status_names_and_retryable_match_contract() {
     assert_eq!(status_name(roar_sys::ROAR_OK), "OK");
     assert_eq!(status_name(roar_sys::ROAR_ERR_INVALID_USE), "INVALID_USE");
     assert_eq!(status_name(roar_sys::ROAR_ERR_OUT_OF_MEMORY), "OUT_OF_MEMORY");

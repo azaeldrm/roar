@@ -29,7 +29,7 @@ describe("toVoiceError", () => {
     expect(toVoiceError(Object.assign(new Error("weird"), { code: "toString" })).message).toContain("toString: weird");
   });
 
-  it("maps Draft 7 ErrorKind camelCase codes and model store codes", () => {
+  it("maps ErrorKind camelCase codes and model store codes", () => {
     for (const code of [
       "invalidUse",
       "outOfMemory",

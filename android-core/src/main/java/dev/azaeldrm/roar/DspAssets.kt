@@ -9,15 +9,15 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-internal const val DSP_ASSET_DIR = "dsp"
-internal val DSP_SKEL_NAMES = listOf(
+const val DSP_ASSET_DIR = "dsp"
+val DSP_SKEL_NAMES = listOf(
   "libroar_dsp_skel_v73.so",
   "libroar_dsp_skel_v75.so",
   "libroar_dsp_skel_v79.so",
 )
 
 /** Where the packaged Hexagon DSP skeleton libraries and their build-time SHA-256 digests live (e.g. Android AssetManager). */
-internal interface DspAssetSource {
+interface DspAssetSource {
   /** Cheap check that `assets/dsp/<name>` is packaged, without opening or extracting the file. */
   fun hasSkel(name: String): Boolean
   /** Lowercase or uppercase 64-char hex SHA-256 recorded at build time for `<name>`, or null when absent. */
@@ -36,7 +36,7 @@ internal interface DspAssetSource {
  * - Survives interrupted copies (cleans stale `.tmp` files and never overwrites a good file with a partial copy)
  *   and concurrent callers (serialized on [lock]).
  */
-internal object DspAssets {
+object DspAssets {
   private const val STAMP_NAME = ".roar-dsp-stamp"
   private val lock = Any()
 

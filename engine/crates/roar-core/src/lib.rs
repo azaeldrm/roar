@@ -9,8 +9,9 @@ pub mod raw_thread;
 pub mod text;
 
 pub use arch::{
-    BackendKind, LayerDump, LayerObserver, LeaseStats, ModelCapabilities, Route, RunOptions,
-    SpeechBackend, SpeechModel, Timings, TranscribeOutput, VecLayerObserver, DEFAULT_NPU_WAIT_MS,
+    family_for_arch, BackendKind, LayerDump, LayerObserver, LeaseStats, ModelCapabilities, Route,
+    RunOptions, SpeechBackend, SpeechModel, Timings, TranscribeOutput, VecLayerObserver,
+    ALL_FREE_BUSY_JOBS_TO_DROP, DEFAULT_NPU_WAIT_MS,
 };
 pub use cancel::Canceller;
 pub use error::{DetailCode, RoarError, RoarResult, RoarStatus};

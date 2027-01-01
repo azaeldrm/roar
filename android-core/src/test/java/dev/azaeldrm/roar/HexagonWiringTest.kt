@@ -249,7 +249,7 @@ class HexagonWiringTest {
       }
 
       ZipFile(aarFile).use { zip ->
-        // Mirrors Roar.AndroidDspSource reading assets/dsp/<name> and assets/dsp/<name>.sha256.
+        // Mirrors RoarAndroidDsp.AndroidDspSource reading assets/dsp/<name> and assets/dsp/<name>.sha256.
         val source = object : DspAssetSource {
           override fun hasSkel(name: String): Boolean =
             zip.getEntry("assets/$DSP_ASSET_DIR/$name") != null

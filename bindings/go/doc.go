@@ -1,4 +1,4 @@
-// Package roar provides Go bindings to the Roar on-device speech-to-text C ABI (ABI version 2).
+// Package roar provides Go bindings to the Roar on-device speech-to-text C ABI (ABI version 1).
 //
 // It exposes two layers:
 //   - Plug-and-play pipeline: ModelStore (HTTPS/SHA-256 model downloads), OpenModel,

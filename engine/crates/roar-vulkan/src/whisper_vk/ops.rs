@@ -311,19 +311,6 @@ pub fn embed_lookup_ex(
 }
 
 #[inline]
-#[allow(dead_code)]
-pub fn embed_lookup(
-    ctx: &mut VkContext,
-    w: &GpuWhisperWeights,
-    emb: &GpuWeight,
-    token_id: u32,
-    out: VkBuffer,
-    out_off: u32,
-) -> RoarResult<()> {
-    embed_lookup_ex(ctx, w, emb, token_id, out, out_off, true)
-}
-
-#[inline]
 pub fn can_dp4a(ctx: &VkContext, m: usize) -> bool {
     let min_m = if ctx.pipes.q8_gemm_smallm != VK_NULL_HANDLE {
         9
@@ -873,17 +860,4 @@ pub fn kv_write_ex(
         ctx.barrier_compute();
     }
     Ok(())
-}
-
-#[inline]
-#[allow(dead_code)]
-pub fn kv_write(
-    ctx: &mut VkContext,
-    src: VkBuffer,
-    dst: VkBuffer,
-    n_elems: usize,
-    src_off: u32,
-    dst_off: u32,
-) -> RoarResult<()> {
-    kv_write_ex(ctx, src, dst, n_elems, src_off, dst_off, true)
 }

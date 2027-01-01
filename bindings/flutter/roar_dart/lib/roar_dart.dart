@@ -1,5 +1,5 @@
 /// Pure Dart FFI bindings, async worker-isolate engine, streaming dictation,
-/// model store, and prompt hints for Roar on-device speech-to-text (Draft 7, ABI-1).
+/// model store, and prompt hints for Roar on-device speech-to-text (ABI-1).
 library;
 
 export 'src/chunker.dart' show RoarChunker;

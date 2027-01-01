@@ -142,7 +142,7 @@ func cleanupEngine(h *engineHandle) {
 	}
 }
 
-// Engine wraps a loaded Roar speech model (Draft 7 shared engine contract).
+// Engine wraps a loaded Roar speech model (shared engine contract).
 //
 // Cancel, YieldHardware, ResumeHardware, IsHardwareYielded, Route, and
 // SetHardwareListener are safe from any goroutine. Close cancels any running

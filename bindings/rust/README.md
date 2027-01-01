@@ -1,6 +1,6 @@
 # Roar Rust Bindings
 
-On-device speech-to-text for Rust (`roar-stt`, imported as `roar`, targeting `roar.h` Draft 7 shared engine contract, ABI version 1).
+On-device speech-to-text for Rust (`roar-stt`, imported as `roar`, targeting `roar.h` shared engine contract, ABI version 1).
 
 ## Quick start
 
@@ -38,7 +38,7 @@ fn main() -> roar::Result<()> {
 }
 ```
 
-### Engine API (Draft 7 shared engine contract)
+### Engine API (shared engine contract)
 
 ```rust,no_run
 use roar::{next_job, Engine, ErrorKind, RoarOptions, Route, TranscribeOptions};
@@ -52,6 +52,7 @@ fn run_engine(model_path: &str, samples: &[f32]) -> roar::Result<()> {
         .threads(0)
         .low_priority(true)
         .npu_wait_ms(250)
+        .skip_route(Route::Gpu) // or .skip_routes([Route::Gpu]) to skip routes under Route::Auto
         .load()?;
 
     let info = engine.model_info()?;
@@ -65,7 +66,7 @@ fn run_engine(model_path: &str, samples: &[f32]) -> roar::Result<()> {
 
     let mut listener = |_committed: &str, _partial: &str| true;
     let res = engine.transcribe(samples, &opts, Some(&mut listener))?;
-    let _ = (res.route, res.fell_back, res.fallback_reason, res.stopped, res.text);
+    let _ = (res.route, res.fell_back, res.fallback_reason, res.stopped, res.swap_ms, res.text);
 
     let _yielded = engine.yield_hardware(1000)?;
     engine.resume_hardware()?;
@@ -165,7 +166,7 @@ assert_eq!(hints, "npu_encoder.cpp, Hexagon, OpenCL, roar, RoarVoice");
 ### Errors
 
 - `roar::Error`: inspect with `err.kind() -> ErrorKind`, `err.retryable() -> bool`, and `err.detail() -> &str`.
-  - `ErrorKind` variants (matching Draft 7 Section 3): `InvalidUse`, `OutOfMemory`, `ModelInvalid`, `HardwareFailed`, `NpuBusy`, `EngineBusy`, `Cancelled`, `Timeout`, `Input`, `InputTooLong`, `Permission`, `Internal`.
+  - `ErrorKind` variants (matching `roar_status`): `InvalidUse`, `OutOfMemory`, `ModelInvalid`, `HardwareFailed`, `NpuBusy`, `EngineBusy`, `Cancelled`, `Timeout`, `Input`, `InputTooLong`, `Permission`, `Internal`.
   - `retryable()` is `true` only for `NpuBusy` and `EngineBusy`.
 - `roar::StoreError`: inspect with `err.kind() -> StoreErrorKind`, `err.status_code() -> Option<u16>`, and `err.detail() -> &str`.
 

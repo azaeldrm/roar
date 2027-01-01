@@ -1,9 +1,7 @@
 //! Whisper temperature fallback, raw unscaled logprobs, deterministic MT19937 sampling,
 //! and pure-Rust zlib-framed DEFLATE compression ratio check.
-//!
-//! Matches Roar's patched `v0.3.0` (`core/patches/transcribe-whisper-fallback.patch`).
 
-/// Whisper fallback configuration matching `transcribe_whisper_run_ext_init()` defaults.
+/// Whisper fallback configuration defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct FallbackConfig {
     pub temperature: f32,
@@ -38,7 +36,7 @@ pub struct FallbackTier {
     pub drop_prev: bool,
 }
 
-/// Build the fallback tier schedule matching `transcribe-whisper-fallback.patch`:
+/// Build the fallback tier schedule:
 /// - Always starts with `(t0, drop_prev=false)`.
 /// - When `temperature_inc > 0` and `has_prev_tokens`: inserts `(t0, drop_prev=true)`
 ///   before escalating to `T > t0` (all with `drop_prev=true`).
@@ -237,7 +235,7 @@ pub fn greedy_pick_bitmask(logits: &[f32], mask: &SuppressBitmask) -> (i32, f32)
 }
 
 /// Compute `log_softmax(logits)[token_id]` on **raw unscaled logits**
-/// (no `logits * T` multiplier — matches `transcribe-whisper-fallback.patch`).
+/// (no `logits * T` multiplier).
 pub fn logprob_of_token(logits: &[f32], token_id: usize) -> f32 {
     if token_id >= logits.len() {
         return f32::NEG_INFINITY;
@@ -334,7 +332,6 @@ pub fn no_speech_prob(sot_logits: &[f32], no_speech_token_id: i32) -> f32 {
 }
 
 /// Determine whether a new failed tier is a better candidate than the currently tracked best.
-/// Matches `transcribe-whisper-fallback.patch`.
 #[inline]
 pub fn is_better_candidate(
     have_accepted: bool,

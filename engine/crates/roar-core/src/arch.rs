@@ -4,10 +4,24 @@ use crate::cancel::CancelCheck;
 use crate::error::{DetailCode, RoarResult};
 use crate::gguf::GgufFile;
 
-/// Default wall-clock wait limit for a busy NPU on Roar (Draft 6 Section 1).
+/// Default wall-clock wait limit for a busy NPU (shared engine contract).
 pub const DEFAULT_NPU_WAIT_MS: u32 = 250;
 
-/// Public execution route (matches Draft 6 `roar_route` enum values literally).
+/// Consecutive all-memory-free busy jobs before dropping the NPU (Rule 8).
+pub const ALL_FREE_BUSY_JOBS_TO_DROP: u32 = 3;
+
+/// Maps a GGUF `general.architecture` (or family alias) to the public Roar model family name.
+/// Returns `""` for unsupported/unknown architectures.
+pub fn family_for_arch(arch: &str) -> &'static str {
+    match arch {
+        "whisper" => "whisper",
+        "cohere_v2" | "cohere" => "cohere",
+        "parakeet" => "parakeet",
+        _ => "",
+    }
+}
+
+/// Public execution route (matches `roar_route` enum values in C ABI v1).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -59,10 +73,6 @@ impl BackendKind {
             4 => Some(Self::Auto),
             _ => None,
         }
-    }
-
-    pub const fn is_valid_decoder(v: i32) -> bool {
-        matches!(v, 0..=4)
     }
 
     pub const fn to_route(self) -> Route {
@@ -248,7 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_enum_matches_draft6() {
+    fn route_enum_matches_contract() {
         assert_eq!(Route::Auto as i32, 0);
         assert_eq!(Route::Npu as i32, 1);
         assert_eq!(Route::Gpu as i32, 2);

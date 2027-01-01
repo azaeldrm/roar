@@ -439,19 +439,6 @@ pub fn embed_lookup_ex(
     }
 }
 
-#[inline]
-#[allow(dead_code)]
-pub fn embed_lookup(
-    ctx: &mut VkContext,
-    w: &GpuCohereWeights,
-    emb: &GpuLinearWeight,
-    token_id: u32,
-    out: VkBuffer,
-    out_off: u32,
-) -> RoarResult<()> {
-    embed_lookup_ex(ctx, w, emb, token_id, out, out_off, true)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn rope_neox_inplace_ex(
     ctx: &mut VkContext,
@@ -493,38 +480,6 @@ pub fn rope_neox_inplace_ex(
         ctx.barrier_compute();
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-#[inline]
-pub fn rope_neox_inplace(
-    ctx: &mut VkContext,
-    w: &GpuCohereWeights,
-    x: VkBuffer,
-    cos_slice: GpuF32Slice,
-    sin_slice: GpuF32Slice,
-    n_tokens: usize,
-    n_heads: usize,
-    head_dim: usize,
-    pos0: usize,
-    theta: f32,
-    use_tables: bool,
-) -> RoarResult<()> {
-    rope_neox_inplace_ex(
-        ctx,
-        w,
-        x,
-        cos_slice,
-        sin_slice,
-        n_tokens,
-        n_heads,
-        head_dim,
-        pos0,
-        theta,
-        use_tables,
-        true,
-    )
 }
 
 #[inline]
@@ -1019,17 +974,4 @@ pub fn kv_write_ex(
         ctx.barrier_compute();
     }
     Ok(())
-}
-
-#[inline]
-#[allow(dead_code)]
-pub fn kv_write(
-    ctx: &mut VkContext,
-    src: VkBuffer,
-    dst: VkBuffer,
-    n_elems: usize,
-    src_off: u32,
-    dst_off: u32,
-) -> RoarResult<()> {
-    kv_write_ex(ctx, src, dst, n_elems, src_off, dst_off, true)
 }

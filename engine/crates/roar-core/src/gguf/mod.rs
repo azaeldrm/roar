@@ -706,16 +706,12 @@ pub struct GgufSummary {
 pub fn verify_gguf(path: &Path) -> RoarResult<GgufSummary> {
     let gguf = GgufFile::open(path)?;
     let arch = gguf.kv_str("general.architecture")?;
-    let family = match arch {
-        "whisper" => "whisper",
-        "cohere_v2" => "cohere",
-        "parakeet" => "parakeet",
-        other => {
-            return Err(RoarError::unsupported_model(format!(
-                "unsupported architecture '{other}'"
-            )));
-        }
-    };
+    let family = crate::arch::family_for_arch(arch);
+    if family.is_empty() || arch == "cohere" {
+        return Err(RoarError::unsupported_model(format!(
+            "unsupported architecture '{arch}'"
+        )));
+    }
     let file_size = gguf.file_len() as u64;
     let tensor_bytes = gguf
         .tensors()

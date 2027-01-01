@@ -21,7 +21,7 @@ class RoarRecorder @JvmOverloads constructor(
   private val stateLock = Any()
 
   private var activeRecorder: Recorder? = null
-  private var activeLiveSession: LiveSession? = null
+  private var activeLiveRunner: LiveSessionRunner? = null
   private var activeChunkWorker: ChunkWorker? = null
   private var activeHints: String? = null
   private var activeLanguage: String? = null
@@ -53,46 +53,39 @@ class RoarRecorder @JvmOverloads constructor(
       activeLanguage = normalizeLanguage(language)
 
       if (live) {
-        val liveSession = LiveSession(hints = hints, language = activeLanguage, strict = modelInfo.strict)
-        val wake = Object()
-        val rec = Recorder(
-          pin = pin,
-          onLevel = { level, ms -> runCatching { onLevel?.invoke(level, ms) } },
-          onPiece = {},
-          cpuOnly = cpuOnly,
-          live = liveSession,
-          onReady = { synchronized(wake) { wake.notifyAll() } },
-        )
-        val worker = ChunkWorker.forLive(
-          roar = roar,
-          session = liveSession,
-          wake = wake,
+        val runner = LiveSessionRunner(
+          transcribe = { samples, options, cb -> roar.transcribe(samples, options, cb) },
+          cancelJob = { job -> roar.cancel(job) },
+          currentRoute = { roar.route },
           strict = modelInfo.strict,
           hints = hints,
           language = activeLanguage,
           listener = listener,
         )
-        activeLiveSession = liveSession
-        activeChunkWorker = worker
+        val rec = Recorder(
+          pin = pin,
+          onLevel = { level, ms -> runCatching { onLevel?.invoke(level, ms) } },
+          onPiece = {},
+          cpuOnly = cpuOnly,
+          liveFeed = { pcm, off, cnt -> runner.feed(pcm, off, cnt) },
+        )
+        activeLiveRunner = runner
         activeRecorder = rec
         try {
           rec.start()
-          worker.start()
         } catch (t: Throwable) {
           activeRecorder = null
-          activeChunkWorker = null
-          activeLiveSession = null
+          activeLiveRunner = null
           rec.cancel(awaitReleaseMs = 500L)
-          worker.cancel()
-          liveSession.close()
+          runner.close()
           if (t is RoarException) throw t
           throw RoarException.of(ErrorKind.HARDWARE_FAILED, t.message ?: "failed to start microphone", t)
         }
       } else {
-        val worker = ChunkWorker.forStream(
+        val worker = ChunkWorker(
           roar = roar,
           strict = modelInfo.strict,
-          hints = hints,
+          initialHints = hints,
           language = activeLanguage,
           listener = listener,
         )
@@ -123,14 +116,14 @@ class RoarRecorder @JvmOverloads constructor(
   @JvmOverloads
   fun stop(hints: String? = null): TranscribeResult {
     val rec: Recorder
-    val worker: ChunkWorker
-    val liveSession: LiveSession?
+    val worker: ChunkWorker?
+    val liveRunner: LiveSessionRunner?
     val effectiveHints: String?
     synchronized(stateLock) {
       if (stopping) throw RoarException.of(ErrorKind.INVALID_USE, "stop already in progress")
       rec = activeRecorder ?: throw RoarException.of(ErrorKind.INVALID_USE, "no active recording")
-      worker = activeChunkWorker ?: throw RoarException.of(ErrorKind.INVALID_USE, "no active recording")
-      liveSession = activeLiveSession
+      worker = activeChunkWorker
+      liveRunner = activeLiveRunner
       effectiveHints = hints ?: activeHints
       // Keep active references intact while stopping so concurrent cancel()/close() can interrupt
       // rec.finish() and worker drain, and start() cannot overlap an in-flight stop().
@@ -140,28 +133,31 @@ class RoarRecorder @JvmOverloads constructor(
       rec.requestFinish()
       when (val take = rec.finish()) {
         Take.Cancelled -> {
-          worker.cancel()
+          worker?.cancel()
+          liveRunner?.cancel()
           throw RoarException.of(ErrorKind.CANCELLED, "recording cancelled")
         }
         Take.Silent -> {
-          worker.cancel()
+          worker?.cancel()
+          liveRunner?.cancel()
           throw RoarException.of(ErrorKind.INPUT, "no speech detected")
         }
         Take.Muted -> {
-          worker.cancel()
+          worker?.cancel()
+          liveRunner?.cancel()
           throw RoarException.of(ErrorKind.INPUT, "microphone is muted")
         }
-        is Take.Speech -> worker.finishSingle(take.pcm, take.ms, effectiveHints)
-        is Take.Streamed -> worker.finishStreamed(take.tail, take.ms, effectiveHints)
-        is Take.Live -> worker.finishLive(effectiveHints, take.ms)
+        is Take.Speech -> checkNotNull(worker) { "no active chunk worker" }.finishSingle(take.pcm, take.ms, effectiveHints)
+        is Take.Streamed -> checkNotNull(worker) { "no active chunk worker" }.finishStreamed(take.tail, take.ms, effectiveHints)
+        is Take.Live -> checkNotNull(liveRunner) { "no active live runner" }.finish(effectiveHints)
       }
     } finally {
-      liveSession?.close()
+      liveRunner?.close()
       synchronized(stateLock) {
         if (activeRecorder === rec) {
           activeRecorder = null
           activeChunkWorker = null
-          activeLiveSession = null
+          activeLiveRunner = null
         }
         stopping = false
       }
@@ -172,18 +168,18 @@ class RoarRecorder @JvmOverloads constructor(
   fun cancel() {
     val rec: Recorder?
     val worker: ChunkWorker?
-    val liveSession: LiveSession?
+    val liveRunner: LiveSessionRunner?
     synchronized(stateLock) {
       rec = activeRecorder
       worker = activeChunkWorker
-      liveSession = activeLiveSession
+      liveRunner = activeLiveRunner
       activeRecorder = null
       activeChunkWorker = null
-      activeLiveSession = null
+      activeLiveRunner = null
     }
     rec?.cancel(awaitReleaseMs = 500L)
     worker?.cancel()
-    liveSession?.close()
+    liveRunner?.close()
   }
 
   override fun close() {
@@ -211,15 +207,14 @@ class RoarRecorder @JvmOverloads constructor(
       displayName = info.name,
     )
 
-  private class ChunkWorker private constructor(
+  private class ChunkWorker(
     private val roar: Roar,
     private val strict: Boolean,
-    private val initialHints: String?,
+    initialHints: String?,
     private val language: String?,
     private val listener: TranscribeListener?,
-    private val liveSession: LiveSession?,
-    private val wake: Object,
   ) {
+    private val wake = Object()
     private val jobId = nextJob()
     private val queue = ArrayDeque<AudioPiece>()
     private val cancelled = AtomicBoolean(false)
@@ -242,8 +237,6 @@ class RoarRecorder @JvmOverloads constructor(
     private var decodeMs = 0.0
     private var swapMs = 0.0
     private var startNs = 0L
-    private var liveFinishKind = -1
-    private var liveAudioMs = 0L
     @Volatile private var currentHints: String? = initialHints
     private var thread: Thread? = null
 
@@ -273,22 +266,6 @@ class RoarRecorder @JvmOverloads constructor(
       }
       awaitDone()
       return buildResult(audioMs)
-    }
-
-    fun finishLive(hints: String?, recordedMs: Long): TranscribeResult {
-      val fin = liveSession?.finish(hints)
-      synchronized(wake) {
-        currentHints = hints
-        liveFinishKind = fin?.kind ?: LiveSession.FINISH_SILENT
-        liveAudioMs = fin?.audioMs ?: recordedMs
-        finished.set(true)
-        wake.notifyAll()
-      }
-      awaitDone()
-      if (liveFinishKind == LiveSession.FINISH_SILENT) {
-        throw RoarException.of(ErrorKind.INPUT, "no speech detected")
-      }
-      return buildResult(liveAudioMs)
     }
 
     fun cancel() {
@@ -343,88 +320,42 @@ class RoarRecorder @JvmOverloads constructor(
 
     private fun runLoop() {
       try {
-        if (liveSession != null) runLiveLoop(liveSession) else runStreamLoop()
+        while (!cancelled.get() && !stopped.get()) {
+          val piece = synchronized(wake) {
+            while (queue.isEmpty() && !finished.get() && !cancelled.get()) {
+              runCatching { wake.wait() }
+            }
+            if (queue.isEmpty()) null else queue.removeFirst()
+          } ?: break
+          val samples = FloatArray(piece.pcm.capacity())
+          piece.pcm.rewind()
+          piece.pcm.get(samples)
+          val result = try {
+            roar.transcribe(samples, TranscribeOptions(job = jobId, hints = currentHints, language = language, strict = strict))
+          } catch (e: RoarException) {
+            if (e.kind == ErrorKind.CANCELLED) { cancelled.set(true); break }
+            failure = e
+            break
+          } catch (t: Throwable) {
+            failure = t
+            break
+          }
+          recordStats(result)
+          mergedText = if (mergedText.isEmpty()) {
+            result.text.trim()
+          } else {
+            mergeChunkTexts(mergedText, result.text.trim(), piece.hasOverlap, currentHints)
+          }
+          if (listener != null) {
+            if (firstOutputMs < 0.0) firstOutputMs = (System.nanoTime() - startNs) / 1_000_000.0
+            val cont = try { listener.onText(mergedText, "") } catch (t: Throwable) { failure = t; false }
+            if (!cont) { stopped.set(true); break }
+          }
+        }
       } finally {
         synchronized(wake) {
           workerDone = true
           wake.notifyAll()
-        }
-      }
-    }
-
-    private fun runLiveLoop(session: LiveSession) {
-      while (!cancelled.get() && !stopped.get()) {
-        val job = session.nextJob()
-        if (job == null) {
-          val done = synchronized(wake) {
-            if (cancelled.get() || stopped.get() || finished.get()) true
-            else {
-              runCatching { wake.wait(50L) }
-              false
-            }
-          }
-          if (done) break
-          continue
-        }
-        val samples = FloatArray(job.pcm.capacity())
-        job.pcm.rewind()
-        job.pcm.get(samples)
-        val result = try {
-          roar.transcribe(samples, TranscribeOptions(job = jobId, hints = job.hints ?: currentHints, language = job.language ?: language, strict = strict))
-        } catch (e: RoarException) {
-          if (e.kind == ErrorKind.CANCELLED) { cancelled.set(true); break }
-          session.accept(null, null, 0.0, roar.route.ordinal)
-          failure = e
-          break
-        } catch (t: Throwable) {
-          session.accept(null, null, 0.0, roar.route.ordinal)
-          failure = t
-          break
-        }
-        recordStats(result)
-        session.accept(result.text, result.language, result.totalMs, result.route.ordinal)
-        val update = session.text() ?: continue
-        mergedText = update.committed + update.partial
-        update.language?.let { lastLanguage = it }
-        if (update.changed && listener != null) {
-          if (firstOutputMs < 0.0) firstOutputMs = (System.nanoTime() - startNs) / 1_000_000.0
-          val cont = try { listener.onText(update.committed, update.partial) } catch (t: Throwable) { failure = t; false }
-          if (!cont) { stopped.set(true); break }
-        }
-      }
-    }
-
-    private fun runStreamLoop() {
-      while (!cancelled.get() && !stopped.get()) {
-        val piece = synchronized(wake) {
-          while (queue.isEmpty() && !finished.get() && !cancelled.get()) {
-            runCatching { wake.wait() }
-          }
-          if (queue.isEmpty()) null else queue.removeFirst()
-        } ?: break
-        val samples = FloatArray(piece.pcm.capacity())
-        piece.pcm.rewind()
-        piece.pcm.get(samples)
-        val result = try {
-          roar.transcribe(samples, TranscribeOptions(job = jobId, hints = currentHints, language = language, strict = strict))
-        } catch (e: RoarException) {
-          if (e.kind == ErrorKind.CANCELLED) { cancelled.set(true); break }
-          failure = e
-          break
-        } catch (t: Throwable) {
-          failure = t
-          break
-        }
-        recordStats(result)
-        mergedText = if (mergedText.isEmpty()) {
-          result.text.trim()
-        } else {
-          mergeChunkTexts(mergedText, result.text.trim(), piece.hasOverlap, currentHints)
-        }
-        if (listener != null) {
-          if (firstOutputMs < 0.0) firstOutputMs = (System.nanoTime() - startNs) / 1_000_000.0
-          val cont = try { listener.onText(mergedText, "") } catch (t: Throwable) { failure = t; false }
-          if (!cont) { stopped.set(true); break }
         }
       }
     }
@@ -443,26 +374,6 @@ class RoarRecorder @JvmOverloads constructor(
       encodeMs += result.encodeMs
       decodeMs += result.decodeMs
       swapMs += result.swapMs
-    }
-
-    companion object {
-      fun forLive(
-        roar: Roar,
-        session: LiveSession,
-        wake: Object,
-        strict: Boolean,
-        hints: String?,
-        language: String?,
-        listener: TranscribeListener?,
-      ) = ChunkWorker(roar, strict, hints, language, listener, session, wake)
-
-      fun forStream(
-        roar: Roar,
-        strict: Boolean,
-        hints: String?,
-        language: String?,
-        listener: TranscribeListener?,
-      ) = ChunkWorker(roar, strict, hints, language, listener, null, Object())
     }
   }
 }

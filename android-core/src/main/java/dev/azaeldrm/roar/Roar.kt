@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.Looper
 import android.util.Log
 import java.io.File
-import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -44,17 +43,12 @@ class Roar internal constructor(
       val (dspLibDir, gpuEnv) = RouteProbePlan.resolve(
         options = options,
         probeNpu = {
-          val dspSource = AndroidDspSource(app)
-          if (npuHardwareSupported() && DspAssets.isPackaged(dspSource)) {
-            DspAssets.ensureExtracted(File(app.filesDir, "roar-dsp"), appVersionTag(app), dspSource)
-          } else {
-            null
-          }
+          if (npuHardwareSupported()) RoarAndroidDsp.prepareHexagonDsp(app) else null
         },
         probeGpu = {
           val cacheDir = File(app.cacheDir, "vulkan-pipelines")
           val guard = app.noBackupFilesDir?.let { dir ->
-            VulkanCrashGuard(File(dir, "vulkan-guard"), appVersionTag(app))
+            VulkanCrashGuard(File(dir, "vulkan-guard"), RoarAndroidDsp.appVersionTag(app))
           }
           val disabled = (guard?.isDisabled() == true) || !vulkanTierUsable(app)
           Triple(cacheDir, guard, disabled)
@@ -95,16 +89,14 @@ class Roar internal constructor(
         Route.AUTO, Route.CPU -> true
         Route.GPU -> {
           val guard = app.noBackupFilesDir?.let { dir ->
-            VulkanCrashGuard(File(dir, "vulkan-guard"), appVersionTag(app))
+            VulkanCrashGuard(File(dir, "vulkan-guard"), RoarAndroidDsp.appVersionTag(app))
           }
           if (guard?.isDisabled() == true) return false
           vulkanTierUsable(app) && RoarEngine.isSupported(Route.GPU, null)
         }
         Route.NPU -> {
-          val dspSource = AndroidDspSource(app)
-          if (!npuHardwareSupported() || !DspAssets.isPackaged(dspSource)) return false
-          val dspLibDir = DspAssets.ensureExtracted(File(app.filesDir, "roar-dsp"), appVersionTag(app), dspSource)
-            ?: return false
+          if (!npuHardwareSupported()) return false
+          val dspLibDir = RoarAndroidDsp.prepareHexagonDsp(app) ?: return false
           RoarEngine.isSupported(Route.NPU, dspLibDir)
         }
       }
@@ -153,11 +145,6 @@ class Roar internal constructor(
 
     private fun readCpuMaxFreqs(cores: Int = Runtime.getRuntime().availableProcessors()): LongArray =
       CpuTopology.probe(cores).metrics
-
-    private fun appVersionTag(app: Context): String = runCatching {
-      val info = app.packageManager.getPackageInfo(app.packageName, 0)
-      "${info.longVersionCode}:${info.lastUpdateTime}:${Build.FINGERPRINT}"
-    }.getOrElse { Build.FINGERPRINT }
   }
 
   /** Transcribes 16 kHz mono float PCM [samples]. Blocks; must not be called on the main thread. */
@@ -204,18 +191,4 @@ class Roar internal constructor(
 
   /** Cancels any active job, waits, joins the event thread, and frees native resources. Idempotent. */
   override fun close() = engine.close()
-
-  private class AndroidDspSource(private val app: Context) : DspAssetSource {
-    override fun hasSkel(name: String): Boolean = runCatching {
-      app.assets.list(DSP_ASSET_DIR)?.contains(name) == true
-    }.getOrDefault(false)
-
-    override fun expectedSha256(name: String): String? = runCatching {
-      app.assets.open("$DSP_ASSET_DIR/$name.sha256").use { it.readBytes().toString(Charsets.UTF_8).trim() }
-    }.getOrNull()
-
-    override fun openSkel(name: String): InputStream? = runCatching {
-      app.assets.open("$DSP_ASSET_DIR/$name")
-    }.getOrNull()
-  }
 }

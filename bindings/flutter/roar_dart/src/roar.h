@@ -1,6 +1,6 @@
 /* Roar's platform-neutral C ABI: on-device speech to text for any host that can call C.
  *
- * Implements the shared Draft 6 engine contract (ROAR_ABI_VERSION = 1).
+ * Implements the shared engine contract (ROAR_ABI_VERSION = 1).
  * Rules that hold for every function:
  *  - Strings are UTF-8 and NUL-terminated. Audio is 16 kHz mono f32 PCM.
  *  - Nothing throws or unwinds across this boundary. Functions return a roar_status or documented sentinel.

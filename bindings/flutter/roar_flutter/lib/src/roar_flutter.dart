@@ -109,7 +109,7 @@ final class RoarFfiEngine {
       );
 }
 
-/// Android native library selector for Roar's Draft 7 C ABI.
+/// Android native library selector for Roar's C ABI.
 ///
 /// Android ships a single unified `libroar.so` supporting CPU, Vulkan GPU, and
 /// Hexagon NPU execution in one library, so every profile maps to `'libroar.so'`.
@@ -159,7 +159,7 @@ abstract final class RoarFlutter {
   static RoarAndroidLibrary? get selectedAndroidLibrary =>
       _selectedAndroidLibrary;
 
-  /// Maps a requested Draft 7 [Route] to the corresponding [RoarAndroidLibrary]
+  /// Maps a requested [Route] to the corresponding [RoarAndroidLibrary]
   /// profile. All profiles resolve to the unified `libroar.so`.
   static RoarAndroidLibrary resolveAndroidLibrary(
     Route route, {
@@ -258,43 +258,33 @@ abstract final class RoarFlutter {
     String? libraryPath,
   }) async {
     final route = options.route;
-    if (options.skipRoutes.contains(Route.auto)) {
-      throw RoarVoiceError.core(
-        ErrorKind.invalidUse,
-        'skipRoutes must not contain Route.auto',
-      );
-    }
     final effectiveSkip =
         route == Route.auto ? options.skipRoutes : const <Route>{};
-    if (route == Route.auto &&
-        effectiveSkip.contains(Route.npu) &&
-        effectiveSkip.contains(Route.gpu) &&
-        effectiveSkip.contains(Route.cpu)) {
-      throw RoarVoiceError.core(
-        ErrorKind.invalidUse,
-        'skipRoutes cannot skip all routes under Route.auto',
-      );
-    }
     final ffiRoute = dart_ffi.Route.values[route.index];
     final ffiSkipRoutes = options.skipRoutes
         .map((r) => dart_ffi.Route.values[r.index])
         .toSet();
     if (!_isAndroid) {
       final lib = openLibrary(path: libraryPath);
-      final inner = await dart_ffi.RoarEngine.load(
-        dart_ffi.RoarOptions(
-          modelPath: modelPath,
-          route: ffiRoute,
-          threads: options.threads,
-          lowPriority: options.lowPriority,
-          npuWaitMs: options.npuWaitMs,
-          dspLibDir: dspLibDir,
-          pipelineCacheDir: pipelineCacheDir,
-          strict: options.strict,
-          skipRoutes: ffiSkipRoutes,
-        ),
-        library: lib,
-      );
+      final dart_ffi.RoarEngine inner;
+      try {
+        inner = await dart_ffi.RoarEngine.load(
+          dart_ffi.RoarOptions(
+            modelPath: modelPath,
+            route: ffiRoute,
+            threads: options.threads,
+            lowPriority: options.lowPriority,
+            npuWaitMs: options.npuWaitMs,
+            dspLibDir: dspLibDir,
+            pipelineCacheDir: pipelineCacheDir,
+            strict: options.strict,
+            skipRoutes: ffiSkipRoutes,
+          ),
+          library: lib,
+        );
+      } on dart_ffi.RoarException catch (e) {
+        throw RoarFfiEngine._mapError(e);
+      }
       return RoarFfiEngine._(inner);
     }
 
@@ -343,7 +333,12 @@ abstract final class RoarFlutter {
       androidLibrary: desired,
       path: libraryPath,
     );
-    final inner = await dart_ffi.RoarEngine.load(effectiveOptions, library: lib);
+    final dart_ffi.RoarEngine inner;
+    try {
+      inner = await dart_ffi.RoarEngine.load(effectiveOptions, library: lib);
+    } on dart_ffi.RoarException catch (e) {
+      throw RoarFfiEngine._mapError(e);
+    }
     return RoarFfiEngine._(inner);
   }
 

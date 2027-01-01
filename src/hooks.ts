@@ -35,7 +35,7 @@ export type UseModelStatesOptions = {
 
 /**
  * Tracks every built-in catalog model's live download state (`onDownload`). Returns `null` on builds without the
- * native module. Ignores `onDownload` events for custom registered models so keys remain strictly the four catalog IDs.
+ * native module. Ignores `onDownload` events for custom registered models so keys remain strictly the catalog IDs.
  */
 export function useModelStates(options: UseModelStatesOptions = {}): Record<ModelId, ModelState> | null {
   const [states, setStates] = useState<Record<ModelId, ModelState> | null>(() => allModelStates());

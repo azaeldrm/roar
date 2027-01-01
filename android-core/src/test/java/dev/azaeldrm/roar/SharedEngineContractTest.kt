@@ -9,7 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Self-contained shared engine contract test (Draft 7, Sections 1–5a).
+ * Self-contained shared engine contract test.
  * Checks Kotlin declarations via reflection and `Roar.kt` source, C header constants in `core/include/roar.h`,
  * and live host `libroar.so` ABI version.
  */
@@ -195,7 +195,7 @@ class SharedEngineContractTest {
     assertEquals(Void.TYPE, hwMethod.returnType)
   }
 
-  @Test fun roarKtSourceDeclaresExactDraft7SurfaceAndLogTag() {
+  @Test fun roarKtSourceDeclaresExactContractSurfaceAndLogTag() {
     val src = File(repoRoot(), "android-core/src/main/java/dev/azaeldrm/roar/Roar.kt").readText()
     val expectedSnippets = listOf(
       ") : AutoCloseable {",
@@ -229,7 +229,7 @@ class SharedEngineContractTest {
     }
   }
 
-  @Test fun cHeaderAndLiveNativeAbiMatchDraft7ConstantsAndFunctions() {
+  @Test fun cHeaderAndLiveNativeAbiMatchContractConstantsAndFunctions() {
     val header = File(repoRoot(), "core/include/roar.h").readText()
     val constants = listOf(
       "#define ROAR_ABI_VERSION 1",

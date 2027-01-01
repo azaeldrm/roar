@@ -1,6 +1,6 @@
 package dev.azaeldrm.roar
 
-/** What the Vulkan driver says about the phone's GPU (`vulkan_probe.h` fills it, without opening the GPU). */
+/** What the Vulkan driver says about the phone's GPU (without opening the GPU). */
 internal data class VulkanGpu(
   val vendorId: Int,
   val integrated: Boolean,
@@ -13,8 +13,8 @@ internal data class VulkanGpu(
 ) {
   val isMali: Boolean get() = vendorId == ARM
 
-  /** Whether roar's Arm Valhall shaders run here: the same test as `device->mali` in core/patches/ggml-vulkan-mali.patch
-   * (its cooperative matrix condition never applies on Android: the NDK's glslc can't compile those shaders).
+  /** Whether roar's Arm Valhall shaders run here: requires an integrated Mali with 16-wide subgroups,
+   * subgroup arithmetic in compute, float16, and scalar block layout.
    * A Mali that fails it gets the general shaders, which were 2 to 4 times slower than the CPU on a Mali-G710. */
   val runsMaliShaders: Boolean
     get() = isMali && integrated && subgroupSize == 16 && subgroupArithmetic && float16 && scalarBlockLayout

@@ -6,14 +6,14 @@ Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 
 ## Quick start
 
-1. **Install the module**, build `libroar` once (needs CMake 3.22+ and a C++17 compiler), and tell the linker and loader where it is (Linux shown; see [Library lookup](#library-lookup) for others):
+1. **Install the module**, build `libroar` once (needs Rust/Cargo), and tell the linker and loader where it is (Linux shown; see [Library lookup](#library-lookup) for others):
 
 ```sh
 go get github.com/azaeldrm/roar/bindings/go@v0.1.3
 
 git clone --branch v0.1.3 https://github.com/azaeldrm/roar.git
-cmake -S roar/core -B roar/core/build/host && cmake --build roar/core/build/host
-export LIBRARY_PATH="$PWD/roar/core/build/host" LD_LIBRARY_PATH="$PWD/roar/core/build/host"
+cargo build --manifest-path roar/engine/Cargo.toml --release -p roar-abi
+export LIBRARY_PATH="$PWD/roar/engine/target/release" LD_LIBRARY_PATH="$PWD/roar/engine/target/release"
 ```
 
 For a local checkout of this repository, add a `replace` directive in your `go.mod`:
@@ -185,10 +185,10 @@ func liveDictation(
 
 - Files are stored in the caller-chosen directory under their catalog file name (`ModelInfo.FileName`, which carries a hash suffix such as `whisper-small-q8_0-9b9c8811bbcc82a7.gguf`), downloading into `<name>.part` with HTTP `Range` resume, fsync, and atomic rename.
 - Enforces HTTPS on port 443 with no credentials and at most 6 redirects. Built-in URLs only follow redirects within Hugging Face's allowlisted hosts.
-- `SetMirror(id, url)` routes a built-in or custom URL model through any HTTPS host on port 443 without credentials (including local addresses), without changing a built-in's pinned size or SHA-256. Pass `""` to clear. Invalid or unsafe URLs return `ErrInvalidArg`.
-- `Register(CustomModel{...})` adds a custom GGUF model by HTTPS `URL` + `SHA256` (optional `Size` as `int64`) or caller-owned local `Path` (optional `SHA256`). Defaults: `Strict: false`, `Hints: nil` (meaning `true`; `*bool`). Invalid or unsafe URLs return `ErrInvalidArg`.
+- `SetMirror(id, url)` routes a built-in or custom URL model through any HTTPS host on port 443 without credentials (including local addresses), without changing a built-in's pinned size or SHA-256. Pass `""` to clear. Invalid or unsafe URLs return `ErrInvalidUse`.
+- `Register(CustomModel{...})` adds a custom GGUF model by HTTPS `URL` + `SHA256` (optional `Size` as `int64`) or caller-owned local `Path` (optional `SHA256`). Defaults: `Strict: false`, `Hints: nil` (meaning `true`; `*bool`). Invalid or unsafe URLs return `ErrInvalidUse`.
 - `Verify(id) (*StoredModel, error)` checks that model `id` exists (`os.ErrNotExist` if missing) and matches its expected size and SHA-256 (when configured). For a store-managed model (built-in or custom URL), a corrupted file on disk is deleted and `Verify` returns a `*DownloadError` matching `ErrChecksum`. Caller-owned local `Path` files are checked for a `GGUF` header (and optional `Size`/`SHA256`) and are never deleted. `Ensure` also deletes a corrupted managed file and downloads a fresh copy.
-- `Delete(id)` removes store-managed files and `.part` files (refused with `ErrInvalidArg` for caller-owned local `Path` models).
+- `Delete(id)` removes store-managed files and `.part` files (refused with `ErrInvalidUse` for caller-owned local `Path` models).
 - `RecommendedModel(npu, gpu)` returns `"nano"` on every device. The arguments are accepted for compatibility and don't change the result.
 - Concurrent `Ensure` calls for the same model ID serialize safely and never write together. Cancelling `ctx` keeps `.part` so the next call resumes.
 
@@ -269,25 +269,30 @@ func inspectCatalog() (int, roar.ModelInfo, error) {
 
 ### Engine options and backends
 
-`Open(opts EngineOptions)` loads a GGUF file directly. `OpenModel(model *StoredModel, opts ...EngineOptions)` loads a model from `ModelStore` (accepting 0 or 1 `EngineOptions` value) and carries `model.Strict` and `model.Hints` onto the `Engine` for `TranscribeFile` and `Session`.
+`Load(opts Options)` loads a GGUF file directly. `OpenModel(model *StoredModel, opts ...Options)` loads a model from `ModelStore` (accepting 0 or 1 `Options` value) and carries `model.Strict` and `model.Hints` onto the `Engine` for `TranscribeFile` and `Session`.
 
-When `opts` is omitted in `OpenModel`, it defaults to `RouteAuto` and `Threads: 0` (engine picks).
+When `opts` is omitted in `OpenModel`, it defaults to `RouteAuto` and `Threads: 0` (engine picks automatically).
 
-| `EngineOptions` field | Type | Default in `Open` | Default in `OpenModel` |
+| `Options` field | Type | Default in `Load` | Default in `OpenModel` |
 |---|---|---|---|
 | `Model` | `*StoredModel` | `nil` (`Strict=false`, `AcceptsHints=true`) | Always set to `model` |
 | `ModelPath` | `string` | Required (or `Model.Path`) | `model.Path` when empty |
 | `Route` | `Route` | `RouteAuto` (zero value) | `RouteAuto` |
-| `Threads` | `int` | `0` (raised to `1` by native library; valid `1..8`) | `ThreadsFor(nil, runtime.NumCPU())` when `0` |
+| `Threads` | `int` | `0` (engine picks automatically) | `0` (engine picks automatically) |
+| `LowPriority` | `*bool` | `nil` (`true` in engine) | `nil` (`true` in engine) |
+| `NPUWaitMs` | `int` | `0` (`250` ms default unless `NoNPUWait` is `true`) | `0` (`250` ms default unless `NoNPUWait` is `true`) |
+| `NoNPUWait` | `bool` | `false` | `false` (when `true`, passes `npu_wait_ms = 0` explicitly) |
 | `DSPLibDir` | `string` | `""` | `""` (directory holding `libroar_dsp_skel_v*.so`) |
 | `PipelineCacheDir` | `string` | `""` | `""` (Vulkan pipeline cache dir; first load only) |
-| `LowPriority` | `bool` | `false` | `false` (low Vulkan GPU priority; first load only) |
+| `Strict` | `*bool` | `nil` (auto from model/catalog) | `nil` (inherits `model.Strict`) |
+| `DisableVulkan` | `bool` | `false` | `false` (disables Vulkan GPU route) |
+| `SkipRoutes` | `[]Route` | `nil` | `nil` (concrete routes to skip under `RouteAuto`; ignored for fixed routes) |
 
 Routes: `RouteAuto` (zero value), `RouteNPU`, `RouteGPU`, `RouteCPU`. Inspect the active route with `eng.Route()`.
 
 ```go
 func openRawEngine(modelPath string) (*roar.Engine, error) {
-	return roar.Open(roar.EngineOptions{
+	return roar.Load(roar.Options{
 		ModelPath: modelPath,
 		Route:     roar.RouteAuto,
 		Threads:   4,
@@ -295,18 +300,18 @@ func openRawEngine(modelPath string) (*roar.Engine, error) {
 }
 ```
 
-### Run options, single-piece `Transcribe`, and timings
+### Transcribe options, results, and timings
 
-`RunOptions` configures `Hints` (`", "`-separated, most important last), `Language` (short code such as `"en"`, empty auto-detects), and optional `Job` (0 allocates via `NextJob()`).
+`TranscribeOptions` configures `Job` (`0` allocates via `NextJob()`), `Hints` (`", "`-separated, most important last), `Language` (short code such as `"en"`, empty auto-detects), `Strict` (`*bool`, `nil` uses engine default), and optional `Listener` (`TranscribeListener`).
 
-`Transcript` holds `Text`, `Language`, `Detail`, and `Timings` (`MelMs`, `EncodeMs`, `DecodeMs`, `TotalMs`).
+`TranscribeResult` holds `Job`, `Route`, `FellBack`, `FallbackReason`, `HardwareWaitMs`, `FirstOutputMs`, `TotalMs`, `Stopped`, `Text`, `Language`, `RouteDetail`, `AudioMs`, `MelMs`, `EncodeMs`, `DecodeMs`, and `SwapMs` (plus `Timings()` returning `Timings{MelMs, EncodeMs, DecodeMs, TotalMs}`).
 
-- **`Transcript.Language`:** reports the detected language, or the language you passed in `RunOptions.Language` when the model used it, and is empty when neither.
-- **30 s single-piece limit:** `Engine.Transcribe` handles one piece up to `MaxPieceSamples` (30 s). Audio over 30 s is accepted with status `ok` but silently loses speech past the window; `Transcribe` handles audio of any length.
+- **`TranscribeResult.Language`:** reports the detected language, or the language you passed in `TranscribeOptions.Language` when the model used it, and is empty when neither.
+- **Audio length:** `Engine.Transcribe` handles audio of any length, splitting internally at pauses up to `MaxPieceSamples` (30 s) per piece.
 
 ```go
-func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (*roar.Transcript, error) {
-	return eng.Transcribe(ctx, samples, &roar.RunOptions{
+func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (*roar.TranscribeResult, error) {
+	return eng.Transcribe(ctx, samples, &roar.TranscribeOptions{
 		Hints:    "Hexagon, RoarVoice",
 		Language: "en",
 	})
@@ -321,7 +326,7 @@ func transcribeShort(ctx context.Context, eng *roar.Engine, samples []float32) (
 - **Short and empty `Split` behavior:** `Split` returns no pieces for empty audio and pads any piece shorter than `MinPieceSamples` (1.1 s) with trailing zeros, so `len(sp.Audio)` can be longer than `sp.Piece.End - sp.Piece.Start`.
 
 ```go
-func splitAndTranscribe(ctx context.Context, eng *roar.Engine, samples []float32, strict bool) (*roar.Transcript, []roar.SplitPiece, error) {
+func splitAndTranscribe(ctx context.Context, eng *roar.Engine, samples []float32, strict bool) (*roar.TranscribeResult, []roar.SplitPiece, error) {
 	pieces, err := roar.Split(samples, strict)
 	if err != nil {
 		return nil, nil, err
@@ -362,7 +367,7 @@ func manualChunking(ctx context.Context, eng *roar.Engine, blocks [][]int16, str
 			if err != nil {
 				return "", err
 			}
-			tr, err := eng.Transcribe(ctx, pcm, &roar.RunOptions{Language: lang})
+			tr, err := eng.Transcribe(ctx, pcm, &roar.TranscribeOptions{Language: lang})
 			if err != nil {
 				return "", err
 			}
@@ -400,7 +405,7 @@ func manualChunking(ctx context.Context, eng *roar.Engine, blocks [][]int16, str
 		if err != nil {
 			return "", err
 		}
-		tr, err := eng.Transcribe(ctx, pcm, &roar.RunOptions{Language: lang})
+		tr, err := eng.Transcribe(ctx, pcm, &roar.TranscribeOptions{Language: lang})
 		if err != nil {
 			return "", err
 		}
@@ -438,14 +443,19 @@ Match sentinel errors with `errors.Is`, and inspect structured native details wi
 
 | Sentinel | Meaning |
 |---|---|
-| `ErrInvalidArg` | Invalid argument, empty samples, interior NUL byte, unknown model ID, or invalid custom model/URL |
-| `ErrOOM` | Native out-of-memory error |
-| `ErrLoad` | Model file missing, unreadable, or not a usable GGUF |
-| `ErrBackend` | Requested backend is unavailable in this build or on this machine |
-| `ErrCancelled` | Cancelled by `context.Context`, or `Session.Cancel()`; also unwraps `ctx.Err()` |
-| `ErrFailed` | Native transcription error (see `(*roar.Error).Detail`) |
-| `ErrFormat` | Invalid or unsupported WAV input |
-| `ErrClosed` | Handle (`Engine`, `Chunker`, or `Session`) already closed or finished |
+| `ErrInvalidUse` | Invalid argument, empty samples, interior NUL byte, unknown model ID, closed handle, or invalid custom model/URL |
+| `ErrOutOfMemory` | Native out-of-memory error |
+| `ErrModelInvalid` | Model file missing, unreadable, or not a usable GGUF |
+| `ErrHardwareFailed` | No usable compute route works |
+| `ErrNPUBusy` | Another program holds the NPU and no other route may be used (retryable) |
+| `ErrEngineBusy` | Engine is already running a job (retryable) |
+| `ErrCancelled` | Cancelled by `context.Context`, `Engine.Cancel`, or `Session.Cancel()`; also unwraps `ctx.Err()` |
+| `ErrTimeout` | Hardware stopped answering or yield timed out |
+| `ErrInput` | Invalid or unusable audio/WAV input |
+| `ErrInputTooLong` | Input does not fit the model |
+| `ErrPermission` | Missing required permission |
+| `ErrInternal` | Any other internal native error (see `(*roar.Error).Detail`) |
+| `ErrClosed` | Handle (`Engine`, `Chunker`, `Live`, or `Session`) already closed or finished |
 | `ErrABIMismatch` | Loaded `libroar` ABI version does not equal `ExpectedABIVersion` (1) |
 | `ErrMuted` | `Session` detected 1 s of exact zeros from the start (dead microphone) |
 | `ErrNoSpeech` | `Session.Finish` heard no speech |
@@ -484,22 +494,22 @@ The module bundles `roar.h` (ABI 1), so no extra include path is needed. By defa
 ### Threading and cancellation
 
 - **One run at a time per `Engine`:** `Transcribe` and `TranscribeFile` are serialized by a context-aware mutex, so multiple goroutines may safely share one `*Engine`.
-- **Context cancellation:** a done `ctx` never enters C; lock waits respect `ctx`; active calls use a private canceller watched by a goroutine that is stopped and joined before freeing. Cancelled calls match both `errors.Is(err, roar.ErrCancelled)` and `errors.Is(err, ctx.Err())`.
+- **Context cancellation:** a done `ctx` never enters C; active calls watch `ctx.Done()` in a goroutine that calls `roar_cancel(eng, job)` (stopped and joined before returning). Cancelled calls match both `errors.Is(err, roar.ErrCancelled)` and `errors.Is(err, ctx.Err())`.
 - **Cancellation latency:** native cancellation is polled between encoder and decoder steps, not inside the encoder. Cancelling early in a piece on CPU usually takes 2 to 3 s (up to about 6 s on a busy machine), and milliseconds while decoding.
-- **Closing:** `Engine.Close()` waits for active runs, free native memory, and are idempotent. `Session.Close()` cancels an unfinished session and waits for its worker to exit.
+- **Closing:** `Engine.Close()` cancels any active job, waits for in-flight calls, frees native memory, and is idempotent. `Session.Close()` cancels an unfinished session and waits for its worker to exit.
 
 ### Limits and known behavior
 
 - Audio must be 16 kHz mono (`SampleRate = 16000`).
-- `Transcribe` silently loses speech past 30 s with status `ok`; `Transcribe` handles audio of any length.
+- `Engine.Transcribe` handles audio of any length (splitting internally at pauses up to `MaxPieceSamples` = 30 s per piece).
 - `Split` returns no pieces for empty audio and pads pieces under 1.1 s (`MinPieceSamples`) with zeros, so a piece's audio can be longer than `end - start`.
-- `EngineOptions.Threads == 0` is raised to `1` by the native library.
+- `Options.Threads == 0` lets the engine pick automatically.
 - `Session` keeps the recording's full `int16` PCM in memory until `Finish` or `Close` (~115 MB per hour).
 - **Whisper can end a piece early:** after a pause or speaker change inside a piece, Whisper can end its text early and leave out the rest while returning status `ok`. OpenAI's own `whisper-small` weights do the same in Hugging Face Transformers on the same audio, so this is the model, not Roar.
 - **Linux servers (glibc):** processes that repeatedly open and close engines across goroutines may see resident memory step up due to glibc per-thread malloc arenas; set `MALLOC_ARENA_MAX=1` to keep RSS flat.
 - **Android:** Roar ships a single unified `libroar.so` exporting the C ABI (with optional Vulkan GPU and Hexagon NPU support loaded at runtime). The Kotlin layer's Vulkan crash guard is not part of the C ABI.
-- Strings passed to C must not contain interior NUL bytes (`ErrInvalidArg`).
+- Strings passed to C must not contain interior NUL bytes (`ErrInvalidUse`).
 
 ### Privacy
 
-Roar never logs spoken words or puts them in error messages. `Transcript.String()`, `Transcript.GoString()`, `Dictation.String()`, and `Dictation.GoString()` redact `Text`, so `%s`, `%v`, `%+v`, and `%#v` never print spoken words.
+Roar never logs spoken words or puts them in error messages. `TranscribeResult.String()`, `TranscribeResult.GoString()`, `Dictation.String()`, `Dictation.GoString()`, `LiveTranscript.String()`, `LiveTranscript.GoString()`, `LiveUpdate.String()`, and `LiveUpdate.GoString()` redact spoken text, so `%s`, `%v`, `%+v`, and `%#v` never print spoken words.

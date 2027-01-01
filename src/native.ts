@@ -23,7 +23,7 @@ export type ModelFamily = "whisper" | "cohere" | "parakeet";
 /** Preferred non-NPU GPU backend for a custom model. `"opencl"` is deprecated and means `"vulkan"`. */
 export type ModelGpuBackend = "vulkan" | "opencl" | "none";
 
-/** Hardware execution route for the shared engine contract (Draft 7). */
+/** Hardware execution route for the shared engine contract. */
 export type Route = "AUTO" | "NPU" | "GPU" | "CPU";
 
 /** Hardware state transition event type emitted via `onHardwareEvent`. */
@@ -158,7 +158,7 @@ export type ModelState<M extends AnyModelId = ModelId> = {
 };
 
 /**
- * Result of a completed dictation including all Draft 7 shared fields (`job`, `route`, `fellBack`, `fallbackReason`,
+ * Result of a completed dictation including all shared engine contract fields (`job`, `route`, `fellBack`, `fallbackReason`,
  * `hardwareWaitMs`, `firstOutputMs`, `totalMs`, `stopped`, `text`, `routeDetail`, `language`, `audioMs`, `swapMs`) plus
  * convenience fields (`model`, `ms`, `waitMs`, `processor`).
  */
@@ -182,7 +182,7 @@ export type Heard<M extends AnyModelId = ModelId> = {
   processor: "CPU" | "GPU" | "NPU";
 };
 
-/** Draft 7 core `ErrorKind` error codes (camelCase, matching `Contract.kt`). */
+/** Core `ErrorKind` error codes (camelCase, matching `Contract.kt`). */
 export type CoreErrorCode =
   | "invalidUse"
   | "outOfMemory"

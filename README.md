@@ -1,6 +1,6 @@
 # roar
 
-On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, ABI-1, 62 `roar_*` exports implementing the shared Draft 7 engine contract), a unified **`2.44 MiB` (`2.56 MB`) Android AAR** (`android-core/`, `~1.8 MiB` with `-ProarHexagon=false`, `2.3 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
+On-device speech-to-text engine — a 100% **pure-Rust, zero-external-Cargo-dependency** engine (`engine/`) with a C ABI (`core/include/roar.h`, C ABI v1, 62 `roar_*` exports implementing the shared engine contract), a unified **`2.44 MiB` (`2.56 MB`) Android AAR** (`android-core/`, `~1.8 MiB` with `-ProarHexagon=false`, `2.3 MB` consumer Maven APK footprint), and an Expo module (`android/` + `src/`). Runs across **CPU**, **custom mobile Vulkan 1.1+ compute shaders**, and a **zero-SDK Qualcomm Hexagon DSP** backend (`assets/dsp/libroar_dsp_skel_v{73,75,79}.so`, **100% DSP-resident with zero Vulkan on NPU** for Cohere & Whisper; no proprietary Qualcomm SDK or runtime), with opt-in **Rolling Live Streaming (`LocalAgreement-2`)**, verified single-file GGUF downloads (plus custom local `.gguf` models and download mirrors), and domain-aware spelling post-processing.
 
 Everything runs **100% locally on the device**. No audio or transcript text ever leaves the device or is written to Android logs.
 
@@ -44,7 +44,7 @@ For every model, fallback stays on the same model inside the unified `libroar.so
 - **Driver protection:** After a Vulkan load or runtime failure (excluding out-of-memory and cancellation), Roar skips all Vulkan routes for the rest of the process (`Hexagon + CPU` and `CPU` remain available). A persistent crash guard tracks unfinished first Vulkan loads per app version and OS fingerprint and disables Vulkan automatically after two crashes in a row.
 - **Arm Mali:** Roar includes custom shaders for Mali GPUs with 16-wide subgroups (subgroup arithmetic in compute, `shaderFloat16`, `scalarBlockLayout`). The Android library queries the Vulkan driver before using it: a Mali that has them runs every model on Vulkan, from Vulkan 1.1 up; any other Mali stays on the CPU. Every other GPU needs Vulkan 1.2+.
 - **Adreno:** Custom mobile compute shaders (`engine/shaders/`) use integer bit-extraction for IEEE-754 binary16 → binary32 conversion so Adreno GPUs never flush FP16 subnormals to zero.
-- **GPU coverage:** Verified live on Adreno 750 (Galaxy S24 Ultra, see [Benchmarks](#benchmarks)). **Parakeet has not been tested on any Mali. Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; C and C++ callers choose the backend themselves (`ROAR_BACKEND_AUTO` takes any usable Vulkan GPU and does not make the Mali check).
+- **GPU coverage:** Verified live on Adreno 750 (Galaxy S24 Ultra, see [Benchmarks](#benchmarks)). **Parakeet has not been tested on any Mali. Other Mali GPUs, Samsung Xclipse, and Imagination GPUs have not been tested**; C and C++ callers choose the backend themselves (`ROAR_ROUTE_AUTO` takes any usable Vulkan GPU and does not make the Mali check).
 
 ---
 
@@ -60,8 +60,8 @@ By default a dictation gives its text when you stop. With `live` on, the same mo
 |---|---|---|
 | React hook | `useRoarDictation({ model, live: true })` | `dictation.committed`, `dictation.partial` |
 | TypeScript recorder | `createRecorder(model, hints, { live: true })` | `recorder.onTranscript(({ committed, partial }) => …)` |
-| Kotlin, Roar's microphone | `roar.start(model, hints, live = true)` | `Roar.Listener.onTranscript(committed, partial)` |
-| Kotlin, your own audio | `roar.openLive(model, hints, language, listener)` | `TranscriptListener.onTranscript(committed, partial)` |
+| Kotlin, Roar's microphone | `RoarRecorder.start(hints, live = true, language, listener)` | `TranscribeListener.onText(committed, partial)` |
+| Kotlin, your own audio | `RoarLiveSession(roar, hints, language, listener)` | `TranscribeListener.onText(committed, partial)` |
 | C / C++ | `roar_live_create`, `roar_live_feed`, `roar_live_step` | `roar_live_update` |
 | Connectors | `live` in the session or dictation options | see each connector's README |
 
@@ -130,7 +130,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete file map.
 | Folder | What it is | Depends on |
 |---|---|---|
 | [`engine/`](engine/) | 100% pure-Rust Cargo workspace (zero external Cargo dependencies): `roar-core` (GGUF, mel, chunker, merging, live text, tokenizer, PhraseBoost, catalog), `roar-cpu`, `roar-vulkan` (custom mobile Vulkan 1.1+ compute shaders), `roar-hexagon` (zero-SDK FastRPC host), `roar-abi` (unified `libroar.so` + optional zero-dep `jni` feature), plus `engine/shaders/` and `engine/dsp/roar_dsp/`. | None (std only; NDK `glslc` for shaders, LLVM Hexagon for DSP skeletons) |
-| [`core/`](core/) | Public C ABI header ([`core/include/roar.h`](core/include/roar.h), ABI-1, 62 `roar_*` functions implementing the shared Draft 7 engine contract) and single catalog source [`core/models.json`](core/models.json). | — |
+| [`core/`](core/) | Public C ABI header ([`core/include/roar.h`](core/include/roar.h), C ABI v1, 62 `roar_*` functions implementing the shared engine contract) and single catalog source [`core/models.json`](core/models.json). | — |
 | [`android-core/`](android-core/) | Plain Android library (no Expo, no React): Kotlin `Roar` API, microphone, downloads, DSP asset extraction, NPU/GPU/CPU routing and fallback, and Gradle Rust/DSP build (`gradle/roar-native.gradle`). | `engine/`, `core/include/roar.h` |
 | [`android/`](android/) + `src/` | Expo module `RoarVoice` and the TypeScript SDK: a thin adapter over `Roar`. | `android-core/` |
 | [`bindings/`](bindings/) | Language connectors: Go, Rust, Dart/Flutter, and Blood. See [Language Connectors](#language-connectors). | C ABI (`core/include/roar.h`); the Flutter plugin also uses `android-core/` |
@@ -374,22 +374,20 @@ dependencies {
 }
 ```
 
-The AAR declares `<uses-native-library>` for `libcdsprpc.so` (`required="false"`), ships its R8/ProGuard keep rules, and bundles `LICENSE`, `NOTICE`, and `LICENSES.md` under `META-INF/roar/`. The host app declares `android.permission.INTERNET` for model downloads and requests `RECORD_AUDIO` before calling `start()`.
+The AAR declares `<uses-native-library>` for `libcdsprpc.so` (`required="false"`), ships its R8/ProGuard keep rules, and bundles `LICENSE`, `NOTICE`, and `LICENSES.md` under `META-INF/roar/`. The host app declares `android.permission.INTERNET` for model downloads and requests `RECORD_AUDIO` before calling `RoarRecorder.start()`.
+
+The Kotlin API splits model management (`RoarModelStore`), core engine inference (`Roar`), microphone recording (`RoarRecorder`), and caller-fed live streaming (`RoarLiveSession`):
 
 ```kotlin
-val roar = Roar(context)
-roar.listener = object : Roar.Listener {
-  override fun onLevel(level: Float, ms: Long) { /* draw the waveform */ }
-  override fun onModelChange(state: ModelState) { /* show the download */ }
-}
+val store = RoarModelStore(context) { state: ModelState -> /* show download progress */ }
 
 // Optional HTTPS mirror for a built-in model (pinned byte size and SHA-256 still enforced)
-roar.setModelMirror("nano", "https://models.example.com/roar/nano.gguf")
-roar.downloadModel("nano")
+store.setModelMirror("nano", "https://models.example.com/roar/nano.gguf")
+store.downloadModel("nano")
 
 // Or register a custom local or HTTPS-hosted Whisper / Cohere Transcribe 2 / Parakeet .gguf
 // (Java callers can use CustomModel.builder(id, family)...build()):
-roar.registerModel(
+store.registerModel(
   CustomModel(
     id = "my-whisper",
     family = "whisper",
@@ -398,59 +396,76 @@ roar.registerModel(
   )
 )
 
-roar.start("nano", hints = "Traefik, AgentScreen.tsx") // the app asks for RECORD_AUDIO first
-roar.stop(object : Roar.Callback {
-  override fun onResult(heard: Heard?) { /* heard?.text; null when cancelled */ }
-  override fun onError(error: RoarException) { /* error.code */ }
-})
+// Off the main thread: verify the model file and load Roar with RoarOptions.
+val modelFile = store.modelFile("nano") ?: error("model not downloaded")
+Roar.setLogger { level, message -> /* statuses and timings only; null restores logcat */ }
+Roar.verifyModel(modelFile)
+val canUseNpu = Roar.isSupported(context, Route.NPU)
 
-// Later, to remove a custom model (never deletes caller-owned path files):
-roar.unregisterModel("my-whisper")
-```
-
-Properties and methods on `Roar`: `npuSupported`, `vulkanSupported`, `gpuSupported` (the same as `vulkanSupported`), `models` (built-in catalog IDs), `registeredModels`, `registerModel(model)`, `unregisterModel(id)`, `setModelMirror(id, url?)`, `downloadModel(model, mobileData = false, url = null, sha256 = null)`, `modelState(model)`, `deleteModel(model)`, `load(model, callback)`, `unload(callback)`, `transcribe(model, samples, hints?, language?, callback)`, `transcribeFile(model, wavPath, hints?, callback)`, `start(model, hints?, live = false)`, `openLive(model, hints?, language?, listener)`, `stop(callback)`, `cancel()`, `close()`.
-
-### In-memory transcription, preload, and explicit unload
-
-Apps that record audio themselves (keeping speech off storage) can preload a model without `RECORD_AUDIO`, transcribe 16 kHz mono `FloatArray` PCM directly, inspect `route` / `fallbackReason` on `LoadResult` and `Heard`, and free model memory on an idle timer while keeping registrations and files:
-
-```kotlin
-val roar = Roar(context, lowGpuPriority = true)
-
-roar.load("nano", object : Roar.LoadCallback {
-  override fun onLoaded(result: LoadResult?) {
-    // result?.route ("NPU+Vulkan", "GPU+Vulkan", "CPU", ...), result?.loadMs, result?.warmUpMs, result?.fallbackReason
-  }
-  override fun onError(error: RoarException) { /* noModel, badModel, memory, load */ }
-})
-
-// samples is copied before transcribe() returns (caller may reuse/wipe immediately);
-// language = null detects language on every built-in model that has more than one (older Cohere v1 custom models use English when null).
-roar.transcribe("nano", samples, hints = "Traefik", language = null, object : Roar.Callback {
-  override fun onResult(heard: Heard?) { /* heard?.text, heard?.route, heard?.fallbackReason */ }
-  override fun onError(error: RoarException) { /* silent, noModel, failed, ... */ }
-})
-
-// Runs after queued work without interrupting anything (cancel() does not drop it); keeps files and registrations.
-roar.unload(object : Roar.UnloadCallback {
-  override fun onUnloaded(unloaded: Boolean) { /* true = freed; false = active/pending dictation or closed */ }
-})
-```
-
-### Live Text from your own audio
-
-For keyboards and other apps that own the microphone. It needs no `RECORD_AUDIO` from Roar, and it takes the same slot as `start()`, so one replaces the other. A `start()` recording ends at 60 s; `openLive` has no limit, and keeps its audio in memory until it ends (about 115 MB an hour).
-
-```kotlin
-val live = roar.openLive("nano", hints = "Traefik") { committed, partial ->
-  show(committed + partial) // on a background thread
+val roar = Roar.load(
+  context,
+  modelFile,
+  RoarOptions(
+    route = Route.AUTO,
+    threads = 0,
+    lowPriority = true,
+    npuWaitMs = 250,
+    skipRoutes = if (canUseNpu) emptySet() else setOf(Route.NPU),
+  ),
+)
+roar.hardwareListener = HardwareListener { event ->
+  // event.type (YIELDED, RESUMED, WAITING, FELL_BACK, RETURNED, NPU_DROPPED), event.route, event.reason, event.waitedMs, event.job
 }
-live.feed(samples) // 16 kHz mono ShortArray or FloatArray, any length; never waits for a transcription
-live.finish(object : Roar.Callback {
-  override fun onResult(heard: Heard?) { /* heard?.text is the last committed */ }
-  override fun onError(error: RoarException) { /* silent, muted, failed, ... */ }
-})
+
+// Transcribe 16 kHz mono FloatArray PCM off the main thread.
+// Inspect result.route, result.fellBack, result.fallbackReason, result.hardwareWaitMs, result.swapMs, result.totalMs, result.text.
+val result: TranscribeResult = roar.transcribe(
+  samples,
+  TranscribeOptions(hints = "Traefik, AgentScreen.tsx", language = null),
+) { committed, partial ->
+  show(committed + partial)
+  true // return false to stop cleanly (result.stopped == true)
+}
+
+// Yield/resume NPU & GPU cooperatively (e.g. while another task needs hardware).
+val yielded = roar.yieldHardware(timeoutMs = 1000)
+roar.resumeHardware()
+
+// Clean up when done (and unregister custom models; never deletes caller-owned path files).
+roar.close()
+store.unregisterModel("my-whisper")
+store.close()
 ```
+
+### Microphone recording (`RoarRecorder`)
+
+`RoarRecorder` runs `AudioRecord` on a dedicated urgent-audio thread and calls `Roar.transcribe` per piece so `yieldHardware()` pauses cleanly between pieces. The host app must hold `RECORD_AUDIO` before calling `start()`, or `start()` throws `RoarException` with `ErrorKind.PERMISSION`:
+
+```kotlin
+val recorder = RoarRecorder(context, roar) { level, ms -> /* draw waveform */ }
+recorder.start(hints = "Traefik, AgentScreen.tsx", live = true) { committed, partial ->
+  show(committed + partial)
+  true
+}
+val result: TranscribeResult = recorder.stop() // throws RoarException (check error.kind) on failure/silence/cancel
+recorder.close()
+```
+
+### Live Text from your own audio (`RoarLiveSession`)
+
+For keyboards and other apps that own the microphone. It needs no `RECORD_AUDIO` permission from Roar, buffers incoming audio while hardware is yielded, and takes 16 kHz mono `ShortArray` or `FloatArray` PCM of any length:
+
+```kotlin
+val live = RoarLiveSession(roar, hints = "Traefik") { committed, partial ->
+  show(committed + partial) // called on a background thread
+  true
+}
+live.feed(samples) // safe on an audio thread; never waits for inference
+val result: TranscribeResult = live.finish() // blocks; do not call on the main thread
+live.close()
+```
+
+Core errors throw `RoarException` with `kind: ErrorKind`, `retryable: Boolean`, and `detail: String`. Model-store errors throw `ModelStoreException` with `code: String`. Key `Roar` members: `load`, `verifyModel`, `isSupported`, `setLogger`, `transcribe`, `model`, `route`, `cancel(job = CURRENT_JOB)`, `yieldHardware(timeoutMs = 1000)`, `resumeHardware()`, `isHardwareYielded`, `hardwareListener`, and `close()`.
 
 ---
 
@@ -648,7 +663,7 @@ const text = await recorder.stop();
 off();
 ```
 
-`ModelId` remains the closed union of the six catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b" | "parakeetUltra" | "parakeet110m"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` and `"parakeet"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` returns the same, because Vulkan is the only GPU backend.
+`ModelId` remains the closed union of the six catalog IDs (`"whisper" | "whisperSmall" | "nano" | "cohere2b" | "parakeetUltra" | "parakeet110m"`), while `CustomModelId` and `AnyModelId` allow registered custom IDs across `createRecorder`, `useRoarDictation`, `downloadModel`, `modelState`, `deleteModel`, `dictationLine`, and `defaultPostProcess` (which also runs `fixSpelling` for custom `"cohere"` and `"parakeet"` models). `vulkanSupported()` reports whether Vulkan acceleration is used on this phone (Vulkan 1.2+, or a supported Arm Mali with 1.1+); `gpuSupported()` returns the same, because Vulkan is the only GPU backend. `RoarVoice.load(model, options)` accepts `LoadOptions` including `skipRoutes` (to skip concrete routes under `route: "AUTO"`), and `Heard` / `TranscribeFileResult` include `swapMs` (time spent reloading/swapping routes during fallback).
 
 ### Subpath Exports
 
@@ -694,7 +709,7 @@ The connectors have their own test suites, which need a host build of `libroar`.
 
 ## Releasing (Maintainers)
 
-1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The connector READMEs and `site/index.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
+1. Update `"version"` in `package.json` (`android-core/build.gradle` and `android/build.gradle` read it automatically; `-ProarVersion` overrides it for tagged builds), then in the `bindings/` manifests that `npm run test:policy` lists. The root `README.md`, connector READMEs, and `site/setup.html` name the tag in their install lines, so update those too. A Go release also needs the tag `bindings/go/v<version>` on the same commit; `go get …/bindings/go@v<version>` fails without it.
 2. Run the **release** workflow (`.github/workflows/release.yml`) once manually via `workflow_dispatch` from `main` to populate the cached LLVM Hexagon toolchain on the default branch.
 3. Push a semver tag (for example `git tag v0.1.3 && git push origin v0.1.3`). The workflow runs `npm run check`, builds and verifies the AAR (`scripts/build-aar.sh`, `scripts/verify-aar.sh`), packages all release archives (`scripts/package-release.sh`), runs end-to-end consumer smoke builds (`scripts/consumer-smoke.sh`), and attaches `roar-android-<ver>.aar`, `roar-android-<ver>-maven.zip`, `roar-native-android-<ver>.tar.gz`, `roar-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release.
 

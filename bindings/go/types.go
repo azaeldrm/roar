@@ -15,7 +15,7 @@ func NextJob() int64 {
 	return int64(C.roar_next_job())
 }
 
-// Route selects the compute route for an engine (Draft 7 shared engine contract).
+// Route selects the compute route for an engine (shared engine contract).
 type Route int32
 
 const (

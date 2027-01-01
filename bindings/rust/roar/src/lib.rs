@@ -1,4 +1,4 @@
-//! Safe Rust bindings for the Roar on-device speech-to-text engine (Draft 7 contract, ABI-1).
+//! Safe Rust bindings for the Roar on-device speech-to-text engine (shared contract, ABI-1).
 //!
 //! # High-level API
 //!

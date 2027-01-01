@@ -39,7 +39,7 @@ void main() {
     );
   });
 
-  group('MethodChannelRoarAndroidPlatform encoding & decoding (Draft 7)', () {
+  group('MethodChannelRoarAndroidPlatform encoding & decoding', () {
     test('encodes every RoarAndroid method and decodes typed results', () async {
       RoarFlutter.isAndroidOverride = true;
       final calls = <MethodCall>[];
@@ -156,7 +156,7 @@ void main() {
       const android = RoarAndroid();
       expect(android.isAvailable, isTrue);
 
-      // Core Draft 7 contract.
+      // Core engine contract.
       expect(await android.isSupported(Route.npu), isTrue);
       expect(await android.isSupported(Route.gpu), isFalse);
       await android.verifyModel('/tmp/model.gguf');
@@ -420,7 +420,7 @@ void main() {
       },
     );
 
-    test('maps every Draft 7 ErrorKind and ModelStoreErrorCode with retryable', () {
+    test('maps every ErrorKind and ModelStoreErrorCode with retryable', () {
       for (final kind in ErrorKind.values) {
         final mapped = RoarVoiceError.fromError(
           PlatformException(

@@ -6,11 +6,10 @@ import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
-import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * Thin Expo Modules adapter over the Draft 7 [Roar] core API plus [RoarModelStore], [RoarRecorder], and [RoarWav].
+ * Thin Expo Modules adapter over the [Roar] core API plus [RoarModelStore], [RoarRecorder], and [RoarWav].
  * All blocking engine, model-loading, recording-drain, and hardware-yield calls execute off the Android main thread.
  */
 class RoarVoiceModule : Module() {
@@ -40,7 +39,7 @@ class RoarVoiceModule : Module() {
     return synchronized(stateLock) {
       if (destroyed) throw CodedException(ErrorKind.CANCELLED.camelCase, "Module is destroyed", null)
       storeInstance ?: RoarModelStore(ctx) { state ->
-        runCatching { sendEvent("onDownload", state.toMap()) }
+        runCatching { sendEvent("onDownload", state.toWireMap()) }
       }.also { storeInstance = it }
     }
   }
@@ -58,111 +57,17 @@ class RoarVoiceModule : Module() {
     throw t.toCoded()
   }
 
-  private fun parseRoute(raw: String): Route = when (raw.trim().uppercase(Locale.ROOT)) {
-    "AUTO" -> Route.AUTO
-    "NPU" -> Route.NPU
-    "GPU" -> Route.GPU
-    "CPU" -> Route.CPU
-    else -> throw RoarException.of(ErrorKind.INVALID_USE, "Unknown route: $raw")
-  }
-
-  private fun parseLoadOptions(map: Map<String, Any?>?): RoarOptions {
-    if (map == null) return RoarOptions()
-    val route = when (val v = map["route"]) {
-      null -> Route.AUTO
-      is String -> parseRoute(v)
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.route must be a string")
-    }
-    val threads = when (val v = map["threads"]) {
-      null -> 0
-      is Number -> v.toInt()
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.threads must be a number")
-    }
-    val lowPriority = when (val v = map["lowPriority"]) {
-      null -> true
-      is Boolean -> v
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.lowPriority must be a boolean")
-    }
-    val npuWaitMs = when (val v = map["npuWaitMs"]) {
-      null -> 250
-      is Number -> v.toInt()
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.npuWaitMs must be a number")
-    }
-    val strict = when (val v = map["strict"]) {
-      null -> null
-      is Boolean -> v
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.strict must be a boolean")
-    }
-    val skipRoutes = when (val v = map["skipRoutes"]) {
-      null -> emptySet()
-      is List<*> -> v.mapTo(linkedSetOf()) { item ->
-        if (item is String) parseRoute(item)
-        else throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes entries must be strings")
-      }
-      else -> throw RoarException.of(ErrorKind.INVALID_USE, "options.skipRoutes must be a list of route names")
-    }
-    return RoarOptions(
-      route = route,
-      threads = threads,
-      lowPriority = lowPriority,
-      npuWaitMs = npuWaitMs,
-      strict = strict,
-      skipRoutes = skipRoutes,
-    )
-  }
-
-  private fun HardwareEventType.wireName(): String = when (this) {
-    HardwareEventType.YIELDED -> "yielded"
-    HardwareEventType.RESUMED -> "resumed"
-    HardwareEventType.WAITING -> "waiting"
-    HardwareEventType.FELL_BACK -> "fellBack"
-    HardwareEventType.RETURNED -> "returned"
-    HardwareEventType.NPU_DROPPED -> "npuDropped"
-  }
-
-  private fun HardwareReason.wireName(): String = when (this) {
-    HardwareReason.NPU_BUSY -> "npuBusy"
-    HardwareReason.NPU_FAILED -> "npuFailed"
-    HardwareReason.NOT_SUPPORTED -> "notSupported"
-    HardwareReason.APP_REQUEST -> "appRequest"
-  }
-
   private fun Route.processorName(): String = when (this) {
     Route.NPU -> "NPU"
     Route.GPU -> "GPU"
     Route.CPU, Route.AUTO -> "CPU"
   }
 
-  private fun ModelState.toMap(): Map<String, Any?> = mapOf(
-    "model" to model,
-    "status" to status,
-    "percent" to percent,
-    "problem" to problem,
-    "bytes" to bytes,
-    "size" to size,
-  )
-
-  private fun ModelInfo.toMap(): Map<String, Any?> = mapOf(
-    "id" to id,
-    "name" to name,
-    "family" to family,
-    "license" to license,
-    "memoryBytes" to memoryBytes,
-    "fileName" to fileName,
-    "size" to size,
-    "sha256" to sha256,
-    "url" to url,
-    "gpu" to gpu,
-    "hints" to hints,
-    "strict" to strict,
-    "npu" to npu,
-  )
-
   private fun TranscribeResult.toHeardMap(modelId: String, waitMs: Long): Map<String, Any?> = mapOf(
     "job" to job,
     "route" to route.name,
     "fellBack" to fellBack,
-    "fallbackReason" to fallbackReason?.wireName(),
+    "fallbackReason" to fallbackReason?.wireName,
     "hardwareWaitMs" to hardwareWaitMs,
     "firstOutputMs" to firstOutputMs,
     "totalMs" to totalMs,
@@ -182,7 +87,7 @@ class RoarVoiceModule : Module() {
     "job" to job,
     "route" to route.name,
     "fellBack" to fellBack,
-    "fallbackReason" to fallbackReason?.wireName(),
+    "fallbackReason" to fallbackReason?.wireName,
     "hardwareWaitMs" to hardwareWaitMs,
     "firstOutputMs" to firstOutputMs,
     "totalMs" to totalMs,
@@ -194,14 +99,6 @@ class RoarVoiceModule : Module() {
     "swapMs" to swapMs,
     "ms" to totalMs.toLong(),
     "loadMs" to loadMs,
-  )
-
-  private fun HardwareEvent.toMap(): Map<String, Any?> = mapOf(
-    "type" to type.wireName(),
-    "route" to route.name,
-    "reason" to reason?.wireName(),
-    "waitedMs" to waitedMs,
-    "job" to job,
   )
 
   private fun runOnJob(promise: Promise, block: () -> Any?) {
@@ -261,7 +158,7 @@ class RoarVoiceModule : Module() {
     val loaded = Roar.load(ctx, modelFile, effectiveOptions)
     val loadMs = (System.nanoTime() - startNs) / 1_000_000L
     loaded.hardwareListener = HardwareListener { event ->
-      runCatching { sendEvent("onHardwareEvent", event.toMap()) }
+      runCatching { sendEvent("onHardwareEvent", event.toWireMap()) }
     }
     val keep = synchronized(stateLock) {
       if (destroyed) {
@@ -311,7 +208,7 @@ class RoarVoiceModule : Module() {
         synchronized(stateLock) {
           if (storeInstance == null) {
             storeInstance = RoarModelStore(ctx) { state ->
-              runCatching { sendEvent("onDownload", state.toMap()) }
+              runCatching { sendEvent("onDownload", state.toWireMap()) }
             }
           }
         }
@@ -355,15 +252,15 @@ class RoarVoiceModule : Module() {
     Function("isSupported") { route: String ->
       mapped {
         val ctx = requireContext()
-        Roar.isSupported(ctx, parseRoute(route))
+        Roar.isSupported(ctx, Route.fromWireName(route))
       }
     }
 
     AsyncFunction("load") { model: String, options: Map<String, Any?>?, promise: Promise ->
       runOnJob(promise) {
-        val parsed = parseLoadOptions(options)
+        val parsed = RoarOptions.fromMap(options)
         val (roar, _) = loadOrReuse(model, parsed)
-        roar.model.toMap()
+        roar.model.toWireMap()
       }
     }
 
@@ -401,7 +298,7 @@ class RoarVoiceModule : Module() {
     }
 
     Function("registerModel") { model: Map<String, Any?> ->
-      mapped { store().registerModel(ModelValidation.fromMap(model)).toMap() }
+      mapped { store().registerModel(CustomModel.fromMap(model)).toWireMap() }
     }
 
     AsyncFunction("unregisterModel") { id: String, promise: Promise ->
@@ -418,7 +315,7 @@ class RoarVoiceModule : Module() {
     }
 
     Function("modelState") { model: String ->
-      mapped { store().modelState(model).toMap() }
+      mapped { store().modelState(model).toWireMap() }
     }
 
     Function("downloadModel") { model: String, mobileData: Boolean?, url: String?, sha256: String? ->

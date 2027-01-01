@@ -53,6 +53,7 @@ internal class RecorderRunner(
   private val maxZeroReads: Int = 200,
   private val live: LiveSession? = null,
   private val onReady: () -> Unit = {},
+  private val liveFeed: ((ByteBuffer, Int, Int) -> LiveSession.Fed?)? = live?.let { s -> { pcm, off, cnt -> s.feed(pcm, off, cnt) } },
 ) {
   @Volatile private var finishing = false
   @Volatile private var cancelled = false
@@ -137,7 +138,7 @@ internal class RecorderRunner(
       val pcm = allocatePcm(capBytes)
       var byteOffset = 0
       var consecutiveZeroReads = 0
-      if (live != null) {
+      if (liveFeed != null) {
         try {
           while (!finishing && !cancelled && byteOffset < capBytes) {
             val toRead = minOf(blockBytes, capBytes - byteOffset)
@@ -155,7 +156,7 @@ internal class RecorderRunner(
             consecutiveZeroReads = 0
             val sampleOffset = byteOffset / 2
             byteOffset += samplesRead * 2
-            val fed = live.feed(pcm, sampleOffset, samplesRead) ?: break
+            val fed = liveFeed.invoke(pcm, sampleOffset, samplesRead) ?: break
             if (fed.muted) return Take.Muted
             if (fed.ready && !cancelled) onReady()
             onLevel(fed.level, (byteOffset / 2).toLong() * 1000L / RATE)

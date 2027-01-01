@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the pinned upstream LLVM (Hexagon target only) toolchain needed to compile
-# Roar's zero-SDK Hexagon DSP library (libggml-htp-v75.so).
+# Roar's zero-SDK Hexagon DSP library (libroar_dsp_skel_v{73,75,79}.so).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

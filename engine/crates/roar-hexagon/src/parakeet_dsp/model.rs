@@ -1,6 +1,5 @@
 //! `ParakeetDspModel`: Hexagon DSP FastConformer encoder + pure-Rust CPU LSTM/TDT decoder.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,7 +7,7 @@ use roar_core::audio::{drop_padding_frame, read_mel_config, Mel, MelFrontend, Me
 use roar_core::gguf::GgufFile;
 use roar_core::text::{build_for_vocabulary, PhraseBoost, Tokenizer};
 use roar_core::{
-    BackendKind, DetailCode, LeaseStats, ModelCapabilities, RoarError, RoarResult, RunOptions,
+    BackendKind, DetailCode, ModelCapabilities, RoarError, RoarResult, RunOptions,
     SpeechModel, Timings, TranscribeOutput,
 };
 use roar_cpu::parakeet::decoder::decode_tdt_greedy;
@@ -19,7 +18,7 @@ use roar_cpu::parakeet::weights::{read_hparams, HParams, ParakeetWeights};
 use roar_cpu::pool::CpuPool;
 
 use crate::fastrpc::{
-    read_hmx_flags_env, read_udma_mode_env, AcquireOpts, DspLeaseGuard, DspResourceLease,
+    read_hmx_flags_env, read_udma_mode_env, DspLeaseGuard, DspResourceLease,
     DspSlab, DspTransport,
 };
 use crate::wire::{RoarDspInitIn, RoarParakeetModelDesc};
@@ -278,35 +277,7 @@ impl ParakeetDspModel {
         Self::ensure_session_capacity_raw(transport.as_ref(), hp, desc, session_slab, n_frames)?;
 
         if lease_guard.is_none() {
-            let yield_flag: Option<&AtomicBool> = opts.yield_requested;
-            let mut acq_opts = AcquireOpts {
-                npu_wait_ms: opts.npu_wait_ms,
-                cancel: opts.cancel,
-                yield_requested: yield_flag,
-                on_waiting: opts.on_npu_waiting.as_deref_mut(),
-                per_job_rule8_handled: opts.per_job_rule8_handled,
-            };
-            match lease.acquire_guard_with_opts(transport, &mut acq_opts) {
-                Ok((guard, meta)) => {
-                    if let Some(stats) = opts.lease_stats.as_deref_mut() {
-                        stats.hardware_wait_ms += meta.hardware_wait_ms;
-                        stats.npu_dropped |= meta.npu_dropped;
-                        stats.saw_contention |= meta.saw_contention;
-                    }
-                    *lease_guard = Some(guard);
-                }
-                Err((err, meta)) => {
-                    if let Some(stats) = opts.lease_stats.as_deref_mut() {
-                        let s: &mut LeaseStats = stats;
-                        s.hardware_wait_ms += meta.hardware_wait_ms;
-                        s.npu_dropped |= meta.npu_dropped;
-                        s.saw_contention |= meta.saw_contention;
-                        s.all_tries_free_full_wait =
-                            meta.all_tries_free_full_wait && !s.saw_contention;
-                    }
-                    return Err(err);
-                }
-            }
+            *lease_guard = Some(lease.acquire_for_run(transport, opts)?);
         }
 
         let (enc_res, enc_ms) = run_parakeet_dsp_encode(

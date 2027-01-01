@@ -68,11 +68,11 @@ Future<void> transcribeWavToFile(
 
 | Call | Parameters & defaults |
 |---|---|
-| `transcribeFile(wavPath, ...)` | `modelPath: String?`, `storedModel: StoredModel?` (pass one of the two), `library: RoarLibrary?`, `model: RoarModelInfo?`, `modelId: String?`, `backend: Route = Route.auto`, `threads: int = 4`, `decoderBackend: Route = Route.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false`, `strict: bool?` (defaults from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (defaults from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `cancelToken: RoarCancelToken?` |
-| `RoarEngine.openModel(model, ...)` | `library: RoarLibrary?`, `backend: Route = Route.auto`, `threads: int = 4`, `decoderBackend: Route = Route.auto`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `lowPriority: bool = false` |
-| `engine.transcribeFile(wavPath, ...)` | `storedModel: StoredModel?`, `model: RoarModelInfo?`, `modelId: String?`, `strict: bool?`, `acceptsHints: bool?`, `hints: String?`, `language: String?`, `cancelToken: RoarCancelToken?` |
+| `transcribeFile(wavPath, ...)` | `modelPath: String?`, `storedModel: StoredModel?` (pass one of the two), `library: RoarLibrary?`, `model: RoarModelInfo?`, `modelId: String?`, `route: Route = Route.auto`, `threads: int = 0`, `lowPriority: bool = true`, `npuWaitMs: int = 250`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `disableVulkan: bool = false`, `strict: bool?` (defaults from `model` / `modelId` / `storedModel`, else `false`), `acceptsHints: bool?` (defaults from `model` / `modelId` / `storedModel`, else `true`), `hints: String?`, `language: String?`, `job: int?`, `cancelToken: RoarCancelToken?` |
+| `RoarEngine.openModel(model, ...)` | `library: RoarLibrary?`, `route: Route = Route.auto`, `threads: int = 0`, `lowPriority: bool = true`, `npuWaitMs: int = 250`, `dspLibDir: String?`, `pipelineCacheDir: String?`, `disableVulkan: bool = false`, `skipRoutes: Set<Route> = const <Route>{}` |
+| `engine.transcribeFile(wavPath, ...)` | `storedModel: StoredModel?`, `model: RoarModelInfo?`, `modelId: String?`, `strict: bool?`, `acceptsHints: bool?`, `hints: String?`, `language: String?`, `job: int?`, `cancelToken: RoarCancelToken?` |
 
-**`Transcript` fields:** `text: String`, `language: String?` (detected language, or the explicit `language` you passed when the model used it, else `null`), `detail: String?`, `timings: RoarTimings` (`melMs`, `encodeMs`, `decodeMs`, `totalMs`).
+**`TranscribeResult` fields:** `job: int`, `route: Route`, `fellBack: bool`, `fallbackReason: HardwareReason?`, `hardwareWaitMs: double`, `firstOutputMs: double`, `totalMs: double`, `stopped: bool`, `text: String`, `language: String?` (detected language, or the explicit `language` you passed when the model used it, else `null`), `routeDetail: String`, `audioMs: int`, `melMs: double`, `encodeMs: double`, `decodeMs: double`, `swapMs: double`, and `timings: RoarTimings` (`melMs`, `encodeMs`, `decodeMs`, `totalMs`).
 
 ## Streaming dictation
 
@@ -235,13 +235,13 @@ Every low-level C ABI primitive remains exported from `package:roar_dart/roar_da
 
 ### ABI version and catalog
 
-`RoarLibrary.open` checks `roar_abi_version() == 2` and throws `UnsupportedError` on a mismatch.
+`RoarLibrary.open` checks `roar_abi_version() == 1` and throws `UnsupportedError` on a mismatch.
 
 | Field on `RoarModelInfo` | Meaning |
 |---|---|
-| `id`, `name`, `fileName` | Catalog ID (`whisper`, `whisperSmall`, `nano`, `cohere2b`, `parakeetUltra`, `parakeet110m`), display name, installed GGUF filename |
+| `id`, `name`, `family`, `license`, `memoryBytes`, `fileName` | Catalog ID (`whisper`, `whisperSmall`, `nano`, `cohere2b`, `parakeetUltra`, `parakeet110m`), display name, family, SPDX license, RAM estimate, installed GGUF filename |
 | `size`, `sha256`, `url` | Pinned byte size, 64-char SHA-256 hex digest, download URL |
-| `gpu`, `npu`, `npuDecoder`, `gpuBackend` | Hardware capability and preferred backend flags |
+| `gpu`, `npu` | Hardware capability flags |
 | `hints`, `strict` | Whether the model accepts hints and whether it needs strict speech detection |
 
 ```dart
@@ -258,9 +258,9 @@ List<String> listCatalogIds() {
 
 ### Engine options and backends
 
-`Route` values: `cpu`, `gpu`, `hexagon`, `npu`, `gpu`, `cpu`, `vulkan`, `auto`.
+`Route` values: `auto`, `npu`, `gpu`, `cpu`.
 
-- `threads`: `1` to `8`. Passing `0` is silently raised to `1` by the C core.
+- `threads`: `0` lets the engine pick automatically (or pass an explicit count).
 
 ```dart
 import 'package:roar_dart/roar_dart.dart';
@@ -276,12 +276,12 @@ Future<RoarEngine> loadCustomEngine(String modelPath) {
 }
 ```
 
-### Run options, `Transcript`, and `RoarTimings`
+### Run options, `TranscribeResult`, and `RoarTimings`
 
 - `hints`: `", "`-separated terms with the most important last (use `buildHints`).
 - `language`: optional short code (e.g. `'en'`). `null` auto-detects.
-- **Language:** `Transcript.language` contains the language detected by the model, or the language you passed when the model used it, and is `null` when neither.
-- `Transcript.timings` holds `melMs`, `encodeMs`, `decodeMs`, and `totalMs`.
+- **Language:** `TranscribeResult.language` contains the language detected by the model, or the language you passed when the model used it, and is `null` when neither.
+- `TranscribeResult.timings` holds `melMs`, `encodeMs`, `decodeMs`, and `totalMs` (and `swapMs` is on `TranscribeResult`).
 
 ```dart
 import 'dart:typed_data';
@@ -425,7 +425,7 @@ Float32List roundTripWav(RoarLibrary lib, Float32List samples) {
 
 ### Cancellation (`RoarCancelToken`)
 
-Create a `RoarCancelToken`, pass it to `transcribe`, `transcribe`, `transcribeFile`, or `ModelStore.ensure`, and call `token.cancel()`.
+Create a `RoarCancelToken`, pass it to `transcribe`, `transcribeFile`, `ModelStore.ensure`, or `ModelStore.ensureModel`, and call `token.cancel()`.
 
 ```dart
 import 'dart:async';
@@ -514,7 +514,7 @@ Native cancellation is polled between encoder and decoder steps (not inside the 
 
 ### Privacy
 
-`Transcript.toString()` and `DictationResult.toString()` omit `text`. Never log or print spoken words to stdout/stderr by default; write them to a caller-chosen file or pass them directly to your app.
+`TranscribeResult.toString()` and `DictationResult.toString()` omit `text`. Never log or print spoken words to stdout/stderr by default; write them to a caller-chosen file or pass them directly to your app.
 
 ## License
 

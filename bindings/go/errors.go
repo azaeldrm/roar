@@ -31,7 +31,7 @@ const (
 	MaxPieceSamples = C.ROAR_MAX_PIECE_SAMPLES
 )
 
-// ErrorKind mirrors C roar_status values (Draft 7 shared engine contract, Section 3).
+// ErrorKind mirrors C roar_status values (shared engine contract).
 type ErrorKind int32
 
 const (
@@ -244,7 +244,7 @@ func statusError(op string, st C.roar_status, detail string) error {
 }
 
 // callWithLastError runs fn and, on failure, reads roar_last_error() on the EXACT
-// same locked OS thread as required by Draft 7 Section 5.
+// same locked OS thread as required by the C ABI contract.
 func callWithLastError(op string, fn func() C.roar_status) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

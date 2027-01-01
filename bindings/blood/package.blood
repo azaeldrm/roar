@@ -1,4 +1,4 @@
-/// `roar`: Blood bindings for Roar's C ABI (ABI 1, Draft 7 engine contract, on-device speech-to-text).
+/// `roar`: Blood bindings for Roar's C ABI (ABI 1, shared engine contract, on-device speech-to-text).
 Package {
     name: "roar"
     version: "0.1.3"

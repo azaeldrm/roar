@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::path::Path;
 
-/// Classification of an error returned by Roar (Draft 7 shared engine contract, Section 3).
+/// Classification of an error returned by Roar (shared engine contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
     /// Wrong argument, wrong thread, or handle already closed (`ROAR_ERR_INVALID_USE = 1`).

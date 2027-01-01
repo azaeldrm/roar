@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Public C ABI status codes (matches Draft 6 Sections 3 & 5a literally).
+/// Public C ABI status codes (matches shared engine contract / C ABI v1).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoarStatus {
@@ -20,21 +20,30 @@ pub enum RoarStatus {
 }
 
 impl RoarStatus {
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_cstr(self) -> &'static [u8] {
         match self {
-            Self::Ok => "OK",
-            Self::InvalidUse => "INVALID_USE",
-            Self::OutOfMemory => "OUT_OF_MEMORY",
-            Self::ModelInvalid => "MODEL_INVALID",
-            Self::HardwareFailed => "HARDWARE_FAILED",
-            Self::NpuBusy => "NPU_BUSY",
-            Self::EngineBusy => "ENGINE_BUSY",
-            Self::Cancelled => "CANCELLED",
-            Self::Timeout => "TIMEOUT",
-            Self::Input => "INPUT",
-            Self::InputTooLong => "INPUT_TOO_LONG",
-            Self::Permission => "PERMISSION",
-            Self::Internal => "INTERNAL",
+            Self::Ok => b"OK\0",
+            Self::InvalidUse => b"INVALID_USE\0",
+            Self::OutOfMemory => b"OUT_OF_MEMORY\0",
+            Self::ModelInvalid => b"MODEL_INVALID\0",
+            Self::HardwareFailed => b"HARDWARE_FAILED\0",
+            Self::NpuBusy => b"NPU_BUSY\0",
+            Self::EngineBusy => b"ENGINE_BUSY\0",
+            Self::Cancelled => b"CANCELLED\0",
+            Self::Timeout => b"TIMEOUT\0",
+            Self::Input => b"INPUT\0",
+            Self::InputTooLong => b"INPUT_TOO_LONG\0",
+            Self::Permission => b"PERMISSION\0",
+            Self::Internal => b"INTERNAL\0",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        let bytes = self.as_cstr();
+        let slice = bytes.split_at(bytes.len() - 1).0;
+        match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(_) => "INTERNAL",
         }
     }
 
@@ -146,10 +155,6 @@ impl DetailCode {
             Self::Internal | Self::UnsupportedLanguage => RoarStatus::Internal,
         }
     }
-
-    pub const fn is_file_error(self) -> bool {
-        matches!(self, Self::FileNotFound | Self::BadFile | Self::UnsupportedModel)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -243,10 +248,6 @@ impl RoarError {
         Self::hardware_failed(msg)
     }
 
-    pub fn backend_busy(msg: impl Into<String>) -> Self {
-        Self::npu_busy(msg)
-    }
-
     pub fn failed(msg: impl Into<String>) -> Self {
         Self::internal(msg)
     }
@@ -267,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roar_status_draft6_numbers_names_and_retryability() {
+    fn roar_status_numbers_names_and_retryability() {
         let cases = [
             (RoarStatus::Ok, 0, "OK", false),
             (RoarStatus::InvalidUse, 1, "INVALID_USE", false),
@@ -294,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_code_maps_to_draft6_status() {
+    fn detail_code_maps_to_status() {
         assert_eq!(DetailCode::Ok.to_status(), RoarStatus::Ok);
         assert_eq!(DetailCode::OutputTruncated.to_status(), RoarStatus::Ok);
         assert_eq!(DetailCode::OutputRepetition.to_status(), RoarStatus::Ok);
