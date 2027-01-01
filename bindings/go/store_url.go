@@ -39,7 +39,7 @@ func parseSafeHTTPSURL(op, raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || !isSafeHTTPSURL(u) {
 		return nil, &Error{
-			Kind: ErrorInvalidUse,
+			Kind:   ErrorInvalidUse,
 			Op:     op,
 			Detail: "URL must use HTTPS on the default port without credentials",
 		}

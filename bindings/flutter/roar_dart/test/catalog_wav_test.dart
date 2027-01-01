@@ -26,7 +26,7 @@ void main() {
       expect(lib.statusName(ErrorKind.inputTooLong.code), equals('INPUT_TOO_LONG'));
       expect(lib.statusName(ErrorKind.permission.code), equals('PERMISSION'));
       expect(lib.statusName(ErrorKind.internal.code), equals('INTERNAL'));
-      expect(lib.statusName(999), equals('unknown'));
+      expect(lib.statusName(999), equals('UNKNOWN'));
     });
   });
 

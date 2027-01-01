@@ -56,7 +56,7 @@ final class _FakeCall {
 
 final class _FakeTranscriber implements DictationTranscriber {
   _FakeTranscriber({
-    this.backend = Route.gpu,
+    this.route = Route.gpu,
     this.delay = Duration.zero,
     this.handler,
   });
@@ -64,7 +64,7 @@ final class _FakeTranscriber implements DictationTranscriber {
   @override
   final Route route;
   final Duration delay;
-  final Future<Transcript> Function(
+  final Future<TranscribeResult> Function(
     int callIndex,
     _FakeCall call,
     RoarCancelToken? token,
@@ -74,7 +74,7 @@ final class _FakeTranscriber implements DictationTranscriber {
   final List<_FakeCall> calls = [];
   int cancelledCalls = 0;
 
-  Future<Transcript> _run(_FakeCall call, RoarCancelToken? token) async {
+  Future<TranscribeResult> _run(_FakeCall call, RoarCancelToken? token) async {
     final idx = calls.length;
     calls.add(call);
     if (token != null && token.isCancelled) {
@@ -115,16 +115,22 @@ final class _FakeTranscriber implements DictationTranscriber {
     // Simulate a model that reports detected language when auto-detecting and
     // returns the passed language (or null if the model doesn't report it).
     final reportedLang = call.language ?? 'en';
-    return Transcript(
+    return TranscribeResult(
+      job: idx,
+      route: route,
+      fellBack: false,
+      fallbackReason: null,
+      hardwareWaitMs: 0.0,
+      firstOutputMs: 0.0,
+      totalMs: 17.0,
+      stopped: false,
       text: 'piece$idx words here',
       language: reportedLang,
-      detail: 'ok',
-      timings: const RoarTimings(
-        melMs: 2.0,
-        encodeMs: 10.0,
-        decodeMs: 5.0,
-        totalMs: 17.0,
-      ),
+      routeDetail: 'ok',
+      audioMs: 1000,
+      melMs: 2.0,
+      encodeMs: 10.0,
+      decodeMs: 5.0,
     );
   }
 
@@ -133,11 +139,12 @@ final class _FakeTranscriber implements DictationTranscriber {
     Float32List samples, {
     String? hints,
     String? language,
+    bool? strict,
     RoarCancelToken? cancelToken,
   }) => _run(
     _FakeCall(
       isLong: false,
-      strict: false,
+      strict: strict ?? false,
       sampleCount: samples.length,
       hints: hints,
       language: language,
@@ -300,16 +307,22 @@ void main() {
       'empty or whitespace final text throws RoarSilentException in single and streamed modes',
       () async {
         final emptyFake = _FakeTranscriber(
-          handler: (_, _, _) async => const Transcript(
+          handler: (_, _, _) async => const TranscribeResult(
+            job: 0,
+            route: Route.gpu,
+            fellBack: false,
+            fallbackReason: null,
+            hardwareWaitMs: 0.0,
+            firstOutputMs: 0.0,
+            totalMs: 4.0,
+            stopped: false,
             text: '   \n\t  ',
             language: 'en',
-            detail: 'ok',
-            timings: RoarTimings(
-              melMs: 1.0,
-              encodeMs: 2.0,
-              decodeMs: 1.0,
-              totalMs: 4.0,
-            ),
+            routeDetail: 'ok',
+            audioMs: 1000,
+            melMs: 1.0,
+            encodeMs: 2.0,
+            decodeMs: 1.0,
           ),
         );
 
@@ -327,16 +340,22 @@ void main() {
 
         // Streamed mode (multiple cuts + tail, all return empty/whitespace).
         final streamedFake = _FakeTranscriber(
-          handler: (_, _, _) async => const Transcript(
+          handler: (_, _, _) async => const TranscribeResult(
+            job: 0,
+            route: Route.gpu,
+            fellBack: false,
+            fallbackReason: null,
+            hardwareWaitMs: 0.0,
+            firstOutputMs: 0.0,
+            totalMs: 4.0,
+            stopped: false,
             text: '',
             language: 'en',
-            detail: 'ok',
-            timings: RoarTimings(
-              melMs: 1.0,
-              encodeMs: 2.0,
-              decodeMs: 1.0,
-              totalMs: 4.0,
-            ),
+            routeDetail: 'ok',
+            audioMs: 1000,
+            melMs: 1.0,
+            encodeMs: 2.0,
+            decodeMs: 1.0,
           ),
         );
         final streamedSession = DictationSession.withTranscriber(
@@ -416,16 +435,22 @@ void main() {
               'brown fox jumps over',
               'the lazy dog',
             ];
-            return Transcript(
+            return TranscribeResult(
+              job: idx,
+              route: Route.gpu,
+              fellBack: false,
+              fallbackReason: null,
+              hardwareWaitMs: 0.0,
+              firstOutputMs: 0.0,
+              totalMs: 9.0,
+              stopped: false,
               text: texts[idx % texts.length],
               language: idx == 0 ? 'fr' : null,
-              detail: 'ok',
-              timings: const RoarTimings(
-                melMs: 1.0,
-                encodeMs: 5.0,
-                decodeMs: 3.0,
-                totalMs: 9.0,
-              ),
+              routeDetail: 'ok',
+              audioMs: 1000,
+              melMs: 1.0,
+              encodeMs: 5.0,
+              decodeMs: 3.0,
             );
           },
         );
@@ -491,16 +516,22 @@ void main() {
             if (idx == 0) {
               throw RoarException(ErrorKind.internal, 'boom on piece 0');
             }
-            return const Transcript(
+            return const TranscribeResult(
+              job: 0,
+              route: Route.gpu,
+              fellBack: false,
+              fallbackReason: null,
+              hardwareWaitMs: 0.0,
+              firstOutputMs: 0.0,
+              totalMs: 3.0,
+              stopped: false,
               text: 'should never run',
               language: 'en',
-              detail: 'ok',
-              timings: RoarTimings(
-                melMs: 1,
-                encodeMs: 1,
-                decodeMs: 1,
-                totalMs: 3,
-              ),
+              routeDetail: 'ok',
+              audioMs: 1000,
+              melMs: 1.0,
+              encodeMs: 1.0,
+              decodeMs: 1.0,
             );
           },
         );
@@ -671,7 +702,7 @@ void main() {
       expect(fake.calls.single.sampleCount, greaterThan(roarMaxPieceSamples));
     });
 
-    test('CPU backend defaults minMs to 30000 vs non-CPU 12000', () async {
+    test('CPU route defaults minMs to 30000 vs non-CPU 12000', () async {
       // 16 s speech + 1 s silence + 2 s speech:
       // - With non-CPU (minMs=12000): cuts at pause -> 2 pieces.
       // - With CPU (minMs=30000): no cut before finish -> 1 piece.

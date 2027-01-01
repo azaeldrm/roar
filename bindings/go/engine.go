@@ -2,26 +2,27 @@ package roar
 
 /*
 #include "roar.h"
+#include <stdint.h>
 #include <stdlib.h>
 
-extern int32_t roarGoTranscribeTrampoline(char *committed, char *partial, void *user);
-extern void roarGoHardwareTrampoline(roar_hardware_event *event, void *user);
+extern int32_t roarGoTranscribeTrampoline(char *committed, char *partial, uintptr_t user);
+extern void roarGoHardwareTrampoline(roar_hardware_event *event, uintptr_t user);
 
 static int32_t roar_go_transcribe_cb(const char *committed, const char *partial, void *user) {
-    return roarGoTranscribeTrampoline((char *)committed, (char *)partial, user);
+    return roarGoTranscribeTrampoline((char *)committed, (char *)partial, (uintptr_t)user);
 }
 
 static void roar_go_hardware_cb(const roar_hardware_event *event, void *user) {
-    roarGoHardwareTrampoline((roar_hardware_event *)event, user);
+    roarGoHardwareTrampoline((roar_hardware_event *)event, (uintptr_t)user);
 }
 
-static void roar_go_set_transcribe_listener(roar_transcribe_params *p, void *user) {
+static void roar_go_set_transcribe_listener(roar_transcribe_params *p, uintptr_t user) {
     p->listener = roar_go_transcribe_cb;
-    p->listener_user = user;
+    p->listener_user = (void *)user;
 }
 
-static void roar_go_set_hw_listener(roar_engine *e, void *user) {
-    roar_hardware_listener_set(e, roar_go_hardware_cb, user);
+static void roar_go_set_hw_listener(roar_engine *e, uintptr_t user) {
+    roar_hardware_listener_set(e, roar_go_hardware_cb, (void *)user);
 }
 
 static void roar_go_clear_hw_listener(roar_engine *e) {
@@ -43,12 +44,12 @@ import (
 // Integer-keyed callback tables so we never pass Go pointers into C memory.
 var (
 	transcribeCbMu   sync.Mutex
-	transcribeCbNext uintptr = 1
-	transcribeCbMap          = map[uintptr]TranscribeListener{}
+	transcribeCbNext = uintptr(1)
+	transcribeCbMap  = map[uintptr]TranscribeListener{}
 
 	hwCbMu   sync.Mutex
-	hwCbNext uintptr = 1
-	hwCbMap          = map[uintptr]HardwareListener{}
+	hwCbNext = uintptr(1)
+	hwCbMap  = map[uintptr]HardwareListener{}
 )
 
 func registerTranscribeListener(fn TranscribeListener) uintptr {
@@ -79,55 +80,6 @@ func unregisterHardwareListener(id uintptr) {
 	hwCbMu.Lock()
 	delete(hwCbMap, id)
 	hwCbMu.Unlock()
-}
-
-//export roarGoTranscribeTrampoline
-func roarGoTranscribeTrampoline(committed, partial *C.char, user unsafe.Pointer) C.int32_t {
-	defer func() {
-		_ = recover()
-	}()
-	id := uintptr(user)
-	transcribeCbMu.Lock()
-	fn := transcribeCbMap[id]
-	transcribeCbMu.Unlock()
-	if fn == nil {
-		return 1
-	}
-	var cStr, pStr string
-	if committed != nil {
-		cStr = C.GoString(committed)
-	}
-	if partial != nil {
-		pStr = C.GoString(partial)
-	}
-	if fn(cStr, pStr) {
-		return 1
-	}
-	return 0
-}
-
-//export roarGoHardwareTrampoline
-func roarGoHardwareTrampoline(ev *C.roar_hardware_event, user unsafe.Pointer) {
-	defer func() {
-		_ = recover()
-	}()
-	if ev == nil {
-		return
-	}
-	id := uintptr(user)
-	hwCbMu.Lock()
-	fn := hwCbMap[id]
-	hwCbMu.Unlock()
-	if fn == nil {
-		return
-	}
-	fn(HardwareEvent{
-		Type:     HardwareEventType(ev._type),
-		Route:    Route(ev.route),
-		Reason:   HardwareReason(ev.reason),
-		Job:      int64(ev.job),
-		WaitedMs: float64(ev.waited_ms),
-	})
 }
 
 type engineHandle struct {
@@ -489,7 +441,7 @@ func (e *Engine) SetHardwareListener(fn HardwareListener) {
 	if newID == 0 {
 		C.roar_go_clear_hw_listener(e.h.ptr)
 	} else {
-		C.roar_go_set_hw_listener(e.h.ptr, unsafe.Pointer(newID))
+		C.roar_go_set_hw_listener(e.h.ptr, C.uintptr_t(newID))
 	}
 	e.mu.RUnlock()
 
@@ -664,7 +616,7 @@ func (e *Engine) Transcribe(ctx context.Context, samples []float32, opts *Transc
 	if listener != nil {
 		cbID = registerTranscribeListener(listener)
 		defer unregisterTranscribeListener(cbID)
-		C.roar_go_set_transcribe_listener(tp, unsafe.Pointer(cbID))
+		C.roar_go_set_transcribe_listener(tp, C.uintptr_t(cbID))
 	}
 
 	var stopWatch chan struct{}

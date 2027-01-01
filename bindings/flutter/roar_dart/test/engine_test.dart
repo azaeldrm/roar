@@ -42,21 +42,37 @@ void main() {
     );
 
     test(
-      'loading with deprecated OpenCL backend fails with ErrorKind.hardwareFailed',
+      'invalid skipRoutes combinations fail with ErrorKind.invalidUse before spawning',
       () async {
         await expectLater(
           RoarEngine.load(
             const RoarOptions(
-              modelPath: 'definitely-missing-roar-model.gguf',
-              route: Route.gpu,
+              modelPath: 'model.gguf',
+              skipRoutes: {Route.auto},
             ),
             library: lib,
           ),
           throwsA(
             isA<RoarException>().having(
               (e) => e.kind,
-              'status',
-              ErrorKind.hardwareFailed,
+              'kind',
+              ErrorKind.invalidUse,
+            ),
+          ),
+        );
+        await expectLater(
+          RoarEngine.load(
+            const RoarOptions(
+              modelPath: 'model.gguf',
+              skipRoutes: {Route.npu, Route.gpu, Route.cpu},
+            ),
+            library: lib,
+          ),
+          throwsA(
+            isA<RoarException>().having(
+              (e) => e.kind,
+              'kind',
+              ErrorKind.invalidUse,
             ),
           ),
         );
@@ -114,18 +130,24 @@ void main() {
       },
     );
 
-    test('Transcript.toString() hides the transcribed text', () {
+    test('TranscribeResult.toString() hides the transcribed text', () {
       const sentinel = 'classified-test-phrase-never-logged';
-      const t = Transcript(
+      const t = TranscribeResult(
+        job: 1,
+        route: Route.cpu,
+        fellBack: false,
+        fallbackReason: null,
+        hardwareWaitMs: 0.0,
+        firstOutputMs: 0.0,
+        totalMs: 6.0,
+        stopped: false,
         text: sentinel,
         language: 'en',
-        detail: 'ok',
-        timings: RoarTimings(
-          melMs: 1.0,
-          encodeMs: 2.0,
-          decodeMs: 3.0,
-          totalMs: 6.0,
-        ),
+        routeDetail: 'ok',
+        audioMs: 1000,
+        melMs: 1.0,
+        encodeMs: 2.0,
+        decodeMs: 3.0,
       );
       expect(t.toString(), isNot(contains(sentinel)));
     });
@@ -168,10 +190,9 @@ void main() {
       });
 
       test(
-        'backend is CPU and interior NUL in run params is rejected',
+        'route is CPU and interior NUL in run params is rejected',
         () async {
           expect(engine.route, equals(Route.cpu));
-          expect(engine.decoderBackend, equals(Route.cpu));
 
           await expectLater(
             engine.transcribe(sampleAudio, hints: 'bad\u0000hint'),
@@ -204,7 +225,7 @@ void main() {
             timerTicks++;
           });
           final sw = Stopwatch()..start();
-          final Transcript transcript;
+          final TranscribeResult transcript;
           try {
             transcript = await engine.transcribe(sampleAudio);
           } finally {

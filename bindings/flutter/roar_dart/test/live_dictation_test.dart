@@ -60,10 +60,11 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
   final List<int> freedAddresses = [];
 
   @override
-  Future<Transcript> transcribe(
+  Future<TranscribeResult> transcribe(
     Float32List samples, {
     String? hints,
     String? language,
+    bool? strict,
     RoarCancelToken? cancelToken,
   }) => throw UnimplementedError();
 
@@ -113,7 +114,7 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
             sampleCount,
             cancelToken,
           );
-          if (outcome.status == ErrorKind.cancelled) {
+          if (outcome.statusCode == ErrorKind.cancelled.code) {
             throw RoarCancelledException('scripted cancel');
           }
           if (outcome.text != null) {
@@ -127,10 +128,10 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
             textPtr,
             langPtr,
             50.0,
-            backend.code,
+            route.code,
           );
           statusCode = (outcome.statusCode != 0 && isFinal)
-              ? outcome.status
+              ? outcome.statusCode
               : accepted;
         }
       }
@@ -143,7 +144,7 @@ final class _ScriptedLiveTranscriber implements DictationTranscriber {
           fromNullableNativeUtf8(u.partial, allowMalformed: true) ?? '';
       final language = fromNullableNativeUtf8(u.language, allowMalformed: true);
       if (statusCode != 0) {
-        throw RoarException(status, 'scripted failure');
+        throw RoarException(ErrorKind.fromCode(statusCode), 'scripted failure');
       }
       return RoarLiveStepResult(
         statusCode: statusCode,
@@ -359,7 +360,11 @@ void main() {
             if (!stepStarted.isCompleted) stepStarted.complete();
             await stepGate.future;
             if (token != null && token.isCancelled) {
-              return (text: null, language: null, status: ErrorKind.cancelled);
+              return (
+                text: null,
+                language: null,
+                statusCode: ErrorKind.cancelled.code,
+              );
             }
             return (text: 'late text', language: 'en', statusCode: 0);
           },
@@ -398,7 +403,11 @@ void main() {
             if (!isFinal) {
               return (text: '你好', language: 'zh', statusCode: 0);
             }
-            return (text: null, language: null, status: ErrorKind.internal);
+            return (
+              text: null,
+              language: null,
+              statusCode: ErrorKind.internal.code,
+            );
           },
         );
         final updates = <DictationTranscript>[];

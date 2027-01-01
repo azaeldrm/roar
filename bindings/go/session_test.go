@@ -81,17 +81,17 @@ func (f *fakeTranscriber) transcribe(ctx context.Context, samples []float32, opt
 		}
 	}
 	return &TranscribeResult{
-		Text:     fmt.Sprintf("chunk%d", callNum),
-		Language: outLang,
-		Detail:   "ok",
-		MelMs:    1,
-		EncodeMs: 2,
-		DecodeMs: 3,
-		TotalMs:  6,
+		Text:        fmt.Sprintf("chunk%d", callNum),
+		Language:    outLang,
+		RouteDetail: "ok",
+		MelMs:       1,
+		EncodeMs:    2,
+		DecodeMs:    3,
+		TotalMs:     6,
 	}, nil
 }
 
-func (f *fakeTranscriber) route() Route          { return f.rt }
+func (f *fakeTranscriber) route() Route              { return f.rt }
 func (f *fakeTranscriber) strictDefault() bool       { return f.strict }
 func (f *fakeTranscriber) acceptsHintsDefault() bool { return f.acceptsHints }
 func (f *fakeTranscriber) isClosed() bool            { return f.closed.Load() }
@@ -634,7 +634,7 @@ func TestOpenModelTranscribeFileAndRealModelSession(t *testing.T) {
 	}
 
 	eng, err := OpenModel(stored, Options{
-		Route: RouteCPU,
+		Route:   RouteCPU,
 		Threads: 4,
 	})
 	if err != nil {
