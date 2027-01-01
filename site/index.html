@@ -41,14 +41,17 @@ downloadModel(<span class="s">"nano"</span>); <span class="c">// once, 528 MB</s
 <span class="k">const</span> recorder = createRecorder(() =&gt; <span class="s">"nano"</span>);
 <span class="k">await</span> recorder.start();
 <span class="k">const</span> text = <span class="k">await</span> recorder.stop();</pre><button type="button" data-copy aria-label="Copy Expo code">Copy</button></div></div></div>
-<div role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin" hidden><div class="call"><div><h3>Record</h3><p>Plain Android 12 and up, with no Expo or React. Your app asks for the microphone.</p><a class="btn alt" href="setup.html#kotlin">Full Kotlin setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">val</span> roar = Roar(context)
-roar.downloadModel(<span class="s">"nano"</span>) <span class="c">// once, 528 MB</span>
+<div role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin" hidden><div class="call"><div><h3>Record</h3><p>Plain Android 12 and up, with no Expo or React. Your app asks for the microphone.</p><a class="btn alt" href="setup.html#kotlin">Full Kotlin setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">val</span> store = RoarModelStore(context)
+store.downloadModel(<span class="s">"nano"</span>) <span class="c">// once, 528 MB</span>
 
-roar.start(<span class="s">"nano"</span>)
-roar.stop(<span class="k">object</span> : Roar.Callback {
-  <span class="k">override fun</span> onResult(heard: Heard?) = show(heard?.text)
-  <span class="k">override fun</span> onError(error: RoarException) = show(error.code)
-})</pre><button type="button" data-copy aria-label="Copy Kotlin code">Copy</button></div></div></div>
+<span class="c">// Once downloaded, off the main thread</span>
+<span class="k">val</span> file = store.modelFile(<span class="s">"nano"</span>) ?: <span class="k">return</span>
+<span class="k">val</span> roar = Roar.load(context, file, RoarOptions())
+
+<span class="k">val</span> recorder = RoarRecorder(context, roar)
+recorder.start()
+<span class="k">try</span> { show(recorder.stop().text) }
+<span class="k">catch</span> (e: RoarException) { show(e.kind) }</pre><button type="button" data-copy aria-label="Copy Kotlin code">Copy</button></div></div></div>
 <div role="tabpanel" id="way-flutter" aria-labelledby="tab-flutter" hidden><div class="call"><div><h3>Record</h3><p>Flutter on Android 12 and up. The same controller drives your own widgets.</p><a class="btn alt" href="setup.html#flutter">Full Flutter setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">import</span> <span class="s">'package:roar_flutter/roar_flutter.dart'</span>;
 
 <span class="k">final</span> roar = RoarDictationController(model: <span class="s">'nano'</span>);
@@ -56,13 +59,13 @@ roar.stop(<span class="k">object</span> : Roar.Callback {
 
 <span class="k">await</span> roar.start();
 <span class="k">final</span> text = <span class="k">await</span> roar.stop();</pre><button type="button" data-copy aria-label="Copy Flutter code">Copy</button></div></div></div>
-<div role="tabpanel" id="way-rust" aria-labelledby="tab-rust" hidden><div class="call"><div><h3>Transcribe</h3><p>Linux and Windows. Reads a 16 kHz mono WAV of any length.</p><a class="btn alt" href="setup.html#rust">Full Rust setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">use</span> roar::{transcribe_file, Backend, EngineOptions, ModelStore};
+<div role="tabpanel" id="way-rust" aria-labelledby="tab-rust" hidden><div class="call"><div><h3>Transcribe</h3><p>Linux and Windows. Reads a 16 kHz mono WAV of any length.</p><a class="btn alt" href="setup.html#rust">Full Rust setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">use</span> roar::{transcribe_file, ModelStore, RoarOptions, Route};
 <span class="k">let</span> store = ModelStore::new(<span class="s">"./models"</span>);
 <span class="k">let</span> model = store.resolve(<span class="s">"nano"</span>)?;
 
 <span class="k">let</span> file = store.ensure(&amp;model.id)?;
-<span class="k">let mut</span> engine = EngineOptions::new(file).backend(Backend::Auto).load()?;
-<span class="k">let</span> heard = transcribe_file(&amp;<span class="k">mut</span> engine, <span class="s">"speech.wav"</span>, &amp;model.file_options())?;</pre><button type="button" data-copy aria-label="Copy Rust code">Copy</button></div></div></div>
+<span class="k">let</span> engine = RoarOptions::new(&amp;file).route(Route::Auto).load()?;
+<span class="k">let</span> heard = transcribe_file(&amp;engine, <span class="s">"speech.wav"</span>, &amp;model.file_options())?;</pre><button type="button" data-copy aria-label="Copy Rust code">Copy</button></div></div></div>
 <div role="tabpanel" id="way-go" aria-labelledby="tab-go" hidden><div class="call"><div><h3>Transcribe</h3><p>Linux and Windows. Reads a 16 kHz mono WAV of any length. Check each error in your own code.</p><a class="btn alt" href="setup.html#go">Full Go setup guide</a></div><div class="cb"><pre class="code" tabindex="0"><span class="k">import</span> roar <span class="s">"github.com/azaeldrm/roar/bindings/go"</span>
 
 model, err := roar.NewModelStore(<span class="s">"./models"</span>).Ensure(ctx, <span class="s">"nano"</span>, <span class="k">nil</span>)
@@ -75,15 +78,18 @@ heard, err := engine.TranscribeFile(ctx, <span class="s">"speech.wav"</span>, <s
   <span class="s">"speech.wav"</span>,
   roar.TranscribeFileOptions { model_id: .Some(<span class="s">"whisperSmall"</span>) },
 )?</pre><button type="button" data-copy aria-label="Copy Blood code">Copy</button></div></div></div>
-<div role="tabpanel" id="way-c" aria-labelledby="tab-c" hidden><div class="call"><div><h3>Transcribe</h3><p>One header, one library. Pass 16 kHz mono float samples.</p><a class="btn alt" href="setup.html#c">Full C / C++ setup guide</a></div><div class="cb"><pre class="code" tabindex="0">roar_engine_params p; roar_engine_params_init(&amp;p);
-p.model_path = <span class="s">"cohere-transcribe-2.0-nano-Q8_0.gguf"</span>;
-p.backend = ROAR_BACKEND_AUTO;
+<div role="tabpanel" id="way-c" aria-labelledby="tab-c" hidden><div class="call"><div><h3>Transcribe</h3><p>One header, one library. Pass 16 kHz mono float samples.</p><a class="btn alt" href="setup.html#c">Full C / C++ setup guide</a></div><div class="cb"><pre class="code" tabindex="0">roar_options opts; roar_options_init(&amp;opts, <span class="k">sizeof</span>(opts));
+opts.model_path = <span class="s">"cohere-transcribe-2.0-nano-Q8_0.gguf"</span>;
+opts.route = ROAR_ROUTE_AUTO;
+roar_engine *engine = NULL;
+roar_load(&amp;opts, &amp;engine);
 
-roar_engine *engine; roar_result *heard;
-roar_engine_load(&amp;p, &amp;engine, NULL);
-roar_transcribe_long(engine, samples, count, 1, NULL, &amp;heard);
+roar_transcribe_params tp; roar_transcribe_params_init(&amp;tp, <span class="k">sizeof</span>(tp));
+tp.samples = samples; tp.sample_count = count;
+roar_result res; roar_result_init(&amp;res, <span class="k">sizeof</span>(res));
+<span class="k">if</span> (roar_transcribe(engine, &amp;tp, &amp;res) == ROAR_OK) show(res.text);
 
-<span class="k">const char</span> *text = roar_result_text(heard);</pre><button type="button" data-copy aria-label="Copy C / C++ code">Copy</button></div></div></div>
+roar_result_free(&amp;res); roar_unload(engine);</pre><button type="button" data-copy aria-label="Copy C / C++ code">Copy</button></div></div></div>
 
 </div></section>
 
