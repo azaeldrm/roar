@@ -1,6 +1,6 @@
 # roar — on-device speech-to-text for Blood (ABI 1)
 
-Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (shared engine contract, ABI version `1`, package version `0.1.3`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
+Blood (`anomalyco/blood` `0.0.19`) bindings for Roar's C ABI (shared engine contract, ABI version `1`, package version `0.2.0`), with a plug-and-play streaming dictation and file-transcription layer built on top of zero-`std.Unsafe` linear handles and swappable typed services.
 
 ## Quick start
 
@@ -17,7 +17,7 @@ Package {
     deps: [
         Dep {
             name: "roar"
-            source: .Git { url: "https://github.com/azaeldrm/roar.git", tag: "v0.1.3", path: "bindings/blood" }
+            source: .Git { url: "https://github.com/azaeldrm/roar.git", tag: "v0.2.0", path: "bindings/blood" }
             caps: [.Clock, .Fs, .Scheduler]
             allow_ffi: true
             allow_callbacks: ["blood_roar_log_cb"]
@@ -40,7 +40,7 @@ Workspace {
 // example/package.blood
 Package {
     name: "roar-example"
-    version: "0.1.3"
+    version: "0.2.0"
     entry: "roar_example.main"
     deps: [
         Dep {

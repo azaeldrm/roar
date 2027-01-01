@@ -1,6 +1,6 @@
 # Roar Go Connector
 
-Version: `0.1.3` | License: MIT | C ABI: `1` | Go `1.24+` (cgo, standard library only)
+Version: `0.2.0` | License: MIT | C ABI: `1` | Go `1.24+` (cgo, standard library only)
 
 Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 
@@ -9,9 +9,9 @@ Go bindings for `libroar`, Roar's on-device speech-to-text engine.
 1. **Install the module**, build `libroar` once (needs Rust/Cargo), and tell the linker and loader where it is (Linux shown; see [Library lookup](#library-lookup) for others):
 
 ```sh
-go get github.com/azaeldrm/roar/bindings/go@v0.1.3
+go get github.com/azaeldrm/roar/bindings/go@v0.2.0
 
-git clone --branch v0.1.3 https://github.com/azaeldrm/roar.git
+git clone --branch v0.2.0 https://github.com/azaeldrm/roar.git
 cargo build --manifest-path roar/engine/Cargo.toml --release -p roar-abi
 export LIBRARY_PATH="$PWD/roar/engine/target/release" LD_LIBRARY_PATH="$PWD/roar/engine/target/release"
 ```

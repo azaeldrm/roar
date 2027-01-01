@@ -11,15 +11,15 @@ On-device speech-to-text plugin for Flutter implementing the shared engine contr
      roar_flutter:
        git:
          url: https://github.com/azaeldrm/roar.git
-         ref: v0.1.3
+         ref: v0.2.0
          path: bindings/flutter/roar_flutter
    ```
 
 2. **Set up Android.** The engine, `dev.azaeldrm.roar:roar-android`, isn't on Maven Central. Unzip it from GitHub Releases into your app folder:
 
    ```sh
-   curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.1.3/roar-android-v0.1.3-maven.zip
-   unzip -q roar-android-v0.1.3-maven.zip -d roar-maven
+   curl -fsSLO https://github.com/azaeldrm/roar/releases/download/v0.2.0/roar-android-v0.2.0-maven.zip
+   unzip -q roar-android-v0.2.0-maven.zip -d roar-maven
    ```
 
    Then add the folder to `android/build.gradle.kts`, which covers both your app and the plugin:

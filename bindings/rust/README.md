@@ -10,7 +10,7 @@ On-device speech-to-text for Rust (`roar-stt`, imported as `roar`, targeting `ro
 
 ```toml
 [dependencies]
-roar-stt = { git = "https://github.com/azaeldrm/roar", tag = "v0.1.3", features = ["download", "vendored"] }
+roar-stt = { git = "https://github.com/azaeldrm/roar", tag = "v0.2.0", features = ["download", "vendored"] }
 ```
 
 ### 2. Get a model & 3. Transcribe a file
